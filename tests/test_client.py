@@ -2207,6 +2207,44 @@ def test_build_outline_makes_the_outline_the_one_named_or_raises(serving):
     assert client.build_outline("pi/1", "hierarchical", wait=False) == queued
 
 
+def test_build_outline_keeps_polling_after_transient_errors(serving):
+    client, calls, serve = serving
+    queued = {"doc_id": "pi/1", "index_status": "queued"}
+    complete = {"index_status": "completed", "outline_structure": "hierarchical"}
+    serve(queued, (502, {"detail": "Bad gateway"}), {"index_status": "processing"},
+          (503, {"detail": "Service unavailable"}), complete)
+
+    assert client.build_outline("pi/1", "hierarchical") == {
+        "doc_id": "pi/1", "index_status": "completed"}
+    assert [call["method"] for call in calls] == ["POST", "GET", "GET", "GET", "GET"]
+
+
+@pytest.mark.parametrize(("status", "attempts"), [(403, 1), (502, 3)])
+def test_build_outline_propagates_terminal_or_repeated_poll_failure(serving, status, attempts):
+    client, calls, serve = serving
+    queued = {"doc_id": "pi/1", "index_status": "queued"}
+    serve(queued, *[(status, {"detail": "Poll failed"})] * attempts)
+
+    with pytest.raises(PageIndexAPIError, match="Poll failed") as exc:
+        client.build_outline("pi/1")
+    assert exc.value.status_code == status
+    assert [call["method"] for call in calls] == ["POST", *["GET"] * attempts]
+
+
+def test_build_outline_does_not_retry_past_the_deadline(serving, monkeypatch):
+    client, calls, serve = serving
+    queued = {"doc_id": "pi/1", "index_status": "queued"}
+    sleeps = []
+    monkeypatch.setattr("pageindex.client.time", types.SimpleNamespace(
+        monotonic=lambda: sum(sleeps), sleep=sleeps.append))
+    serve(queued, (502, {"detail": "Bad gateway"}))
+
+    with pytest.raises(PageIndexAPIError, match="Timed out after 3s"):
+        client.build_outline("pi/1", timeout=3)
+    assert sleeps == [2, 1]
+    assert [call["method"] for call in calls] == ["POST", "GET"]
+
+
 def test_build_outline_index_is_the_deprecated_name_of_build_outline(serving):
     client, calls, serve = serving
     serve({"doc_id": "pi-1", "index_status": "queued"})
@@ -2244,13 +2282,13 @@ def test_an_upload_that_names_its_outline_waits_for_it_too(serving, sample_pdf):
     stored = {"doc_id": "pi-1", "name": "sample.pdf"}
     ready = {"id": "pi-1", "status": "completed"}
 
-    serve(dict(stored), dict(ready), {"index_status": "processing"},
+    serve(dict(stored), dict(ready), (502, {"detail": "Bad gateway"}), {"index_status": "processing"},
           {"index_status": "completed", "outline_structure": "hierarchical"})
     assert client.submit_document(
         sample_pdf, outline_structure="hierarchical", wait=True) == stored
     assert calls[0]["data"] == {"if_retrieval": True,
                                 "outline_structure": "hierarchical"}
-    assert [c["path"] for c in calls[2:]] == ["/doc/pi-1/?type=outline"] * 2
+    assert [c["path"] for c in calls[2:]] == ["/doc/pi-1/?type=outline"] * 3
 
     serve(dict(stored), dict(ready), {"index_status": "failed"})
     with pytest.raises(PageIndexAPIError, match="could not be built"):
