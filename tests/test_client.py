@@ -2907,7 +2907,7 @@ def test_list_documents_by_metadata(served, local_client):
 def test_wait_document(served, monkeypatch):
     client, _, answers = served
     monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
-    states = iter(["processing", "completed", "completed"])
+    states = iter(["processing", "completed"])
     answers.to = lambda method, path, kw: {"id": "pi-1", "status": next(states)}
     assert client.wait_document("pi-1") == {"id": "pi-1", "status": "completed"}
 
@@ -2918,6 +2918,15 @@ def test_wait_document(served, monkeypatch):
 
 def test_wait_document_local_is_ready_at_once(local_client, indexed_doc):
     assert local_client.wait_document(indexed_doc)["status"] == "completed"
+
+
+def test_wait_document_returns_the_completed_poll(serving):
+    client, calls, serve = serving
+    completed = {"id": "pi-1", "status": "completed", "pageNum": 2}
+    serve({"status": "processing"}, completed, (502, {"detail": "Bad gateway"}))
+
+    assert client.wait_document("pi-1") == completed
+    assert len(calls) == 2
 
 
 def test_wait_extract(extracting, monkeypatch):
