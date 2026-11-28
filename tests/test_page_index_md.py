@@ -41,13 +41,26 @@ class MarkdownCliTest(unittest.TestCase):
             env["OPENAI_API_KEY"] = ""
             env["CHATGPT_API_KEY"] = ""
             env["PYTHONPATH"] = str(script.parent)
-            res = subprocess.run(
-                [sys.executable, str(script), "--md_path", str(md)],
-                capture_output=True, cwd=tmp, env=env, timeout=180)
-            self.assertEqual(res.returncode, 0, res.stderr.decode())
             out = Path(tmp) / "results" / "notes_structure.json"
-            self.assertTrue(out.exists(), res.stdout.decode())
-            json.loads(out.read_text())
+            for flags, expected_ids in (
+                ([], ("0001", "0002")),
+                (["--if-add-node-id", "yes"], ("0000", "0001")),
+                (["--if-add-node-id", "no"], (None, None)),
+            ):
+                with self.subTest(flags=flags):
+                    res = subprocess.run(
+                        [sys.executable, str(script), "--md_path", str(md), *flags],
+                        capture_output=True, cwd=tmp, env=env, timeout=180)
+                    self.assertEqual(res.returncode, 0, res.stderr.decode())
+                    self.assertTrue(out.exists(), res.stdout.decode())
+                    parent, = json.loads(out.read_text())["structure"]
+                    child, = parent["nodes"]
+                    self.assertEqual((parent["title"], child["title"]), ("Title", "Section"))
+                    if expected_ids[0] is None:
+                        self.assertNotIn("node_id", parent)
+                        self.assertNotIn("node_id", child)
+                    else:
+                        self.assertEqual((parent["node_id"], child["node_id"]), expected_ids)
 
     def test_md_cli_summary_model_drives_summary_calls(self):
         """--summary-model owns the markdown summary lane: node summaries
