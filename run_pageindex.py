@@ -2,7 +2,8 @@ import argparse
 import os
 import json
 from pageindex import *
-from pageindex.page_index_md import md_to_tree
+from pageindex.page_index_md import (DEFAULT_SUMMARY_TOKEN_THRESHOLD,
+                                     DEFAULT_THINNING_THRESHOLD, md_to_tree)
 from pageindex.utils import (ConfigLoader, SUMMARY_CONCURRENCY, SUMMARY_MAX_WORDS,
                              SUMMARY_EFFORT_LADDER)
 from pageindex.tree_optimize import EXPAND_CONCURRENCY
@@ -57,9 +58,9 @@ if __name__ == "__main__":
     # Markdown specific arguments
     parser.add_argument('--if-thinning', type=str, default='no',
                       help='Whether to apply tree thinning for markdown (markdown only)')
-    parser.add_argument('--thinning-threshold', type=int, default=5000,
+    parser.add_argument('--thinning-threshold', type=int, default=DEFAULT_THINNING_THRESHOLD,
                       help='Minimum token threshold for thinning (markdown only)')
-    parser.add_argument('--summary-token-threshold', type=int, default=200,
+    parser.add_argument('--summary-token-threshold', type=int, default=DEFAULT_SUMMARY_TOKEN_THRESHOLD,
                       help='Token threshold for generating summaries (markdown only)')
     args = parser.parse_args()
     if args.flash:

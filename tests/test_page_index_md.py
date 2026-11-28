@@ -1,6 +1,6 @@
 import unittest
 
-from pageindex.page_index_md import extract_nodes_from_markdown
+from pageindex.page_index_md import extract_nodes_from_markdown, md_to_tree
 
 
 class ExtractNodesFromMarkdownTest(unittest.TestCase):
@@ -17,6 +17,55 @@ class ExtractNodesFromMarkdownTest(unittest.TestCase):
                 }
             ],
         )
+
+
+class MarkdownSdkTest(unittest.IsolatedAsyncioTestCase):
+    async def test_optional_processing_uses_the_default_token_thresholds(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import AsyncMock, patch
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "notes.md"
+            path.write_text("# Title\n\nIntro.\n\n## Section\n\nBody.\n")
+            for options in (
+                {},
+                {"min_token_threshold": None, "summary_token_threshold": None},
+                {"min_token_threshold": 5000},
+            ):
+                with self.subTest(options=options), patch(
+                    "pageindex.page_index_md.count_tokens", return_value=42
+                ), patch(
+                    "pageindex.page_index_md.generate_node_summary", new_callable=AsyncMock
+                ) as summarize:
+                    result = await md_to_tree(
+                        path, if_thinning=True, if_add_node_summary="yes", **options)
+                    node, = result["structure"]
+                    self.assertIn("Intro.", node["summary"])
+                    self.assertIn("Body.", node["summary"])
+                    self.assertNotIn("nodes", node)
+                    summarize.assert_not_awaited()
+
+    async def test_explicit_zero_thresholds_are_not_replaced(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import AsyncMock, patch
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "notes.md"
+            path.write_text("# Title\n\nIntro.\n\n## Section\n\nBody.\n")
+            with patch("pageindex.page_index_md.count_tokens", return_value=42), patch(
+                "pageindex.page_index_md.generate_node_summary", new_callable=AsyncMock,
+                return_value="Generated summary",
+            ) as summarize:
+                result = await md_to_tree(
+                    path, if_thinning=True, min_token_threshold=0,
+                    if_add_node_summary="yes", summary_token_threshold=0)
+            node, = result["structure"]
+            child, = node["nodes"]
+            self.assertEqual(node["prefix_summary"], "Generated summary")
+            self.assertEqual(child["summary"], "Generated summary")
+            self.assertEqual(summarize.await_count, 2)
 
 
 class MarkdownCliTest(unittest.TestCase):
