@@ -3328,6 +3328,35 @@ def test_get_citations_resolves_library_paths(cloud, monkeypatch):
         {"document": "Research/2024/Q3 Report.pdf", "doc_id": "pi-n", "page": 4}]
 
 
+def test_resolve_citations_decodes_xml_entities_in_document_paths(cloud, monkeypatch):
+    client, _, _ = cloud
+    path = "R&D/Q3's Report.pdf"
+    literal_path = "Archive/R&copy; Report.pdf"
+    _patch_requests(monkeypatch, _library({
+        "p-1": ("Q3's Report.pdf", {}, path),
+        "p-2": ("R&copy; Report.pdf", {}, literal_path),
+    }))
+    answer = ('<cite doc="R&amp;D/Q3&apos;s Report.pdf" page="2"/> '
+              '<cite doc="R&#38;D/Q3&#x27;s Report.pdf" page="2"/> '
+              '<cite doc="Archive/R&copy; Report.pdf" page="1"/>')
+
+    resolved = client.resolve_citations(answer)
+
+    assert resolved["answer"] == (
+        "[[1]](#pageindex-citation-01) [[1]](#pageindex-citation-01) "
+        "[[2]](#pageindex-citation-02)")
+    assert [(c["document"], c["doc_id"]) for c in resolved["citations"]] == [
+        (path, "p-1"), (literal_path, "p-2")]
+
+
+def test_citation_xml_character_references_keep_exact_unicode():
+    from pageindex.client import _parse_citations
+
+    parsed = _parse_citations(
+        '<cite doc="&#x80; &#128; &#0; &#xD800; &#x110000; &amp;#x80;.pdf" page="1"/>')
+    assert parsed == [{"document": "\x80 \x80 &#0; &#xD800; &#x110000; &#x80;.pdf", "page": 1}]
+
+
 def test_get_citations_keeps_blocks_it_cannot_read(cloud, monkeypatch):
     """A denied block (403) keeps its bbox-less entry like a missing one;
     a transport failure still propagates with its status."""
