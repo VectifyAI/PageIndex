@@ -2895,7 +2895,8 @@ def test_split_sends_a_file_with_its_job_and_waits_for_the_result(
         ("GET", "/split/spl_1/"), ("GET", "/split/spl_1/")]
     assert calls[1]["files"]["file"][0] == "sample.pdf"
     sent = calls[1]["data"]
-    assert json.loads(sent.pop("configuration")) == {
+    configuration = json.loads(sent.pop("configuration"))
+    assert configuration == {
         "types": [k1, {"name": "Form 1040"}], "rules": "One return a taxpayer."}
     assert sent == {"collection_id": "c-9"}
 
@@ -2937,8 +2938,8 @@ def test_split_raises_when_the_job_fails(splitting):
     ("invoice", [{"name": "invoice"}]),
     ({"invoice": "A bill", "receipt": None},
      [{"name": "invoice", "description": "A bill"}, {"name": "receipt"}]),
-    ({"name": "Schedule K-1", "identifier_key": "the partner"},
-     [{"name": "Schedule K-1", "identifier_key": "the partner"}]),
+    ({"name": "A legal-name record", "invoice": None},
+     [{"name": "name", "description": "A legal-name record"}, {"name": "invoice"}]),
 ])
 def test_split_takes_types_by_name(splitting, types, sent):
     client, calls, answers = splitting
@@ -2947,6 +2948,18 @@ def test_split_takes_types_by_name(splitting, types, sent):
 
     client.split("pi-1", types, wait=False)
     assert json.loads(calls[0]["data"]["configuration"]) == {"types": sent}
+
+
+@pytest.mark.parametrize("types", [
+    {"name": "Schedule K-1", "identifier_key": "the partner"},
+    {"name": "A legal-name record"},
+])
+def test_split_refuses_types_that_read_as_one_type_or_as_names(splitting, types):
+    client, calls, answers = splitting
+
+    with pytest.raises(PageIndexAPIError, match="pass one type in a list"):
+        client.split("pi-1", types, wait=False)
+    assert calls == []
 
 
 def test_split_reads_its_job_again_after_a_failed_read_and_gives_up_on_the_third(
