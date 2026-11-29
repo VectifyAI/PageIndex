@@ -2920,6 +2920,37 @@ def test_wait_document_local_is_ready_at_once(local_client, indexed_doc):
     assert local_client.wait_document(indexed_doc)["status"] == "completed"
 
 
+@pytest.mark.parametrize(("fixture", "kind"), [("extracting", "extract"), ("classifying", "classify")])
+@pytest.mark.parametrize(("first_read", "sleeps"), [(0.2, [0.05]), (0.3, [])])
+def test_document_job_polling_counts_first_read_toward_deadline(
+        request, monkeypatch, fixture, kind, first_read, sleeps):
+    client, calls, answers = request.getfixturevalue(fixture)
+    clock = 0.0
+    pauses = []
+
+    def pause(delay):
+        nonlocal clock
+        pauses.append(delay)
+        clock += delay
+
+    def reply(method, path, kw):
+        nonlocal clock
+        if len(calls) == 1:
+            clock += first_read
+            return {"id": "job_1", "status": "running"}
+        return {"id": "job_1", "status": "completed"}
+
+    answers.to = reply
+    monkeypatch.setattr(f"pageindex.page_{kind}.time", types.SimpleNamespace(
+        monotonic=lambda: clock, sleep=pause))
+
+    with pytest.raises(PageIndexAPIError, match=r"job job_1 is still running after 0\.25s"):
+        getattr(client, f"wait_{kind}")("job_1", timeout=0.25)
+    assert pauses == pytest.approx(sleeps)
+    assert [(call["method"], call["path"]) for call in calls] == [
+        ("GET", f"/{kind}/job_1/")]
+
+
 def test_wait_extract(extracting, monkeypatch):
     client, calls, answers = extracting
     monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)

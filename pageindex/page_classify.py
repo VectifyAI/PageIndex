@@ -173,12 +173,14 @@ class PageClassifyClient:
         import requests
         api = self.documents._api
         while job["status"] in ("pending", "running"):
-            if time.monotonic() > deadline:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(1, remaining))
+            if time.monotonic() >= deadline:
                 raise PageIndexAPIError(
                     f"Classify job {job['id']} is still {job['status']} after "
-                    f"{int(timeout)}s. It goes on running in the cloud — read "
+                    f"{timeout:g}s. It goes on running in the cloud — read "
                     "it with get_classify(job_id).")
-            time.sleep(1)
             try:
                 job = api.get_classify(job["id"])
             except (PageIndexAPIError, requests.RequestException) as exc:
@@ -205,9 +207,8 @@ class PageClassifyClient:
         not read some of its pages, or is not done within ``timeout`` seconds
         (it goes on running).
         """
-        return self._done(
-            self.documents._api.get_classify(job_id),
-            time.monotonic() + timeout, timeout)
+        deadline = time.monotonic() + timeout
+        return self._done(self.documents._api.get_classify(job_id), deadline, timeout)
 
     def get_classify(self, job_id: str) -> dict[str, Any]:
         """
