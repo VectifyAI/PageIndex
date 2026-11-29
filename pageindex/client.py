@@ -865,6 +865,8 @@ class PageIndexClient:
         wait: bool = False,
         collection_id: Optional[str] = None,
         outline_structure: Optional[Literal["flat", "hierarchical"]] = None,
+        *,
+        upload_timeout: Optional[tuple[float, float]] = None,
     ) -> dict[str, Any]:
         """
         Submit a PDF document for processing. Returns {'doc_id': ..., 'name': ...}.
@@ -915,6 +917,9 @@ class PageIndexClient:
                 outline, and raises PageIndexAPIError if it could not be
                 built. A file that is stored already gets the outline named,
                 which replaces the tree of one uploaded with ``mode="flash"``.
+            upload_timeout (tuple[float, float], optional): Cloud-only connect
+                and read timeouts for the upload request, in seconds. The
+                default is ``(30, 600)``. These apply before ``wait`` polling.
 
         Returns:
             dict: {'doc_id': ..., 'name': ...}. 'name' is the stored document
@@ -924,10 +929,14 @@ class PageIndexClient:
                 over every call, in the Chat Completions usage shape
                 LiteLLM returns.
         """
+        upload_options = {}
+        if upload_timeout is not None:
+            self._require_cloud("upload_timeout is cloud-only.")
+            upload_options["upload_timeout"] = upload_timeout
         return self._upload(
             file_path, wait, mode=mode, beta_headers=beta_headers,
             folder_id=folder_id, metadata=metadata, collection_id=collection_id,
-            outline_structure=outline_structure)
+            outline_structure=outline_structure, **upload_options)
 
     def _upload(self, file_path: str, wait: bool, timeout: float = 1800.0,
                 **options) -> dict[str, Any]:

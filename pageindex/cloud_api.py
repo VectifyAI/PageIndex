@@ -57,6 +57,8 @@ class CloudAPI:
         index: bool = True,
         extract: Optional[Dict[str, Any]] = None,
         outline_structure: Optional[str] = None,
+        *,
+        upload_timeout: tuple[float, float] = (30, 600),
     ) -> Dict[str, Any]:
         """
         Upload a PDF document for processing; the tree is built in the background,
@@ -80,6 +82,8 @@ class CloudAPI:
                 no pages, until you delete it.
             outline_structure (str, optional): The outline the default
                 pipeline builds, "flat" (the default) or "hierarchical".
+            upload_timeout (tuple[float, float]): Connect and read timeouts
+                for the upload request, in seconds.
 
         Returns:
             dict: {'doc_id': ...} — plus 'name', the stored document name
@@ -124,7 +128,8 @@ class CloudAPI:
                 f"{self.BASE_URL}/doc/",
                 headers=self._headers(),
                 files={'file': (sanitize_filename(Path(file_path).name), f)},
-                data=data
+                data=data,
+                timeout=upload_timeout,
             )
 
         if response.status_code == 409 and extract is not None:

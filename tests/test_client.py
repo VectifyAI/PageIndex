@@ -1990,7 +1990,7 @@ def test_cloud_request_wiring(cloud, sample_pdf):
     assert calls[-1]["url"] == "https://api.pageindex.ai/doc/"
     assert calls[-1]["headers"] == {"api_key": "secret"}
     assert calls[-1]["data"] == {"if_retrieval": True}
-    assert "timeout" not in calls[-1]
+    assert calls[-1]["timeout"] == (30, 600)
 
     client.submit_document(sample_pdf, metadata={"project": "alpha"})
     assert calls[-1]["data"]["metadata"] == json.dumps({"project": "alpha"})
@@ -4331,6 +4331,22 @@ def _flaky_server(fails, status=503, retry_after="0.01", stall=0.0):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_cloud_upload_read_timeout_does_not_resend(sample_pdf):
+    import requests
+
+    with _flaky_server(fails=1, stall=1) as (url, hits):
+        client = PageIndexClient(api_key="test-key")
+        client.BASE_URL = url.rstrip("/")
+        with pytest.raises(requests.exceptions.ReadTimeout):
+            client.submit_document(sample_pdf, wait=True, upload_timeout=(2, 0.1))
+        assert hits == ["POST"]
+
+
+def test_upload_timeout_is_cloud_only(local_client, sample_pdf):
+    with pytest.raises(PageIndexAPIError, match="upload_timeout.*cloud-only"):
+        local_client.submit_document(sample_pdf, upload_timeout=(2, 0.1))
 
 
 @pytest.mark.parametrize("model, path", [("openai/gpt-x", "/v1"), ("anthropic/claude-x", "")])
