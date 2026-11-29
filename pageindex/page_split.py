@@ -18,6 +18,9 @@ def _types(types: Types) -> list[dict]:
     if isinstance(types, str):
         types = [types]
     if isinstance(types, Mapping):
+        if "name" in types and (
+                types.keys() <= {"name", "description", "identifier_key"}):
+            return [{**types}]
         return [{"name": name, **({"description": about} if about else {})}
                 for name, about in types.items()]
     return [dict(t) if isinstance(t, Mapping) else {"name": t} for t in types]
@@ -32,7 +35,7 @@ class PageSplitClient:
             "invoice": "A bill asking for payment",
             "receipt": "Proof of a purchase already paid",
         })
-        [(d["start_page"], d["end_page"], d.get("type")) for d in job["documents"]]
+        [(d["start_page"], d["end_page"], d["type"]) for d in job["documents"]]
 
     A PDF given by its path is uploaded to the "Page Split" collection, with
     no outline built. The documents are the ones ``PageIndexClient``,
@@ -91,9 +94,9 @@ class PageSplitClient:
                 None), a list of names, one name, or a list of {"name",
                 "description", "identifier_key"}. "identifier_key" says what
                 tells two documents of that type apart: two with different
-                identifiers are split, and each carries its 'identifier'.
-                Without types the PDF is split and its documents get no
-                type. 100 at most; the types and ``rules`` hold at most
+                identifiers are split.
+                Without types the PDF is split and every document's type is
+                None. 100 at most; the types and ``rules`` hold at most
                 50,000 characters, all told.
             rules (str, optional): How you want your documents split, in
                 your words.
@@ -113,11 +116,11 @@ class PageSplitClient:
             dict: The job: {'id', 'status', 'doc_id', 'configuration',
             'created_at', 'updated_at'}. 'status' is "pending", "running",
             "completed" or "failed". Completed, it also has 'documents', in
-            page order, each {'start_page', 'end_page'} with its 'type' (left
-            out for a document none of the types fits) and its 'identifier'
-            (for a type with an identifier_key), and 'usage' ({'pages',
-            'credits'}); failed, 'error_message'. Splitting costs $0.01 a
-            page.
+            page order, each {'start_page', 'end_page', 'type'} (a type is
+            None for a document none of the types fits) with its
+            'identifier' (for a type with an identifier_key; left out when
+            none is read), and 'usage' ({'pages', 'credits'}); failed,
+            'error_message'. Splitting costs $0.01 a page.
         """
         api = self.documents._api
         configuration: dict[str, Any] = {}
@@ -174,16 +177,24 @@ class PageSplitClient:
     def _done(self, job: dict, deadline: float, timeout: float) -> dict:
         import requests
         api = self.documents._api
+        interval = 2.0
+        poll_failures = 0
         while job["status"] in ("pending", "running"):
             if time.monotonic() > deadline:
                 raise PageIndexAPIError(
                     f"Split job {job['id']} is still {job['status']} after "
                     f"{int(timeout)}s. It goes on running in the cloud — read "
                     "it with get_split(job_id).")
-            time.sleep(1)
+            time.sleep(interval)
+            interval = min(interval * 1.5, 15.0)
             try:
                 job = api.get_split(job["id"])
+                poll_failures = 0
             except (PageIndexAPIError, requests.RequestException) as exc:
+                poll_failures += 1
+                if poll_failures < 3 and getattr(
+                        exc, "status_code", None) not in (401, 403, 404):
+                    continue
                 raise PageIndexAPIError(
                     f"Could not read split job {job['id']}: {exc}. It may "
                     "still be running in the cloud — read it with "

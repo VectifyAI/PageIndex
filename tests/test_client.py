@@ -2876,7 +2876,7 @@ def test_split_sends_a_file_with_its_job_and_waits_for_the_result(
     done = {"id": "spl_1", "status": "completed", "documents": [
         {"start_page": 1, "end_page": 1, "type": "Schedule K-1",
          "identifier": "ABC Partners LP"},
-        {"start_page": 2, "end_page": 2}]}
+        {"start_page": 2, "end_page": 2, "type": None}]}
     later = iter([{"id": "spl_1", "status": "running"}, done])
     def to(method, path, kw):
         if path == "/collections/":
@@ -2937,6 +2937,8 @@ def test_split_raises_when_the_job_fails(splitting):
     ("invoice", [{"name": "invoice"}]),
     ({"invoice": "A bill", "receipt": None},
      [{"name": "invoice", "description": "A bill"}, {"name": "receipt"}]),
+    ({"name": "Schedule K-1", "identifier_key": "the partner"},
+     [{"name": "Schedule K-1", "identifier_key": "the partner"}]),
 ])
 def test_split_takes_types_by_name(splitting, types, sent):
     client, calls, answers = splitting
@@ -2945,6 +2947,29 @@ def test_split_takes_types_by_name(splitting, types, sent):
 
     client.split("pi-1", types, wait=False)
     assert json.loads(calls[0]["data"]["configuration"]) == {"types": sent}
+
+
+def test_split_reads_its_job_again_after_a_failed_read_and_gives_up_on_the_third(
+        splitting, monkeypatch):
+    client, calls, answers = splitting
+    slept = []
+    monkeypatch.setattr("pageindex.page_split.time.sleep", slept.append)
+    done = {"id": "spl_1", "status": "completed", "documents": []}
+    bad = (502, {"detail": "Bad gateway"})
+    reads = iter([bad, bad, done])
+    answers.to = lambda method, path, kw: (
+        (202, {"id": "spl_1", "status": "pending", "doc_id": "pi-1"})
+        if method == "POST" else next(reads))
+
+    assert client.split("pi-1") == done
+    assert slept == [2.0, 3.0, 4.5]
+    reads = iter([bad, bad, bad])
+    with pytest.raises(PageIndexAPIError, match="read split job spl_1") as raised:
+        client.split("pi-1")
+    assert raised.value.status_code == 502
+    reads = iter([(404, {"detail": "No split job spl_1."})])
+    with pytest.raises(PageIndexAPIError, match="read split job spl_1"):
+        client.split("pi-1")
 
 
 def test_page_image_gives_the_picture(served):
