@@ -1,4 +1,4 @@
-"""Page Classify: the type of a PDF, or of each of its pages, among the classes
+"""Page Classify: the type of a PDF, or of each of its pages, among the types
 you name."""
 import os
 import time
@@ -10,17 +10,17 @@ from .page_extract import PageExtractClient
 
 COLLECTION = "Page Classify"
 
-Classes = Union[Mapping[str, Optional[str]], Iterable[Union[str, Mapping[str, Any]]]]
+Types = Union[Mapping[str, Optional[str]], Iterable[Union[str, Mapping[str, Any]]]]
 
 
-def _classes(classes: Classes) -> list[dict]:
-    """The API's classes: [{"name", "description"}]."""
-    if isinstance(classes, str):
-        classes = [classes]
-    if isinstance(classes, Mapping):
+def _types(types: Types) -> list[dict]:
+    """The API's types: [{"name", "description"}]."""
+    if isinstance(types, str):
+        types = [types]
+    if isinstance(types, Mapping):
         return [{"name": name, **({"description": about} if about else {})}
-                for name, about in classes.items()]
-    return [dict(c) if isinstance(c, Mapping) else {"name": c} for c in classes]
+                for name, about in types.items()]
+    return [dict(t) if isinstance(t, Mapping) else {"name": t} for t in types]
 
 
 class PageClassifyClient:
@@ -32,7 +32,7 @@ class PageClassifyClient:
             "invoice": "A bill asking for payment",
             "receipt": "Proof of a purchase already paid",
         })
-        job["class"]
+        job["type"]
 
     A PDF given by its path is uploaded to the "Page Classify" collection,
     with no outline built. The documents are the ones
@@ -58,7 +58,7 @@ class PageClassifyClient:
     def classify(
         self,
         document: Union[str, os.PathLike],
-        classes: Classes,
+        types: Types,
         *,
         granularity: str = "document",
         pages: Union[str, int, tuple[int, int], None] = None,
@@ -67,10 +67,10 @@ class PageClassifyClient:
         collection: Optional[str] = COLLECTION,
     ) -> dict[str, Any]:
         """
-        Classify a PDF, or each of its pages, among ``classes``.
+        Classify a PDF, or each of its pages, among ``types``.
 
-            job = client.classify("packet.pdf", classes, granularity="page")
-            [(p["page"], p["class"]) for p in job["pages"]]
+            job = client.classify("packet.pdf", types, granularity="page")
+            [(p["page"], p["type"]) for p in job["pages"]]
 
         Args:
             document (str): A PDF's path: the file is uploaded to
@@ -83,13 +83,13 @@ class PageClassifyClient:
                 the ``doc_id`` of an uploaded document: one still processing
                 is waited for first, and with ``wait=False`` raises
                 PageIndexAPIError (HTTP 409).
-            classes (dict | list | str): The classes, by name: {name:
+            types (dict | list | str): The types, by name: {name:
                 description} (a description may be None), a list of names,
                 or one name. 1 to 50; names and descriptions hold at most
                 8,000 characters, all told.
-            granularity (str): "document" (default): one class for the
+            granularity (str): "document" (default): one type for the
                 document, from its first 5 pages unless ``pages`` names
-                others. "page": a class for each page, every page unless
+                others. "page": a type for each page, every page unless
                 ``pages`` names fewer.
             pages (str | int | tuple, optional): Read these pages only:
                 "3-9", (3, 9) or 3.
@@ -109,16 +109,16 @@ class PageClassifyClient:
         Returns:
             dict: The job: {'id', 'status', 'doc_id', 'configuration',
             'created_at', 'updated_at'}. 'status' is "pending", "running",
-            "completed" or "failed". Completed, it also has 'class' and
-            'confidence' ("document"), or 'pages', each {'page', 'class',
-            'confidence'} ("page"); a class is None for a document or page of
-            none of the classes. And 'failed_pages' and 'usage' ({'pages',
+            "completed" or "failed". Completed, it also has 'type' and
+            'confidence' ("document"), or 'pages', each {'page', 'type',
+            'confidence'} ("page"); a type is None for a document or page of
+            none of the types. And 'failed_pages' and 'usage' ({'pages',
             'credits'}); failed, 'error_message'. Classifying costs $0.001 a
             page read.
         """
         api = self.documents._api
         configuration: dict[str, Any] = {
-            "classes": _classes(classes), "granularity": granularity}
+            "types": _types(types), "granularity": granularity}
         if isinstance(pages, tuple):
             pages = f"{pages[0]}-{pages[1]}"
         if pages is not None:

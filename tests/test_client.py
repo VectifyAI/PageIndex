@@ -2771,7 +2771,7 @@ def test_classify_sends_a_file_with_its_job_and_waits_for_the_result(
         classifying, sample_pdf):
     client, calls, answers = classifying
     done = {"id": "cls_1", "status": "completed", "pages": [
-        {"page": 3, "class": "invoice", "confidence": 0.9}]}
+        {"page": 3, "type": "invoice", "confidence": 0.9}]}
     later = iter([{"id": "cls_1", "status": "running"}, done])
     def to(method, path, kw):
         if path == "/collections/":
@@ -2791,7 +2791,7 @@ def test_classify_sends_a_file_with_its_job_and_waits_for_the_result(
     assert calls[1]["files"]["file"][0] == "sample.pdf"
     sent = calls[1]["data"]
     assert json.loads(sent.pop("configuration")) == {
-        "classes": [{"name": "invoice", "description": "A bill"}, {"name": "receipt"}],
+        "types": [{"name": "invoice", "description": "A bill"}, {"name": "receipt"}],
         "granularity": "page", "target_pages": "3-9"}
     assert sent == {"collection_id": "c-9"}
 
@@ -2815,7 +2815,7 @@ def test_classify_waits_for_a_file_stored_already_and_classifies_its_document(
     assert [(c["method"], c["path"]) for c in calls][-1] == ("POST", "/classify/")
     assert calls[-1]["data"]["doc_id"] == "pi-1"
     assert json.loads(calls[-1]["data"]["configuration"]) == {
-        "classes": [{"name": "invoice"}], "granularity": "document"}
+        "types": [{"name": "invoice"}], "granularity": "document"}
 
 
 def test_classify_raises_when_the_job_fails(classifying):
@@ -2830,13 +2830,13 @@ def test_classify_raises_when_the_job_fails(classifying):
     assert calls[0]["data"]["doc_id"] == "pi-1"
 
 
-def test_classify_takes_one_name_as_one_class(classifying):
+def test_classify_takes_one_name_as_one_type(classifying):
     client, calls, answers = classifying
     answers.to = lambda method, path, kw: (
         202, {"id": "cls_1", "status": "pending", "doc_id": "pi-1"})
 
     client.classify("pi-1", "email", wait=False)
-    assert json.loads(calls[0]["data"]["configuration"])["classes"] == [
+    assert json.loads(calls[0]["data"]["configuration"])["types"] == [
         {"name": "email"}]
 
 
@@ -2845,7 +2845,7 @@ def test_classify_raises_when_pages_could_not_be_read(classifying):
     answers.to = lambda method, path, kw: (
         (202, {"id": "cls_1", "status": "pending", "doc_id": "pi-1"})
         if method == "POST" else
-        {"id": "cls_1", "status": "completed", "class": "invoice",
+        {"id": "cls_1", "status": "completed", "type": "invoice",
          "confidence": 0.95, "failed_pages": [1, 2]})
 
     with pytest.raises(PageIndexAPIError, match="cls_1 has pages it could not "
