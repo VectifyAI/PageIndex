@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "pageindex"
-version = "0.8.1"
+version = "0.8.2"
 description = "Python SDK for PageIndex — reasoning-based, vectorless document retrieval, cloud and local"
 readme = "README.md"
 license = "MIT"
