@@ -138,8 +138,9 @@ class PageSearchClient:
             the page was read), with 'text' under ``include_text``.
             'failed_pages' are the pages that could not be judged, and
             'failed_documents' the documents that could not be judged or
-            searched: none of these is charged. 'processing_documents' were
-            not ready, and not searched. 'usage' is {'documents',
+            searched, or whose page search response could not be read.
+            'processing_documents' were not ready, and not searched. 'usage'
+            totals the responses received and is {'documents',
             'billable_documents', 'pages', 'billable_pages', 'questions',
             'credits', 'balance'}: what the search cost and what is left.
         """
@@ -197,6 +198,8 @@ class PageSearchClient:
             for doc in found:
                 asked.setdefault(doc["id"], []).append(k)
 
+        import requests
+
         def search_pages(doc_id: str):
             try:
                 return api.search_pages(
@@ -206,12 +209,15 @@ class PageSearchClient:
                 if exc.status_code == 402:
                     raise
                 return exc
+            except (requests.ConnectionError, requests.Timeout,
+                    requests.exceptions.ChunkedEncodingError) as exc:
+                return exc
 
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=8) as pool:
             opened = dict(zip(asked, pool.map(search_pages, asked)))
         done = [s for s in opened.values() if isinstance(s, dict)]
-        errors = [s for s in opened.values() if isinstance(s, PageIndexAPIError)]
+        errors = [s for s in opened.values() if isinstance(s, Exception)]
         if errors and not done:
             raise errors[0]
         results = []
