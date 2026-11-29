@@ -1063,7 +1063,7 @@ class CloudAPI:
         it, which is kept as a document.
 
         Args:
-            configuration (dict): {"classes": [{"name", "description"}],
+            configuration (dict): {"types": [{"name", "description"}],
                 "granularity", "target_pages"}.
             doc_id (str, optional): Document ID.
             file_path (str, optional): A PDF's path, in place of doc_id.
@@ -1116,7 +1116,7 @@ class CloudAPI:
 
         Returns:
             dict: {"id", "status", "doc_id", "configuration", "created_at",
-                "updated_at"}; completed: "class" and "confidence" (document)
+                "updated_at"}; completed: "type" and "confidence" (document)
                 or "pages" (page), "failed_pages" and "usage" too; failed:
                 "error_message" too.
         """
