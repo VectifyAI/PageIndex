@@ -120,7 +120,7 @@ class PageSplitClient:
             None for a document none of the types fits) with its
             'identifier' (for a type with an identifier_key; left out when
             none is read), and 'usage' ({'pages', 'credits'}); failed,
-            'error_message'. Splitting costs $0.01 a page.
+            'error_message'. Splitting costs $0.005 a page.
         """
         api = self.documents._api
         configuration: dict[str, Any] = {}
