@@ -1095,7 +1095,8 @@ class CloudAPI:
                     f"{self.BASE_URL}/classify/",
                     headers=self._headers(),
                     files={"file": (sanitize_filename(Path(file_path).name), f)},
-                    data=data
+                    data=data,
+                    timeout=(30, 600),
                 )
             if response.status_code == 409:
                 try:

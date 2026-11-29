@@ -4333,6 +4333,27 @@ def _flaky_server(fails, status=503, retry_after="0.01", stall=0.0):
         server.server_close()
 
 
+def test_classify_upload_read_timeout_does_not_resend(sample_pdf, monkeypatch):
+    import requests
+
+    with _flaky_server(fails=1, stall=1) as (url, hits):
+        documents = PageIndexClient(api_key="test-key")
+        documents.BASE_URL = url.rstrip("/")
+        session = documents._api._http
+        send = session.send
+
+        def shorten_timeout(request, **kwargs):
+            assert kwargs["timeout"] == (30, 600)
+            kwargs["timeout"] = (2, 0.1)
+            return send(request, **kwargs)
+
+        monkeypatch.setattr(session, "send", shorten_timeout)
+        client = PageClassifyClient(client=documents)
+        with pytest.raises(requests.exceptions.ReadTimeout):
+            client.classify(sample_pdf, ["invoice"], collection=None)
+        assert hits == ["POST"]
+
+
 @pytest.mark.parametrize("model, path", [("openai/gpt-x", "/v1"), ("anthropic/claude-x", "")])
 @pytest.mark.parametrize("status, hits", [(503, 3), (429, 3), (422, 1)])
 def test_litellm_errors_keep_the_shape_the_retry_rule_reads(monkeypatch, model, path,
