@@ -91,7 +91,7 @@ class PageSplitClient:
                 same file again uses the stored document. Or the ``doc_id``
                 of an uploaded document: one still processing is waited for
                 first, and with ``wait=False`` raises PageIndexAPIError
-                (HTTP 409). Every page is read, 1,000 at most.
+                (HTTP 409). Every page is read.
             types (dict | list | str, optional): The types to label the
                 documents with: {name: description} (a description may be
                 None), a list of names, one name, or a list of {"name",
