@@ -8,6 +8,36 @@ from pageindex.page_index_classic import (
 )
 
 
+def test_standard_pdf_can_describe_document_without_node_summaries(
+    sample_pdf, monkeypatch
+):
+    from pageindex import page_index_classic as classic
+    from pageindex.utils import ConfigLoader
+
+    async def parse(*args, **kwargs):
+        return [{"title": "Income", "start_index": 1, "end_index": 1}]
+
+    describe = Mock(return_value="A report on income.")
+    summarize = Mock()
+    monkeypatch.setattr(classic, "tree_parser", parse)
+    monkeypatch.setattr(classic, "generate_doc_description", describe)
+    monkeypatch.setattr(classic, "summarize_tree", summarize)
+    options = ConfigLoader().load({
+        "if_add_node_id": "no",
+        "if_add_node_summary": "no",
+        "if_add_doc_description": "yes",
+        "summary_model": "description-model",
+    })
+
+    result = classic.page_index_main(
+        sample_pdf, opt=options, logger=Mock(), page_list=[("Net income rose.", 4)]
+    )
+
+    assert result["doc_description"] == "A report on income."
+    describe.assert_called_once_with([{"title": "Income"}], model="description-model")
+    summarize.assert_not_called()
+
+
 class ProcessTocNoPageNumbersTest(unittest.TestCase):
     def test_rejects_same_length_reordered_llm_toc(self):
         toc = [
