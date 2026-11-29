@@ -2383,19 +2383,40 @@ class PageIndexClient:
 
     def get_document_id(self, name: str) -> str:
         """
-        Look up a document's ID by its name or path. A path like
-        ``"Research/Papers/attention.pdf"`` is accepted: the folder
-        part is stripped because document names are unique across
-        the library.
+        Look up a document's ID by name, or in cloud mode by its exact
+        library path, such as ``"Research/Papers/attention.pdf"``.
+        Local mode uses the file name only.
 
-        Raises PageIndexAPIError if no document with that name exists.
+        Raises PageIndexAPIError when the lookup has no match or is
+        ambiguous. Use the full path to distinguish same-name documents.
         """
-        name = name.rsplit("/", 1)[-1] if "/" in name else name
-        result = self._api.list_documents(limit=1, name=name)
-        docs = result.get("documents", [])
-        if docs:
-            return docs[0]["id"]
-        raise PageIndexAPIError(f"No document named {name!r} found.")
+        basename = name.rsplit("/", 1)[-1]
+        is_path = basename != name and bool(getattr(self, "api_key", None))
+        ids = set()
+        offset = 0
+        seen_pages = set()
+        while True:
+            result = self._api.list_documents(limit=100, offset=offset, name=basename)
+            docs = result.get("documents") or []
+            ids.update(
+                doc["id"] for doc in docs
+                if doc.get("name") == basename and (not is_path or doc.get("path") == name))
+            if len(ids) > 1:
+                raise PageIndexAPIError(f"{name!r} names multiple documents.")
+            offset += len(docs)
+            total = result.get("total")
+            if not docs or (isinstance(total, int) and offset >= total):
+                break
+            if not isinstance(total, int):
+                page_ids = frozenset(doc["id"] for doc in docs)
+                if page_ids in seen_pages:
+                    raise PageIndexAPIError("Document lookup pagination did not advance.")
+                seen_pages.add(page_ids)
+        if ids:
+            return next(iter(ids))
+        requested = "at path" if is_path else "named"
+        query = name if is_path else basename
+        raise PageIndexAPIError(f"No document {requested} {query!r} found.")
 
     def delete_document(self, doc_id: str) -> dict[str, Any]:
         """
