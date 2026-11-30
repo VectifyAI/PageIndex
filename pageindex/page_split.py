@@ -18,12 +18,12 @@ def _types(types: Types) -> list[dict]:
     if isinstance(types, str):
         types = [types]
     if isinstance(types, Mapping):
-        if "name" in types and (
-                types.keys() <= {"name", "description", "identifier_key"}):
+        if types.keys() & {"name", "description", "identifier_key", "identifier"}:
             raise PageIndexAPIError(
-                'types {"name": ...} could be one type or a type named "name": '
-                'pass one type in a list, [{"name": ..., "identifier_key": ...}], '
-                'and a type named "name" as [{"name": "name", "description": ...}].')
+                'types {"name": ...} could be one type or types named "name", '
+                '"description", "identifier_key" or "identifier": pass one '
+                'type in a list, [{"name": ..., "identifier_key": ...}], and a '
+                'type with such a name as [{"name": "name", "description": ...}].')
         return [{"name": name, **({"description": about} if about else {})}
                 for name, about in types.items()]
     return [dict(t) if isinstance(t, Mapping) else {"name": t} for t in types]

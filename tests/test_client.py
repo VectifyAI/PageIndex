@@ -2938,8 +2938,6 @@ def test_split_raises_when_the_job_fails(splitting):
     ("invoice", [{"name": "invoice"}]),
     ({"invoice": "A bill", "receipt": None},
      [{"name": "invoice", "description": "A bill"}, {"name": "receipt"}]),
-    ({"name": "A legal-name record", "invoice": None},
-     [{"name": "name", "description": "A legal-name record"}, {"name": "invoice"}]),
 ])
 def test_split_takes_types_by_name(splitting, types, sent):
     client, calls, answers = splitting
@@ -2952,7 +2950,10 @@ def test_split_takes_types_by_name(splitting, types, sent):
 
 @pytest.mark.parametrize("types", [
     {"name": "Schedule K-1", "identifier_key": "the partner"},
+    {"name": "Schedule K-1", "identifier": "the partner"},
+    {"Schedule K-1": "A partner's share", "identifier_key": "the partner"},
     {"name": "A legal-name record"},
+    {"name": "A legal-name record", "invoice": None},
 ])
 def test_split_refuses_types_that_read_as_one_type_or_as_names(splitting, types):
     client, calls, answers = splitting
