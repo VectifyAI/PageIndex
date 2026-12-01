@@ -1990,7 +1990,6 @@ def test_cloud_request_wiring(cloud, sample_pdf):
     assert calls[-1]["url"] == "https://api.pageindex.ai/doc/"
     assert calls[-1]["headers"] == {"api_key": "secret"}
     assert calls[-1]["data"] == {"if_retrieval": True}
-    assert "timeout" not in calls[-1]
 
     client.submit_document(sample_pdf, metadata={"project": "alpha"})
     assert calls[-1]["data"]["metadata"] == json.dumps({"project": "alpha"})
@@ -4540,6 +4539,80 @@ def test_cloud_client_sends_through_its_retrying_session(monkeypatch, call, stat
             with pytest.raises(PageIndexAPIError):
                 call(client)
     assert len(seen) == hits
+
+
+def _uploads_at(monkeypatch, url, connect, read):
+    """A cloud client on `url` whose requests have their connect and read limits, where set, cut to these."""
+    client = PageIndexClient(api_key="k")
+    monkeypatch.setattr(client, "BASE_URL", url.rstrip("/"))
+    session = client._api._http
+    send = session.send
+
+    def cut(request, **kwargs):
+        limits = kwargs.get("timeout")
+        if limits is not None:
+            kwargs["timeout"] = tuple(None if t is None else s for t, s in zip(limits, (connect, read)))
+        return send(request, **kwargs)
+
+    monkeypatch.setattr(session, "send", cut)
+    return client
+
+
+@pytest.mark.parametrize("upload", [
+    lambda c, pdf: c.submit_document(pdf),
+    lambda c, pdf: PageClassifyClient(client=c).classify(pdf, ["invoice"], wait=False, collection=None),
+    lambda c, pdf: PageSplitClient(client=c).split(pdf, wait=False, collection=None)],
+    ids=["document", "classify", "split"])
+def test_an_upload_the_server_does_not_answer_times_out_and_is_sent_once(monkeypatch, sample_pdf, upload):
+    """A file upload waits a bounded time for its answer, as every other request does, and the POST is
+    not sent again."""
+    import requests
+    with _flaky_server(fails=1, stall=1) as (url, seen):
+        client = _uploads_at(monkeypatch, url, 0.3, 0.3)
+        with pytest.raises(requests.ReadTimeout):
+            upload(client, sample_pdf)
+    assert seen == ["POST"]
+
+
+def test_an_upload_takes_as_long_as_its_file_takes_to_send(monkeypatch, tmp_path, sample_pdf):
+    """The time limits of an upload do not cap sending its file: requests sends the body in one write,
+    which a connect timeout would cap as a whole, failing a large file on a slow line."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import socket
+    import threading
+    received = []
+
+    class SlowReader(BaseHTTPRequestHandler):
+        def do_POST(self):
+            left = int(self.headers["content-length"])
+            while left:
+                left -= len(self.rfile.read(min(65536, left)))
+                threading.Event().wait(0.01)  # about 6 MB a second
+            received.append(int(self.headers["content-length"]))
+            self.send_response(200)
+            self.send_header("content-length", "18")
+            self.end_headers()
+            self.wfile.write(b'{"doc_id": "pi-1"}')
+
+        def log_message(self, format, *args):
+            pass
+
+    class Server(ThreadingHTTPServer):
+        def server_bind(self):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+            super().server_bind()
+
+    big = tmp_path / "big.pdf"
+    big.write_bytes(Path(sample_pdf).read_bytes() + b"\n%" + b"x" * 12_000_000)
+    server = Server(("127.0.0.1", 0), SlowReader)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        client = _uploads_at(monkeypatch, f"http://127.0.0.1:{server.server_address[1]}/", 0.5, 10)
+        assert client.submit_document(str(big)) == {"doc_id": "pi-1"}
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert len(received) == 1 and received[0] > 12_000_000
 
 
 def test_cloud_client_pools_apart_from_its_forked_children(monkeypatch):

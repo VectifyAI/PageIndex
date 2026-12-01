@@ -11,6 +11,10 @@ from .errors import PageIndexAPIError
 from .naming import sanitize_filename, validate_folder_name
 from .retry import cloud_session
 
+# An upload has no time limit while its file is sent: requests sends the body in one write, which a
+# connect timeout would cap as a whole. Once it is sent, the answer is waited for at most 600 s.
+UPLOAD_TIMEOUT = (None, 600)
+
 
 def _enc(value: str) -> str:
     """URL-encode a path segment (ids may contain / ? # or spaces)."""
@@ -124,7 +128,8 @@ class CloudAPI:
                 f"{self.BASE_URL}/doc/",
                 headers=self._headers(),
                 files={'file': (sanitize_filename(Path(file_path).name), f)},
-                data=data
+                data=data,
+                timeout=UPLOAD_TIMEOUT
             )
 
         if response.status_code == 409 and extract is not None:
@@ -1095,7 +1100,8 @@ class CloudAPI:
                     f"{self.BASE_URL}/classify/",
                     headers=self._headers(),
                     files={"file": (sanitize_filename(Path(file_path).name), f)},
-                    data=data
+                    data=data,
+                    timeout=UPLOAD_TIMEOUT
                 )
             if response.status_code == 409:
                 try:
@@ -1178,7 +1184,8 @@ class CloudAPI:
                     f"{self.BASE_URL}/split/",
                     headers=self._headers(),
                     files={"file": (sanitize_filename(Path(file_path).name), f)},
-                    data=data
+                    data=data,
+                    timeout=UPLOAD_TIMEOUT
                 )
             if response.status_code == 409:
                 try:

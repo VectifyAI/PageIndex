@@ -27,8 +27,8 @@ exclude = ["pageindex/flash/assets"]
 [tool.poetry.dependencies]
 python = ">=3.10"
 requests = ">=2.28.0"
-# MCP retries use Retry(allowed_methods=...), added in urllib3 1.26.
-urllib3 = ">=1.26"
+# Older releases keep a reused connection's last timeout, which caps sending an upload.
+urllib3 = ">=1.26.15"
 openai = ">=2.45.0"
 # Older releases break resending streamed chat `messages`: a tool turn
 # loses its empty content (0.18.1), Claude thinking fails validation (<0.20).
