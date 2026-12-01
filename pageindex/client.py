@@ -1252,28 +1252,55 @@ class PageIndexClient:
     def _wait_for_outline(self, doc_id: str, outline_structure: Optional[str],
                           timeout: float,
                           index_status: Optional[str] = None) -> None:
+        import requests
+        from .retry import RETRY_STATUS
+
         api = self._require_cloud("An outline is cloud-only.")
-        read = None
-        if index_status is None:
-            read = api.get_outline(doc_id)
-            index_status = read["index_status"]
         deadline = time.monotonic() + timeout
-        while index_status in ("queued", "processing"):
+        interval = 2
+
+        def wait_for_poll() -> None:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(interval, remaining))
             if time.monotonic() >= deadline:
                 raise PageIndexAPIError(
                     f"Timed out after {int(timeout)}s waiting for the outline "
                     f"(doc_id: {doc_id}, index_status: {index_status}). It "
                     "goes on being built in the cloud — read "
                     "get_outline(doc_id)['index_status'].")
-            time.sleep(2)
-            read = api.get_outline(doc_id)
+
+        def read_outline() -> dict[str, Any]:
+            failures = 0
+            while True:
+                try:
+                    return api.get_outline(doc_id)
+                except (PageIndexAPIError, requests.ConnectionError, requests.Timeout) as exc:
+                    if isinstance(exc, PageIndexAPIError):
+                        status = exc.status_code or 0
+                        if status not in RETRY_STATUS and not 500 <= status < 600:
+                            raise
+                    failures += 1
+                    if failures >= 3:
+                        raise
+                    # The request adapter already retried this GET. A longer
+                    # outline wait can tolerate brief outages between polls.
+                    wait_for_poll()
+
+        read = None
+        if index_status is None:
+            read = read_outline()
+            index_status = read["index_status"]
+        while index_status in ("queued", "processing"):
+            wait_for_poll()
+            read = read_outline()
             index_status = read["index_status"]
         if index_status != "completed":
             raise PageIndexAPIError(
                 f"The outline could not be built (doc_id: {doc_id}, "
                 f"index_status: {index_status}).")
         if outline_structure:
-            read = read or api.get_outline(doc_id)
+            read = read or read_outline()
             if read["outline_structure"] not in (outline_structure, "hierarchical"):
                 raise PageIndexAPIError(
                     f"The {outline_structure} outline could not be built "
