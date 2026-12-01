@@ -4541,8 +4541,8 @@ def test_cloud_client_sends_through_its_retrying_session(monkeypatch, call, stat
     assert len(seen) == hits
 
 
-def _uploads_at(monkeypatch, url, seconds):
-    """A cloud client on `url` whose requests have each of their time limits cut to `seconds`."""
+def _uploads_at(monkeypatch, url, connect, read):
+    """A cloud client on `url` whose requests have their connect and read limits, where set, cut to these."""
     client = PageIndexClient(api_key="k")
     monkeypatch.setattr(client, "BASE_URL", url.rstrip("/"))
     session = client._api._http
@@ -4551,7 +4551,7 @@ def _uploads_at(monkeypatch, url, seconds):
     def cut(request, **kwargs):
         limits = kwargs.get("timeout")
         if limits is not None:
-            kwargs["timeout"] = tuple(None if t is None else seconds for t in limits)
+            kwargs["timeout"] = tuple(None if t is None else s for t, s in zip(limits, (connect, read)))
         return send(request, **kwargs)
 
     monkeypatch.setattr(session, "send", cut)
@@ -4568,7 +4568,7 @@ def test_an_upload_the_server_does_not_answer_times_out_and_is_sent_once(monkeyp
     not sent again."""
     import requests
     with _flaky_server(fails=1, stall=1) as (url, seen):
-        client = _uploads_at(monkeypatch, url, 0.3)
+        client = _uploads_at(monkeypatch, url, 0.3, 0.3)
         with pytest.raises(requests.ReadTimeout):
             upload(client, sample_pdf)
     assert seen == ["POST"]
@@ -4607,7 +4607,7 @@ def test_an_upload_takes_as_long_as_its_file_takes_to_send(monkeypatch, tmp_path
     server = Server(("127.0.0.1", 0), SlowReader)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        client = _uploads_at(monkeypatch, f"http://127.0.0.1:{server.server_address[1]}/", 0.5)
+        client = _uploads_at(monkeypatch, f"http://127.0.0.1:{server.server_address[1]}/", 0.5, 10)
         assert client.submit_document(str(big)) == {"doc_id": "pi-1"}
     finally:
         server.shutdown()
