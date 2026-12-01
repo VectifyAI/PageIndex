@@ -3574,7 +3574,10 @@ def test_folder_and_document_paths(cloud, monkeypatch):
             name = kw.get("params", {}).get("name", "")
             docs = [{"id": did, "name": f"{did}.pdf"}
                     for did in doc_folders if f"{did}.pdf" == name]
-            return FakeResponse({"documents": docs})
+            for item in docs:
+                if item["id"] == "pi-nested":
+                    item["path"] = "Research/Papers/pi-nested.pdf"
+            return FakeResponse({"documents": docs, "total": len(docs)})
         return FakeResponse({})
     _patch_requests(monkeypatch, handler)
 
@@ -3599,6 +3602,40 @@ def test_folder_and_document_paths(cloud, monkeypatch):
     folders[:] = [{"id": "a", "name": "A", "parent_folder_id": "b"},
                   {"id": "b", "name": "B", "parent_folder_id": "a"}]
     assert client.get_folder_path("a") == "B/A"
+
+
+def test_get_document_id_matches_the_full_library_path(cloud, monkeypatch):
+    client, _, _ = cloud
+    documents = [
+        {"id": "similar", "name": "Earlier Q3.pdf", "path": "Earlier Q3.pdf"},
+        {"id": "latest", "name": "Q3.pdf", "path": "Research/Q3.pdf"},
+        {"id": "older", "name": "Q3.pdf", "path": "Archive/Q3.pdf"},
+    ]
+
+    def handler(method, url, kw):
+        assert method == "GET" and url.endswith("/docs/")
+        assert kw["params"]["name"] == "Q3.pdf"
+        offset = kw["params"]["offset"]
+        return FakeResponse({"documents": documents[offset:offset + 1], "total": 3})
+
+    _patch_requests(monkeypatch, handler)
+    assert client.get_document_id("Archive/Q3.pdf") == "older"
+    with pytest.raises(PageIndexAPIError, match="No document at path 'Missing/Q3.pdf'"):
+        client.get_document_id("Missing/Q3.pdf")
+    with pytest.raises(PageIndexAPIError, match="names multiple documents"):
+        client.get_document_id("Q3.pdf")
+
+
+def test_get_document_id_stops_if_listing_repeats_a_page_without_total(cloud):
+    client, calls, fake = cloud
+    fake.payload = {"documents": [{"id": "pi-1", "name": "Q3.pdf"}]}
+    with pytest.raises(PageIndexAPIError, match="pagination did not advance"):
+        client.get_document_id("Q3.pdf")
+    assert [call["params"]["offset"] for call in calls] == [0, 1]
+
+
+def test_local_get_document_id_uses_the_basename(local_client, indexed_doc):
+    assert local_client.get_document_id("incoming/sample.pdf") == indexed_doc
 
 
 def test_cloud_chat_stream_parsing(cloud, monkeypatch):
