@@ -15,6 +15,7 @@ from unittest import mock
 
 import httpx
 import pytest
+import requests
 
 import pageindex.flash
 import pageindex.utils
@@ -2356,7 +2357,10 @@ def _pages_found(path, kw):
                       "billable_pages": 10, "credits": 0.11, "balance": 49.89}}
 
 
-def test_search_across_documents(searching):
+@pytest.mark.parametrize("failed_read", [
+    None, requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError,
+])
+def test_search_across_documents(searching, failed_read):
     client, calls, answers = searching
     a, b, c = (_found_document(doc_id, r) for doc_id, r in (("a", 0.9), ("b", 0.8), ("c", 0.7)))
     judged = _documents_found([a, b, c], [b])
@@ -2364,6 +2368,8 @@ def test_search_across_documents(searching):
         if path == "/docs/search/":
             return judged
         if path.startswith("/doc/a/"):
+            if failed_read is not None:
+                raise failed_read("Could not read search response")
             return 409, {"detail": "The document's pages are not ready."}
         return _pages_found(path, kw)
     answers.to = to
@@ -2418,6 +2424,14 @@ def test_search_across_documents_raises_what_it_cannot_answer(searching):
     with pytest.raises(PageIndexAPIError, match="try again") as raised:
         client.search(["q1", "q2"])
     assert raised.value.status_code == 503
+
+    def disconnected(method, path, kw):
+        if path == "/docs/search/":
+            return judged
+        raise requests.ConnectionError("Search connection dropped")
+    answers.to = disconnected
+    with pytest.raises(requests.ConnectionError, match="Search connection dropped"):
+        client.search(["q1", "q2"])
 
     # no document likely to answer: nothing to search, and nothing failed
     answers.to = lambda method, path, kw: _documents_found([], [])
