@@ -1892,19 +1892,22 @@ class PageIndexClient:
                 given = extra_body or {}
                 # Anthropic's effort takes no "none": a Claude model's own
                 # thinking switch stands in, unless the caller sent one.
-                swap = (reasoning_effort == "none" and "thinking" not in given
+                swap = (reasoning_effort == "none"
                         and claude_none_switch(model or self.chat_model))
-                if swap and "reasoning_effort" in swap:
+                if swap and "thinking" in given:
+                    body = given
+                elif swap and "reasoning_effort" in swap:
                     raise PageIndexAPIError(
                         f"{model or self.chat_model} can't turn thinking off, "
                         "so it can't honor reasoning_effort='none'; pass "
                         "'low' or leave it unset.")
-                # Anthropic's own effort field, beside the caller's other
-                # output_config keys — theirs still win.
-                body = {**given, **swap} if swap else {
-                    **given, "output_config": {
-                        "effort": reasoning_effort,
-                        **given.get("output_config", {})}}
+                else:
+                    # Anthropic's own effort field, beside the caller's other
+                    # output_config keys — theirs still win.
+                    body = {**given, **swap} if swap else {
+                        **given, "output_config": {
+                            "effort": reasoning_effort,
+                            **given.get("output_config", {})}}
             return self._messages(
                 messages, model=model, stream=stream, doc_id=doc_id,
                 folder_id=folder_id, collection_id=collection_id,
