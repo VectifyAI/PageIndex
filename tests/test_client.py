@@ -2347,6 +2347,51 @@ def test_delete_folder(served):
     assert raised.value.status_code == 409
 
 
+def test_a_folder_or_collection_delete_sent_again_after_a_server_error_adds_up_its_counts(
+        served, monkeypatch):
+    client, calls, answers = served
+    monkeypatch.setattr("pageindex.cloud_api.time.sleep", lambda s: None)
+
+    def tries(*replies):
+        replies = iter(replies)
+        def answer(method, path, kw):
+            status, payload = next(replies)
+            reply = FakeResponse(payload, status_code=status, text=json.dumps(payload))
+            if isinstance(payload, str):
+                reply.json = lambda: json.loads(payload)
+            reply.headers = {}
+            return reply
+        answers.to = answer
+        calls.clear()
+
+    part = (500, {"detail": {"code": "folder_delete_incomplete", "deleted_documents": 6,
+                             "deleted_folders": 0, "surviving_folders": 2}})
+    tries(part, (200, {"folder_id": "f/1", "deleted": True, "deleted_documents": 4,
+                       "deleted_folders": 2, "surviving_folders": 0}))
+    assert client.delete_folder("f/1") == {"folder_id": "f/1", "deleted": True,
+                                           "deleted_documents": 10, "deleted_folders": 2,
+                                           "surviving_folders": 0}
+    assert len(calls) == 2
+
+    tries(part, part, part)
+    with pytest.raises(PageIndexAPIError, match=re.escape(
+            "Over 3 tries: {'deleted_documents': 18, 'deleted_folders': 0}.")) as raised:
+        client.delete_folder("f/1")
+    assert (raised.value.status_code, len(calls)) == (500, 3)
+
+    tries((409, {"detail": {"deleted_documents": 1, "deleted_folders": 0}}))
+    with pytest.raises(PageIndexAPIError) as raised:
+        client.delete_folder("f/1")
+    assert (raised.value.status_code, len(calls), "tries" in str(raised.value)) == (409, 1, False)
+
+    tries((502, "<html>Bad gateway</html>"),
+          (200, {"collection_id": "c/1", "deleted": True, "deleted_documents": 3}))
+    assert client.delete_collection("c/1")["deleted_documents"] == 3
+    tries((500, {"detail": {"deleted_documents": 2}}), (409, {"detail": {"deleted_documents": 1}}))
+    with pytest.raises(PageIndexAPIError, match=re.escape("Over 2 tries: {'deleted_documents': 3}.")):
+        client.delete_collection("c/1")
+
+
 def test_a_file_stored_under_another_name_warns_at_the_call_that_sent_it(
         extracting, classifying, splitting, sample_pdf):
     answers = extracting[2]
@@ -4828,6 +4873,14 @@ def test_cloud_session_retries_what_is_safe_to_repeat(method, status, hits):
     from pageindex.retry import cloud_session
     with _flaky_server(fails=2, status=status) as (url, seen):
         response = cloud_session().request(method, url)
+    assert (len(seen), response.status_code) == (hits, 200 if hits > 1 else status)
+
+
+@pytest.mark.parametrize("status, hits", [(503, 1), (500, 1), (429, 3)])
+def test_a_cloud_session_without_server_errors_leaves_a_5xx_to_its_caller(status, hits):
+    from pageindex.retry import cloud_session
+    with _flaky_server(fails=2, status=status) as (url, seen):
+        response = cloud_session(server_errors=False).delete(url)
     assert (len(seen), response.status_code) == (hits, 200 if hits > 1 else status)
 
 
