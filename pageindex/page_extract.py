@@ -214,13 +214,15 @@ class PageExtractClient:
         api = self.documents._api
         poll_failures = 0
         while job["status"] in ("pending", "running"):
-            if time.monotonic() > deadline:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(3, remaining))
+            if time.monotonic() >= deadline:
                 raise PageIndexAPIError(
                     f"Extract job {job['id']} is still {job['status']} after "
-                    f"{int(timeout)}s. It goes on running in the cloud — read "
+                    f"{timeout:g}s. It goes on running in the cloud — read "
                     "it with get_extract(job_id), or stop it with "
                     "cancel_extract(job_id).")
-            time.sleep(3)
             try:
                 job = api.get_extract(job["id"])
                 poll_failures = 0
@@ -248,9 +250,8 @@ class PageExtractClient:
         was cancelled, or is not done within ``timeout`` seconds (it goes on
         running).
         """
-        return self._done(
-            self.documents._api.get_extract(job_id),
-            time.monotonic() + timeout, timeout)
+        deadline = time.monotonic() + timeout
+        return self._done(self.documents._api.get_extract(job_id), deadline, timeout)
 
     def get_extract(self, job_id: str) -> dict[str, Any]:
         """
