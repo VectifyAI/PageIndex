@@ -937,15 +937,9 @@ class PageIndexClient:
             outline_structure=outline_structure)
 
     def _upload(self, file_path: str, wait: bool, timeout: float = 1800.0,
-                **options) -> dict[str, Any]:
+                *, stacklevel: int = 3, **options) -> dict[str, Any]:
         result = self._api.submit_document(file_path=file_path, **options)
-        stored = result.get("name")
-        if stored and stored != os.path.basename(file_path):
-            warnings.warn(
-                f'Document "{os.path.basename(file_path)}" was stored as '
-                f'"{stored}".',
-                stacklevel=3,
-            )
+        _warn_stored_as(file_path, result.get("name"), stacklevel + 1)
         if wait:
             deadline = time.monotonic() + timeout
             self._wait_until_ready(result["doc_id"], timeout)
@@ -1260,6 +1254,18 @@ class PageIndexClient:
                 f"Document '{doc_id}' has no outline (index_status: skipped). "
                 "Build one with build_outline(doc_id).")
         return read
+
+    def wait_outline(self, doc_id: str, timeout: float = 1800.0) -> dict[str, Any]:
+        """
+        Wait until a cloud document's outline is built, and return it as
+        ``get_outline()`` does. Raises PageIndexAPIError if it could not be
+        built, if the document has no outline and none is being built, or if
+        it is not done within ``timeout`` seconds (it goes on in the cloud).
+        Cloud-only: local mode raises PageIndexAPIError.
+        """
+        self._wait_for_outline(
+            doc_id, None, timeout, self.get_outline(doc_id)["index_status"])
+        return self.get_outline(doc_id)
 
     def _wait_for_outline(self, doc_id: str, outline_structure: Optional[str],
                           timeout: float,
@@ -3196,6 +3202,22 @@ class PageIndexClient:
             parent_folder_id=parent_folder_id,
         )
 
+    def delete_folder(self, folder_id: str) -> dict[str, Any]:
+        """
+        Delete a folder, with every document and subfolder in it. A document
+        still queued or processing stays, with its folder, while the rest is
+        deleted, and PageIndexAPIError (HTTP 409) is raised: call again once
+        it has finished. Cloud-only: local mode raises PageIndexAPIError.
+
+        Returns:
+            dict: {'folder_id', 'deleted': True, 'deleted_documents',
+            'deleted_folders', 'surviving_folders'}.
+        """
+        return self._require_cloud(
+            "delete_folder is cloud-only — folders are not supported in local "
+            "mode. Create the client with an api_key to use folders."
+        ).delete_folder(folder_id=folder_id)
+
     # ---------- COLLECTION MANAGEMENT ----------
 
     def create_collection(
@@ -3556,6 +3578,25 @@ def _renamed(method: str, name: str, value: Any, **earlier: Any) -> Any:
             "removed in a future release.", DeprecationWarning, stacklevel=3)
         value = given
     return value
+
+
+def _warn_stored_as(file_path: str, stored: Optional[str], stacklevel: int) -> None:
+    given = os.path.basename(file_path)
+    if stored and stored != given:
+        warnings.warn(
+            f'Document "{given}" was stored as "{stored}".', stacklevel=stacklevel)
+
+
+def _warn_job_file_stored_as(documents: PageIndexClient, file_path: str,
+                             doc_id: str) -> None:
+    """An upload's stored-name warning, for a file sent with a job. The job
+    has started: a failed read of the name gives no warning."""
+    import requests
+    try:
+        stored = documents.get_document(doc_id).get("name")
+    except (PageIndexAPIError, requests.RequestException):
+        return
+    _warn_stored_as(file_path, stored, 4)
 
 
 def _pageindex_alias(name: str) -> property:

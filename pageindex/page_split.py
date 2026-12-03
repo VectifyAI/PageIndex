@@ -4,7 +4,7 @@ import os
 import time
 from typing import Any, Iterable, Mapping, Optional, Union
 
-from .client import PageIndexClient, _cloud_client
+from .client import PageIndexClient, _cloud_client, _warn_job_file_stored_as
 from .errors import PageIndexAPIError
 from .page_extract import PageExtractClient
 
@@ -87,7 +87,9 @@ class PageSplitClient:
                 the job completes; a job that fails is not charged, and
                 leaves a file it uploaded as a failed document, with its name
                 and file but no pages, until you delete it. Uploading the
-                same file again uses the stored document. Or the ``doc_id``
+                same file again uses the stored document: one still
+                processing is waited for first, with ``wait=False`` too. Or
+                the ``doc_id``
                 of an uploaded document: one still processing is waited for
                 first, and with ``wait=False`` raises PageIndexAPIError
                 (HTTP 409). Every page is read.
@@ -136,6 +138,8 @@ class PageSplitClient:
             for last in (False, True):
                 job = self._send(document, collection, configuration)
                 if "id" in job:
+                    _warn_job_file_stored_as(
+                        self.documents, document, job["doc_id"])
                     return self._done(job, deadline, timeout) if wait else job
                 # The file is stored already, and its document still processing.
                 try:

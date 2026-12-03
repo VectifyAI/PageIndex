@@ -181,8 +181,9 @@ class PageSearchClient:
             first, last = pages or (None, None)
         else:
             try:
-                start, _, end = str(pages).partition("-")
-                first, last = int(start), int(end or start)
+                start, dash, end = str(pages).partition("-")
+                first = int(start)
+                last = int(end) if dash else first
             except ValueError:
                 raise PageIndexAPIError(
                     'pages is one page or a range: "3-9", (3, 9) or 3.') from None

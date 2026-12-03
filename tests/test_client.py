@@ -1912,6 +1912,8 @@ def test_folders_are_cloud_only(local_client):
     with pytest.raises(PageIndexAPIError, match="cloud-only"):
         local_client.list_folders()
     with pytest.raises(PageIndexAPIError, match="cloud-only"):
+        local_client.delete_folder("f")
+    with pytest.raises(PageIndexAPIError, match="cloud-only"):
         local_client.create_metadata_schema("f", {"year": {"type": "number"}})
     with pytest.raises(PageIndexAPIError, match="cloud-only"):
         local_client.get_metadata_schema("f")
@@ -2270,6 +2272,77 @@ def test_build_outline_reads_the_outline_again_after_a_failed_read(serving):
     assert len(calls) == 2
 
 
+def test_wait_outline_waits_for_an_outline_being_built(serving):
+    client, calls, serve = serving
+    built = {"index_status": "completed", "outline_structure": "flat",
+             "result": {"pages": 2, "outline": []}}
+
+    serve({"index_status": "queued"}, {"index_status": "processing"},
+          {"index_status": "completed"}, dict(built))
+    assert client.wait_outline("pi/1") == built
+    assert [(c["method"], c["path"]) for c in calls] == [
+        ("GET", "/doc/pi%2F1/?type=outline")] * 4
+
+    serve({"index_status": "skipped"})
+    with pytest.raises(PageIndexAPIError, match="has no outline"):
+        client.wait_outline("pi/1")
+    serve({"index_status": "queued"}, {"index_status": "failed"})
+    with pytest.raises(PageIndexAPIError, match="could not be built"):
+        client.wait_outline("pi/1")
+    serve({"index_status": "queued"})
+    with pytest.raises(PageIndexAPIError, match="Timed out"):
+        client.wait_outline("pi/1", timeout=-1)
+
+
+def test_delete_folder(served):
+    client, calls, answers = served
+    gone = {"folder_id": "f/1", "deleted": True, "deleted_documents": 2,
+            "deleted_folders": 1, "surviving_folders": 0}
+
+    answers.to = lambda method, path, kw: gone
+    assert client.delete_folder("f/1") == gone
+    assert (calls[-1]["method"], calls[-1]["path"]) == ("DELETE", "/folder/f%2F1/")
+
+    answers.to = lambda method, path, kw: (
+        409, {"detail": {"message": "documents are still processing"}})
+    with pytest.raises(PageIndexAPIError, match="still processing") as raised:
+        client.delete_folder("f/1")
+    assert raised.value.status_code == 409
+
+
+def test_a_file_stored_under_another_name_warns_at_the_call_that_sent_it(
+        extracting, classifying, splitting, sample_pdf):
+    answers = extracting[2]
+    started = 202, {"id": "job_1", "status": "pending", "doc_id": "pi-1"}
+    def to(method, path, kw):
+        if path == "/doc/":
+            return {"doc_id": "pi-1", "name": "sample_1.pdf",
+                    "extract_job_id": "ext_1"}
+        if path == "/doc/pi-1/metadata/":
+            return {"id": "pi-1", "name": "sample_1.pdf"}
+        return started if method == "POST" else started[1]
+    answers.to = to
+    calls = (
+        lambda: extracting[0].extract(
+            sample_pdf, {"type": "object"}, wait=False, collection=None),
+        lambda: classifying[0].classify(
+            sample_pdf, ["invoice"], wait=False, collection=None),
+        lambda: splitting[0].split(sample_pdf, wait=False, collection=None),
+    )
+
+    for call in calls:
+        with pytest.warns(UserWarning, match='stored as "sample_1.pdf"') as record:
+            call()
+        assert [w.filename for w in record
+                if "stored as" in str(w.message)] == [__file__]
+
+    # The job has started: a name that cannot be read costs the warning alone.
+    answers.to = lambda method, path, kw: (
+        started if method == "POST" else (502, {"detail": "Bad gateway"}))
+    for call in calls[1:]:
+        assert call()["id"] == "job_1"
+
+
 def test_an_upload_that_names_its_outline_waits_for_it_too(serving, sample_pdf):
     client, calls, serve = serving
     stored = {"doc_id": "pi-1", "name": "sample.pdf"}
@@ -2319,6 +2392,8 @@ def test_outlines_are_cloud_only(local_client, sample_pdf):
         local_client.build_outline("d")
     with pytest.raises(PageIndexAPIError, match="get_outline is cloud-only"):
         local_client.get_outline("d")
+    with pytest.raises(PageIndexAPIError, match="cloud-only"):
+        local_client.wait_outline("d")
     with pytest.raises(PageIndexAPIError, match="outline_structure is not supported"):
         local_client.submit_document(sample_pdf, outline_structure="flat")
 
@@ -2464,6 +2539,7 @@ def test_search_refuses_arguments_that_do_not_go_together(searching):
                    {"doc_id": ["d"], "pages": "2-5"},
                    {"collection_id": "c", "pages": (1, 2)},
                    {"doc_id": "d", "pages": "two"},
+                   {"doc_id": "d", "pages": "3-"},
                    {"doc_id": "d", "pages": 2, "start_page": 2},
                    {"max_documents": 2, "document_top_k": 2},
                    {"max_documents": 11},
@@ -2869,6 +2945,8 @@ def test_classify_sends_a_file_with_its_job_and_waits_for_the_result(
             return {"collections": [{"id": "c-9", "name": "Page Classify"}], "total": 1}
         if path == "/classify/":
             return 202, {"id": "cls_1", "status": "pending", "doc_id": "pi-1"}
+        if path == "/doc/pi-1/metadata/":
+            return {"id": "pi-1", "name": "sample.pdf"}
         return next(later)
     answers.to = to
 
@@ -2878,6 +2956,7 @@ def test_classify_sends_a_file_with_its_job_and_waits_for_the_result(
     assert job == done
     assert [(c["method"], c["path"]) for c in calls] == [
         ("GET", "/collections/"), ("POST", "/classify/"),
+        ("GET", "/doc/pi-1/metadata/"),
         ("GET", "/classify/cls_1/"), ("GET", "/classify/cls_1/")]
     assert calls[1]["files"]["file"][0] == "sample.pdf"
     sent = calls[1]["data"]
@@ -3007,6 +3086,8 @@ def test_split_sends_a_file_with_its_job_and_waits_for_the_result(
             return {"collections": [{"id": "c-9", "name": "Page Split"}], "total": 1}
         if path == "/split/":
             return 202, {"id": "spl_1", "status": "pending", "doc_id": "pi-1"}
+        if path == "/doc/pi-1/metadata/":
+            return {"id": "pi-1", "name": "sample.pdf"}
         return next(later)
     answers.to = to
     k1 = {"name": "Schedule K-1", "identifier_key": "the partner the K-1 is for"}
@@ -3016,6 +3097,7 @@ def test_split_sends_a_file_with_its_job_and_waits_for_the_result(
     assert job == done
     assert [(c["method"], c["path"]) for c in calls] == [
         ("GET", "/collections/"), ("POST", "/split/"),
+        ("GET", "/doc/pi-1/metadata/"),
         ("GET", "/split/spl_1/"), ("GET", "/split/spl_1/")]
     assert calls[1]["files"]["file"][0] == "sample.pdf"
     sent = calls[1]["data"]

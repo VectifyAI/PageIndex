@@ -697,6 +697,28 @@ class CloudAPI:
                 status_code=response.status_code)
         return response.json()
 
+    def delete_folder(self, folder_id: str) -> Dict[str, Any]:
+        """
+        Delete a folder, with every document and subfolder in it.
+
+        Args:
+            folder_id (str): Folder ID.
+
+        Returns:
+            dict: {"folder_id": ..., "deleted": True, "deleted_documents": ...,
+                "deleted_folders": ..., "surviving_folders": ...}
+        """
+        response = self._http.delete(
+            f"{self.BASE_URL}/folder/{_enc(folder_id)}/",
+            headers=self._headers(),
+            timeout=600
+        )
+        if response.status_code != 200:
+            raise PageIndexAPIError(
+                f"Failed to delete folder: {response.text}",
+                status_code=response.status_code)
+        return response.json()
+
     # ---------- COLLECTION MANAGEMENT ----------
 
     def create_collection(self, name: str, description: Optional[str] = None) -> Dict[str, Any]:

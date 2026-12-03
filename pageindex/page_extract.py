@@ -67,7 +67,8 @@ class PageExtractClient:
                 until you delete it. Uploading the same file again uses the
                 stored document, unless it failed: then the file is uploaded
                 as a new document, usually under a suffixed name such as
-                ``name_1.pdf``. Or
+                ``name_1.pdf``. A stored document still processing is waited
+                for first, with ``wait=False`` too. Or
                 the ``doc_id`` of an uploaded document:
                 one still processing is waited for first, and with
                 ``wait=False`` raises PageIndexAPIError (HTTP 409).
@@ -160,7 +161,7 @@ class PageExtractClient:
         def upload():
             return self.documents._upload(
                 file_path, False, collection_id=self._collection(collection),
-                index=False, extract=configuration)
+                index=False, extract=configuration, stacklevel=5)
 
         try:
             return upload()
