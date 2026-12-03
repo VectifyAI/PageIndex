@@ -162,6 +162,7 @@ AMD’s total net revenue was **$34.639 billion in fiscal 2025**, up **$8.854 bi
 The same API key and SDK also work with:
 
 - [**Page Search API**](https://pageindex.ai/docs/search/quick-start): find the pages that answer a question.
+  - Cookbook: [**Vectorless, OCR-free RAG**](https://pageindex.ai/docs/cookbook/vectorless-rag) ([notebook](cookbook/vectorless-rag.ipynb)): upload a PDF, search its pages, and answer with any vision model, cited to a box on the page.
 - [**Page Extract API**](https://pageindex.ai/docs/extract/quick-start): extract fields and tables as JSON.
 
 ### Ready to Try It?
