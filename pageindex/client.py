@@ -931,7 +931,8 @@ class PageIndexClient:
             dict: {'doc_id': ..., 'name': ...}. 'name' is the stored document
                 name: a taken name gains a numeric suffix (name_1..name_99)
                 and a UserWarning is emitted. Older cloud servers omit 'name'.
-                Local also returns 'usage', the indexing model's tokens summed
+                Cloud also returns 'status': "queued", or "completed" once
+                ``wait=True`` has waited. Local also returns 'usage', the indexing model's tokens summed
                 over every call, in the Chat Completions usage shape
                 LiteLLM returns.
         """
@@ -951,6 +952,8 @@ class PageIndexClient:
                 self._wait_for_outline(
                     result["doc_id"], options["outline_structure"],
                     deadline - time.monotonic())
+            if "status" in result:
+                result["status"] = "completed"
         return result
 
     def wait_document(self, doc_id: str, timeout: float = 1800.0) -> dict[str, Any]:

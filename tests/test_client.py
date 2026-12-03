@@ -3346,6 +3346,23 @@ def test_submit_document_waits_no_longer_than_its_timeout(served, sample_pdf, mo
     assert 0 < left[0] < 60
 
 
+def test_an_upload_that_waited_says_the_document_is_completed(
+        served, sample_pdf, monkeypatch):
+    client, _, answers = served
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    sent = {"doc_id": "pi-1", "name": "sample.pdf", "status": "queued"}
+    answers.to = lambda method, path, kw: (
+        dict(sent) if method == "POST" else {"id": "pi-1", "status": "completed"})
+
+    assert client.submit_document(sample_pdf)["status"] == "queued"
+    assert client.submit_document(sample_pdf, wait=True)["status"] == "completed"
+    search = PageSearchClient(client=client)
+    assert search.upload(sample_pdf)["status"] == "completed"
+    assert search.upload(sample_pdf, wait=False)["status"] == "queued"
+    del sent["status"]  # an older server's answer gains no key
+    assert client.submit_document(sample_pdf, wait=True) == sent
+
+
 def test_wait_document_local_is_ready_at_once(local_client, indexed_doc, monkeypatch):
     assert local_client.wait_document(indexed_doc)["status"] == "completed"
     monkeypatch.setattr("pageindex.client.time.sleep", lambda s: pytest.fail("slept"))

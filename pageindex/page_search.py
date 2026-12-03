@@ -72,7 +72,8 @@ class PageSearchClient:
         works, with a DeprecationWarning.
 
         Returns:
-            dict: {'doc_id': ..., 'name': ...}.
+            dict: {'doc_id': ..., 'name': ..., 'status': ...}. 'status' is
+            "completed" once ``wait`` has waited, and "queued" without it.
         """
         collection_id = _renamed(
             "upload", "collection_id", collection_id, collection=collection)
