@@ -3176,7 +3176,7 @@ class PageIndexClient:
         from .agent_tools import folder_targeting_block
         if folder_id is None:
             raise PageIndexAPIError("folder_id must be a string.")
-        return folder_targeting_block(self, folder_id) or ""
+        return folder_targeting_block(self, folder_id, "folder_context") or ""
 
     def collection_context(self, collection_id: str) -> str:
         """
@@ -3192,7 +3192,8 @@ class PageIndexClient:
         from .agent_tools import collection_targeting_block
         if collection_id is None:
             raise PageIndexAPIError("collection_id must be a non-empty string.")
-        return cast(str, collection_targeting_block(self, collection_id)[0])
+        return cast(str, collection_targeting_block(
+            self, collection_id, "collection_context")[0])
 
     # ---------- FOLDER MANAGEMENT ----------
 

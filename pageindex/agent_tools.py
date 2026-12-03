@@ -1837,12 +1837,13 @@ def doc_targeting_block(client, doc_id) -> Optional[str]:
     )
 
 
-def folder_targeting_block(client, folder_id) -> Optional[str]:
+def folder_targeting_block(client, folder_id, caller="folder_id") -> Optional[str]:
     """The folder_id targeting text, rendered as the cloud's managed chat
     renders its own: the folder's name and metadata and the directive to
     discover its documents there. None for no folder — None, "", and
     "root", the library itself, which the managed chat leaves untargeted.
-    A folder proper is cloud-only: local libraries have none."""
+    A folder proper is cloud-only: local libraries have none, and the
+    error names ``caller``."""
     if folder_id is None:
         return None
     if not isinstance(folder_id, str):
@@ -1851,7 +1852,7 @@ def folder_targeting_block(client, folder_id) -> Optional[str]:
         return None
     if not getattr(client, "api_key", None):
         raise PageIndexAPIError(
-            "folder_id is cloud-only — folders are not supported in local "
+            f"{caller} is cloud-only — folders are not supported in local "
             "mode. Create the client with an api_key to use folders.")
     folders = client.list_folders().get("folders") or []
     folder = next((f for f in folders if f.get("id") == folder_id), None)
@@ -1870,17 +1871,18 @@ def folder_targeting_block(client, folder_id) -> Optional[str]:
     )
 
 
-def collection_targeting_block(client, collection_id,
+def collection_targeting_block(client, collection_id, caller="collection_id",
                                ) -> tuple[Optional[str], Optional[str]]:
     """The collection_id targeting text, in the folder block's shape, and
-    the collection's name, which the tools address it by. Cloud-only."""
+    the collection's name, which the tools address it by. Cloud-only: the
+    error names ``caller``."""
     if collection_id is None:
         return None, None
     if not isinstance(collection_id, str) or not collection_id:
         raise PageIndexAPIError("collection_id must be a non-empty string.")
     if not getattr(client, "api_key", None):
         raise PageIndexAPIError(
-            "collection_id is cloud-only — collections are not supported in "
+            f"{caller} is cloud-only — collections are not supported in "
             "local mode. Create the client with an api_key to use them.")
     collections = client.list_collections().get("collections") or []
     collection = next(

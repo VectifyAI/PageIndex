@@ -1931,19 +1931,26 @@ def test_folders_are_cloud_only(local_client):
         local_client.get_metadata_schema("f")
     with pytest.raises(PageIndexAPIError, match="cloud-only"):
         local_client.delete_metadata_schema("f")
-    with pytest.raises(PageIndexAPIError, match="cloud-only"):
+    with pytest.raises(PageIndexAPIError, match="folder_context is cloud-only"):
         local_client.folder_context("f")
     assert local_client.folder_context("root") == ""  # the library itself
+    from pageindex.agent_tools import targeting_block
+    with pytest.raises(PageIndexAPIError, match="folder_id is cloud-only"):
+        targeting_block(local_client, None, folder_id="f")  # chat(folder_id=)
 
 
 def test_collections_are_cloud_only(local_client, sample_pdf):
     for call in (lambda: local_client.create_collection("papers"),
                  local_client.list_collections,
                  lambda: local_client.delete_collection("c"),
-                 lambda: local_client.get_metadata_schema(collection_id="c"),
-                 lambda: local_client.collection_context("c")):
+                 lambda: local_client.get_metadata_schema(collection_id="c")):
         with pytest.raises(PageIndexAPIError, match="cloud-only"):
             call()
+    with pytest.raises(PageIndexAPIError, match="collection_context is cloud-only"):
+        local_client.collection_context("c")
+    from pageindex.agent_tools import targeting_block
+    with pytest.raises(PageIndexAPIError, match="collection_id is cloud-only"):
+        targeting_block(local_client, None, collection_id="c")  # chat(collection_id=)
     for call in (lambda: local_client.submit_document(sample_pdf, collection_id="c"),
                  lambda: local_client.list_documents(collection_id="c")):
         with pytest.raises(PageIndexAPIError, match="collections are not supported"):
