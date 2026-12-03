@@ -3922,6 +3922,22 @@ def test_resolve_citations_rewrites_tags(cloud, monkeypatch):
         "answer": "no citations", "citations": []}
 
 
+def test_resolve_citations_numbers_mixed_formats_in_answer_order(cloud, monkeypatch):
+    client, _, _ = cloud
+    _patch_requests(monkeypatch, _library({
+        "p-1": ("first.pdf", {}), "p-2": ("second.pdf", {}),
+    }))
+    answer = ('First <cite doc="first.pdf" page="1"/> '
+              'then <doc=second.pdf;page=3> and <doc=first.pdf;page=1>.')
+
+    resolved = client.resolve_citations(answer)
+
+    assert resolved["answer"] == (
+        "First [[1]](#pageindex-citation-01) "
+        "then [[2]](#pageindex-citation-02) and [[1]](#pageindex-citation-01).")
+    assert [(c["index"], c["doc_id"]) for c in resolved["citations"]] == [(1, "p-1"), (2, "p-2")]
+
+
 def test_get_block_request_wiring(cloud):
     client, calls, fake = cloud
     fake.payload = {"doc_id": "pi/1", "page": 3, "block_id": "p3_text_5",
