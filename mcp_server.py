@@ -30,6 +30,10 @@ PAGEINDEX_HOST          bind host               (default 127.0.0.1)
 PAGEINDEX_PORT          bind port               (default 8083)
 PAGEINDEX_STREAM_PATH   MCP endpoint path       (default /mcp)
 PAGEINDEX_FOLDERS       folder catalog json     (default C:\\PageIndex\\folders.json)
+
+Inner-agent and indexing LLM calls send reasoning_effort=none plus
+chat_template_kwargs.enable_thinking=false so Ornith/Qwen does not
+think. The llama-server --reasoning flag is left alone for Open WebUI.
 """
 from __future__ import annotations
 
@@ -64,14 +68,31 @@ FOLDERS_PATH = os.environ.get(
 _client: Optional[PageIndexClient] = None
 _folder_data: Optional[dict] = None
 
+# llama.cpp --reasoning on still thinks unless the request turns it off.
+# The Qwen/Ornith template treats reasoning_effort none/off as thinking
+# off; chat_template_kwargs.enable_thinking=false is the same switch if
+# LiteLLM drops reasoning_effort for an unknown openai/ alias.
+THINKING_OFF_BODY = {"chat_template_kwargs": {"enable_thinking": False}}
+
+
+def _llm_backend() -> dict:
+    return {
+        "api_key": LLM_KEY,
+        "api_base": LLM_BASE,
+        "base_url": LLM_BASE,
+        "reasoning_effort": "none",
+        "extra_body": THINKING_OFF_BODY,
+    }
+
 
 def get_client() -> PageIndexClient:
     """One client, shared across tools. Both lanes route through the LLaMA
     backend: `api_base` for the LiteLLM chat path, `base_url` for the SDK
-    path; both point at the same server."""
+    path; both point at the same server. Indexing and chat send thinking
+    off so SI can keep llama --reasoning on."""
     global _client
     if _client is None:
-        backend = {"api_key": LLM_KEY, "api_base": LLM_BASE, "base_url": LLM_BASE}
+        backend = _llm_backend()
         _client = PageIndexClient(
             index={"model": f"openai/{LLM_MODEL}",
                    "storage_path": STORAGE_PATH, "backend": backend},
@@ -240,7 +261,9 @@ def chat(query: str, folder: str = "all") -> str:
         doc_ids = top_ids or folder_docs(folder)
     else:
         doc_ids = top_ids or None
-    answer = get_client().chat(query, doc_id=doc_ids)
+    answer = get_client().chat(
+        query, doc_id=doc_ids, reasoning_effort="none",
+        extra_body=THINKING_OFF_BODY)
     return _to_json({
         "answer": answer,
         "documents": hits["results"],
@@ -282,6 +305,7 @@ def main() -> None:
     print(f"PageIndex MCP server")
     print(f"  storage : {STORAGE_PATH}")
     print(f"  model   : openai/{LLM_MODEL} via {LLM_BASE}")
+    print(f"  thinking: off")
     print(f"  endpoint: http://{HOST}:{PORT}{STREAM_PATH}")
     import anyio
     anyio.run(lambda: server.run_streamable_http_async(

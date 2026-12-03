@@ -117,3 +117,46 @@ def test_browse_relevance_respects_doc_id_scope(client, store_path):
     payload = json.loads(text)
     assert not is_error
     assert [doc["id"] for doc in payload["documents"]] == ["pi-py"]
+
+
+def test_mcp_get_client_turns_thinking_off(monkeypatch, tmp_path):
+    import mcp_server
+    monkeypatch.setattr(mcp_server, "_client", None)
+    monkeypatch.setattr(mcp_server, "STORAGE_PATH", str(tmp_path / "store"))
+    monkeypatch.setattr(mcp_server, "LLM_KEY", "test-key")
+    built = mcp_server.get_client()
+    off = {"chat_template_kwargs": {"enable_thinking": False}}
+    assert built.chat_backend["reasoning_effort"] == "none"
+    assert built.chat_backend["extra_body"] == off
+    assert built._api._index_backend["reasoning_effort"] == "none"
+    assert built._api._index_backend["extra_body"] == off
+
+
+def test_mcp_chat_turns_thinking_off(client, store_path, monkeypatch, tmp_path):
+    seed(store_path, "pi-py", "ImmediatePythonclass.pdf",
+         description="Classroom etiquette",
+         pages=[{"page_index": 1, "markdown": "python queues json"}])
+    catalog = tmp_path / "folders.json"
+    catalog.write_text(json.dumps({
+        "folders": {"Programming": ["pi-py"]},
+        "counts": {"Programming": 1},
+    }), encoding="utf-8")
+    import mcp_server
+    captured = {}
+
+    def fake_chat(*args, **kwargs):
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        return "grounded"
+
+    monkeypatch.setattr(mcp_server, "_client", client)
+    monkeypatch.setattr(client, "chat", fake_chat)
+    monkeypatch.setattr(mcp_server, "_folder_data", json.loads(
+        catalog.read_text(encoding="utf-8")))
+    payload = json.loads(mcp_server.chat("python queues", folder="Programming"))
+    assert payload["answer"] == "grounded"
+    assert captured["kwargs"]["reasoning_effort"] == "none"
+    assert captured["kwargs"]["extra_body"] == mcp_server.THINKING_OFF_BODY
+    assert captured["kwargs"]["extra_body"]["chat_template_kwargs"][
+        "enable_thinking"] is False
+    assert captured["kwargs"]["doc_id"] == ["pi-py"]
