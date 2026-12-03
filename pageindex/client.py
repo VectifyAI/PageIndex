@@ -970,18 +970,20 @@ class PageIndexClient:
         failed, or is not done within ``timeout`` seconds (it goes on in the
         cloud). A local document is ready at once.
         """
-        self._wait_until_ready(doc_id, timeout)
-        return self.get_document(doc_id)
+        return self._wait_until_ready(doc_id, timeout)
 
-    def _wait_until_ready(self, doc_id: str, timeout: float = 1800.0) -> None:
+    def _wait_until_ready(self, doc_id: str, timeout: float = 1800.0) -> dict[str, Any]:
         import requests
         interval = 2.0
         deadline = time.monotonic() + timeout
         poll_failures = 0
         while True:
             try:
-                status = self.get_document(doc_id).get("status")
+                document = self.get_document(doc_id)
+                status = document.get("status")
                 poll_failures = 0
+                if status == "completed":
+                    return document
             except (PageIndexAPIError, requests.RequestException) as exc:
                 if getattr(exc, "status_code", None) in (401, 403, 404):
                     raise  # a definite answer, not a poll failure
@@ -996,8 +998,6 @@ class PageIndexClient:
                         status_code=getattr(exc, "status_code", None),
                     ) from exc
                 status = None
-            if status == "completed":
-                return
             if status == "failed":
                 raise PageIndexAPIError(
                     f"Document processing failed (doc_id: {doc_id})."
