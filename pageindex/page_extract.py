@@ -50,6 +50,7 @@ class PageExtractClient:
         wait: bool = True,
         timeout: float = 3600.0,
         collection: Optional[str] = COLLECTION,
+        folder_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Extract JSON that fits ``schema`` from a PDF.
@@ -89,11 +90,14 @@ class PageExtractClient:
                 read it with ``get_extract()``). False returns it pending
                 once it starts: ``wait_extract()`` waits for it later.
             timeout (float): Seconds to wait, the document's upload and
-                processing included. Defaults to an hour.
+                processing included. Defaults to 1 hour.
             collection (str, optional): Where a file is uploaded: a
                 collection's name (any case) or ID, "Page Extract" by
                 default. A name none of your collections has makes one.
                 None stores the document outside any collection.
+            folder_id (str, optional): The ID of the folder a file is
+                uploaded to, in place of ``collection``: naming a collection
+                too raises PageIndexAPIError.
 
         Returns:
             dict: The job: {'id', 'status', 'doc_id', 'configuration',
@@ -122,11 +126,16 @@ class PageExtractClient:
             configuration["cite_sources"] = True
         if system_prompt:
             configuration["system_prompt"] = system_prompt
+        if folder_id is not None:
+            if collection not in (None, COLLECTION):
+                raise PageIndexAPIError("Pass collection or folder_id, not both.")
+            collection = None
         document = os.fspath(document)
         deadline = time.monotonic() + timeout
         if os.path.exists(document):
             for last in (False, True):
-                stored = self._store(document, collection, configuration)
+                stored = self._store(
+                    document, collection, folder_id, configuration)
                 if "extract_job_id" in stored:
                     job = api.get_extract(stored["extract_job_id"])
                     return self._done(job, deadline, timeout) if wait else job
@@ -157,11 +166,12 @@ class PageExtractClient:
         return self._done(job, deadline, timeout) if wait else job
 
     def _store(self, file_path: str, collection: Optional[str],
-               configuration: dict) -> dict:
+               folder_id: Optional[str], configuration: dict) -> dict:
         def upload():
             return self.documents._upload(
                 file_path, False, collection_id=self._collection(collection),
-                index=False, extract=configuration, stacklevel=5)
+                folder_id=folder_id, index=False, extract=configuration,
+                stacklevel=5)
 
         try:
             return upload()

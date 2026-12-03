@@ -70,6 +70,7 @@ class PageClassifyClient:
         wait: bool = True,
         timeout: float = 1800.0,
         collection: Optional[str] = COLLECTION,
+        folder_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Classify a PDF, or each of its pages, among ``types``.
@@ -84,9 +85,11 @@ class PageClassifyClient:
                 charged, once the job completes; a job that fails is not
                 charged, and leaves a file it uploaded as a failed document,
                 with its name and file but no pages, until you delete it.
-                Uploading the same file again uses the stored document: one
-                still processing is waited for first, with ``wait=False``
-                too. Or
+                Uploading the same file again uses the stored document,
+                unless it failed: then the file is uploaded as a new
+                document, usually under a suffixed name such as
+                ``name_1.pdf``. A stored document still processing is waited
+                for first, with ``wait=False`` too. Or
                 the ``doc_id`` of an uploaded document: one still processing
                 is waited for first, and with ``wait=False`` raises
                 PageIndexAPIError (HTTP 409).
@@ -113,6 +116,9 @@ class PageClassifyClient:
                 collection's name (any case) or ID, "Page Classify" by
                 default. A name none of your collections has makes one.
                 None stores the document outside any collection.
+            folder_id (str, optional): The ID of the folder a file is
+                uploaded to, in place of ``collection``: naming a collection
+                too raises PageIndexAPIError.
 
         Returns:
             dict: The job: {'id', 'status', 'doc_id', 'configuration',
@@ -131,11 +137,16 @@ class PageClassifyClient:
             pages = f"{pages[0]}-{pages[1]}"
         if pages is not None:
             configuration["target_pages"] = str(pages)
+        if folder_id is not None:
+            if collection not in (None, COLLECTION):
+                raise PageIndexAPIError("Pass collection or folder_id, not both.")
+            collection = None
         document = os.fspath(document)
         deadline = time.monotonic() + timeout
         if os.path.exists(document):
             for last in (False, True):
-                job = self._send(document, collection, configuration)
+                job = self._send(
+                    document, collection, folder_id, configuration)
                 if "id" in job:
                     _warn_job_file_stored_as(
                         self.documents, document, job["doc_id"])
@@ -165,11 +176,12 @@ class PageClassifyClient:
         return self._done(job, deadline, timeout) if wait else job
 
     def _send(self, file_path: str, collection: Optional[str],
-              configuration: dict) -> dict:
+              folder_id: Optional[str], configuration: dict) -> dict:
         def send():
             return self.documents._api.create_classify(
                 configuration, file_path=file_path,
-                collection_id=self._collection(collection))
+                collection_id=self._collection(collection),
+                folder_id=folder_id)
 
         try:
             return send()

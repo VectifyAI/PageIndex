@@ -240,6 +240,18 @@ def test_a_page_search_or_page_extract_key_in_the_environment_is_read_last(monke
     assert not hasattr(PageIndexClient(), "api_key")
 
 
+def test_a_client_without_a_key_names_itself(monkeypatch):
+    for name in ("PAGEINDEX_API_KEY", "PAGEINDEX_SEARCH_API_KEY",
+                 "PAGEINDEX_EXTRACT_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    for product in (PageSearchClient, PageExtractClient, PageClassifyClient,
+                    PageSplitClient):
+        for key in (None, ""):
+            with pytest.raises(PageIndexAPIError, match=(
+                    f"^{product.__name__} requires a PageIndex API key")):
+                product(key)
+
+
 def test_a_product_s_client_reads_its_own_older_key_before_the_other_s(monkeypatch):
     # A person's two keys may belong to two accounts.
     monkeypatch.delenv("PAGEINDEX_API_KEY", raising=False)
@@ -2164,6 +2176,8 @@ def test_an_upload_to_search_builds_no_index(searching, sample_pdf, monkeypatch)
     assert len(calls) == 1 and calls[0]["data"] == {"algorithm": "none"}
     client.upload(sample_pdf, folder_id="f-1", wait=False)
     assert calls[-1]["data"] == {"algorithm": "none", "folder_id": "f-1"}
+    assert client.upload(Path(sample_pdf), wait=False) == stored
+    assert client.documents.submit_document(Path(sample_pdf)) == stored
 
 
 @pytest.fixture
@@ -2263,13 +2277,36 @@ def test_build_outline_reads_the_outline_again_after_a_failed_read(serving):
     serve(dict(queued), bad, bad, {"index_status": "completed"})
     assert client.build_outline("pi/1")["index_status"] == "completed"
     serve(dict(queued), bad, bad, bad)
-    with pytest.raises(PageIndexAPIError, match="Bad gateway") as raised:
+    with pytest.raises(PageIndexAPIError,
+                       match=r"read the outline \(doc_id: pi/1\).*Bad gateway") as raised:
         client.build_outline("pi/1")
     assert raised.value.status_code == 502
     serve(dict(queued), (404, {"detail": "Document not found."}))
-    with pytest.raises(PageIndexAPIError, match="Document not found"):
+    with pytest.raises(PageIndexAPIError, match="Document not found") as raised:
         client.build_outline("pi/1")
     assert len(calls) == 2
+    assert "read the outline" not in str(raised.value)
+
+
+def test_a_wait_names_what_it_waited_for_when_reading_it_fails(served, monkeypatch):
+    import requests
+    client, _, answers = served
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    def dropped(method, path, kw):
+        if method == "POST":
+            return {"doc_id": "pi-1", "index_status": "queued"}
+        raise requests.ConnectionError("reset")
+
+    answers.to = dropped
+    for wait, named in ((lambda: client.build_outline("pi-1"), "read the outline"),
+                        (lambda: client.wait_document("pi-1"), "poll document status")):
+        with pytest.raises(PageIndexAPIError, match=rf"{named}.*pi-1.*reset") as raised:
+            wait()
+        assert raised.value.status_code is None
+    answers.to = lambda method, path, kw: (502, {"detail": "Bad gateway"})
+    with pytest.raises(PageIndexAPIError, match="poll document status") as raised:
+        client.wait_document("pi-1")
+    assert raised.value.status_code == 502
 
 
 def test_wait_outline_waits_for_an_outline_being_built(serving):
@@ -2341,6 +2378,38 @@ def test_a_file_stored_under_another_name_warns_at_the_call_that_sent_it(
         started if method == "POST" else (502, {"detail": "Bad gateway"}))
     for call in calls[1:]:
         assert call()["id"] == "job_1"
+
+
+def test_a_job_keeps_its_file_in_the_folder_named(
+        extracting, classifying, splitting, sample_pdf):
+    calls, answers = extracting[1], extracting[2]
+    started = 202, {"id": "job_1", "status": "pending", "doc_id": "pi-1"}
+    def to(method, path, kw):
+        if path == "/doc/":
+            return {"doc_id": "pi-1", "name": "sample.pdf",
+                    "extract_job_id": "ext_1"}
+        if path == "/doc/pi-1/metadata/":
+            return {"id": "pi-1", "name": "sample.pdf"}
+        return started if method == "POST" else started[1]
+    answers.to = to
+    jobs = (
+        lambda **kw: extracting[0].extract(
+            sample_pdf, {"type": "object"}, wait=False, **kw),
+        lambda **kw: classifying[0].classify(
+            sample_pdf, ["invoice"], wait=False, **kw),
+        lambda **kw: splitting[0].split(sample_pdf, wait=False, **kw),
+    )
+
+    for job in jobs:
+        del calls[:]
+        job(folder_id="f-1")
+        assert calls[0]["method"] == "POST" and "files" in calls[0]
+        assert calls[0]["data"]["folder_id"] == "f-1"
+        assert "collection_id" not in calls[0]["data"]
+        sent = len(calls)
+        with pytest.raises(PageIndexAPIError, match="not both"):
+            job(folder_id="f-1", collection="Mine")
+        assert len(calls) == sent
 
 
 def test_an_upload_that_names_its_outline_waits_for_it_too(serving, sample_pdf):
@@ -3277,8 +3346,12 @@ def test_submit_document_waits_no_longer_than_its_timeout(served, sample_pdf, mo
     assert 0 < left[0] < 60
 
 
-def test_wait_document_local_is_ready_at_once(local_client, indexed_doc):
+def test_wait_document_local_is_ready_at_once(local_client, indexed_doc, monkeypatch):
     assert local_client.wait_document(indexed_doc)["status"] == "completed"
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: pytest.fail("slept"))
+    with pytest.raises(PageIndexAPIError, match="Document not found$") as raised:
+        local_client.wait_document("missing")
+    assert raised.value.status_code == 404  # as the cloud answers
 
 
 def test_wait_extract(extracting, monkeypatch):
@@ -3303,12 +3376,14 @@ def test_get_collection(served):
     answers.to = lambda method, path, kw: {
         "collections": [{"id": "c-1", "name": "a"}, {"id": "c-2", "name": "b"}], "total": 2}
     assert client.get_collection("c-2") == {"id": "c-2", "name": "b"}
-    with pytest.raises(PageIndexAPIError, match="Collection not found: c-3"):
+    with pytest.raises(PageIndexAPIError, match="Collection not found: c-3") as raised:
         client.get_collection("c-3")
+    assert raised.value.status_code == 404  # as a document that is not found
 
     assert client.get_collection_id(" B ") == "c-2"
-    with pytest.raises(PageIndexAPIError, match="No collection named 'c' found"):
+    with pytest.raises(PageIndexAPIError, match="No collection named 'c' found") as raised:
         client.get_collection_id("c")
+    assert raised.value.status_code == 404
 
 
 def test_page_image_and_metadata_are_cloud_only(local_client):
@@ -3823,13 +3898,17 @@ def test_folder_and_document_paths(cloud, monkeypatch):
     assert client.get_document_path("pi-library") == "pi-library.pdf"
     assert client.get_document_id("Research/Papers/pi-nested.pdf") == "pi-nested"
     assert client.get_document_id("pi-root.pdf") == "pi-root"
-    with pytest.raises(PageIndexAPIError, match="Folder 'f-none' not found"):
-        client.get_folder_path("f-none")
-    with pytest.raises(PageIndexAPIError, match="No folder at path 'Research/X'"):
-        client.get_folder_id("Research/X")
+    for missing, said in (
+            (lambda: client.get_folder_path("f-none"), "Folder 'f-none' not found"),
+            (lambda: client.get_folder_id("Research/X"), "No folder at path 'Research/X'"),
+            (lambda: client.get_document_id("none.pdf"), "No document named 'none.pdf'")):
+        with pytest.raises(PageIndexAPIError, match=said) as raised:
+            missing()
+        assert raised.value.status_code == 404
     folders.append({"id": "f-x", "name": "Research/Papers", "parent_folder_id": None})
-    with pytest.raises(PageIndexAPIError, match=r"names 2 folders \(f-p, f-x\)"):
+    with pytest.raises(PageIndexAPIError, match=r"names 2 folders \(f-p, f-x\)") as raised:
         client.get_folder_id("Research/Papers")
+    assert raised.value.status_code is None
     folders[:] = [{"id": "a", "name": "A", "parent_folder_id": "b"},
                   {"id": "b", "name": "B", "parent_folder_id": "a"}]
     assert client.get_folder_path("a") == "B/A"

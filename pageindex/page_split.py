@@ -69,6 +69,7 @@ class PageSplitClient:
         wait: bool = True,
         timeout: float = 3600.0,
         collection: Optional[str] = COLLECTION,
+        folder_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Split a PDF that bundles several documents into those documents.
@@ -87,7 +88,9 @@ class PageSplitClient:
                 the job completes; a job that fails is not charged, and
                 leaves a file it uploaded as a failed document, with its name
                 and file but no pages, until you delete it. Uploading the
-                same file again uses the stored document: one still
+                same file again uses the stored document, unless it failed:
+                then the file is uploaded as a new document, usually under a
+                suffixed name such as ``name_1.pdf``. A stored document still
                 processing is waited for first, with ``wait=False`` too. Or
                 the ``doc_id``
                 of an uploaded document: one still processing is waited for
@@ -115,6 +118,9 @@ class PageSplitClient:
                 collection's name (any case) or ID, "Page Split" by default.
                 A name none of your collections has makes one. None stores
                 the document outside any collection.
+            folder_id (str, optional): The ID of the folder a file is
+                uploaded to, in place of ``collection``: naming a collection
+                too raises PageIndexAPIError.
 
         Returns:
             dict: The job: {'id', 'status', 'doc_id', 'configuration',
@@ -132,11 +138,16 @@ class PageSplitClient:
             configuration["types"] = _types(types)
         if rules:
             configuration["rules"] = rules
+        if folder_id is not None:
+            if collection not in (None, COLLECTION):
+                raise PageIndexAPIError("Pass collection or folder_id, not both.")
+            collection = None
         document = os.fspath(document)
         deadline = time.monotonic() + timeout
         if os.path.exists(document):
             for last in (False, True):
-                job = self._send(document, collection, configuration)
+                job = self._send(
+                    document, collection, folder_id, configuration)
                 if "id" in job:
                     _warn_job_file_stored_as(
                         self.documents, document, job["doc_id"])
@@ -166,11 +177,12 @@ class PageSplitClient:
         return self._done(job, deadline, timeout) if wait else job
 
     def _send(self, file_path: str, collection: Optional[str],
-              configuration: dict) -> dict:
+              folder_id: Optional[str], configuration: dict) -> dict:
         def send():
             return self.documents._api.create_split(
                 configuration, file_path=file_path,
-                collection_id=self._collection(collection))
+                collection_id=self._collection(collection),
+                folder_id=folder_id)
 
         try:
             return send()

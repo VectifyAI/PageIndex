@@ -1,4 +1,5 @@
 """Page Search: the pages, and the documents, that help answer a question."""
+import os
 import time
 import warnings
 from typing import Any, Optional, Union
@@ -37,7 +38,7 @@ class PageSearchClient:
 
     def upload(
         self,
-        file_path: str,
+        file_path: Union[str, os.PathLike],
         *,
         collection_id: Optional[str] = None,
         folder_id: Optional[str] = None,
@@ -65,6 +66,7 @@ class PageSearchClient:
                 to ``timeout`` seconds; raises PageIndexAPIError if its
                 processing failed or is not done in time. False returns at
                 once.
+            timeout (float): Seconds to wait. Defaults to 30 minutes.
 
         ``collection`` is the earlier name of ``collection_id``: it still
         works, with a DeprecationWarning.
@@ -75,7 +77,7 @@ class PageSearchClient:
         collection_id = _renamed(
             "upload", "collection_id", collection_id, collection=collection)
         return self.documents._upload(
-            file_path, wait, timeout, metadata=metadata,
+            os.fspath(file_path), wait, timeout, metadata=metadata,
             collection_id=collection_id, folder_id=folder_id, index=False)
 
     def search(

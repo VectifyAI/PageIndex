@@ -371,20 +371,24 @@ class LocalAPI:
     def _require_doc(self, doc_id: str, error_prefix: str) -> dict:
         meta = self._store.get_meta(doc_id)
         if meta is None:
-            raise PageIndexAPIError(f"{error_prefix}: Document not found.")
+            raise PageIndexAPIError(
+                f"{error_prefix}: Document not found.", status_code=404)
         return meta
 
     def get_document(self, doc_id: str) -> dict[str, Any]:
         meta = self._store.get_meta(doc_id)
         if meta is None:
-            raise PageIndexAPIError("Failed to get document metadata: Document not found")
+            raise PageIndexAPIError(
+                "Failed to get document metadata: Document not found",
+                status_code=404)
         return {key: meta.get(key) for key in
                 ("id", "name", "description", "status", "createdAt", "pageNum",
                  "folderId", "metadata")}
 
     def delete_document(self, doc_id: str) -> dict[str, Any]:
         if not self._store.delete_document(doc_id):
-            raise PageIndexAPIError("Failed to delete document: Document not found.")
+            raise PageIndexAPIError(
+                "Failed to delete document: Document not found.", status_code=404)
         return {"message": "Document deleted successfully."}
 
     def list_documents(
