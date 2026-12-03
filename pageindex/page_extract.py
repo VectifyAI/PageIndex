@@ -3,7 +3,7 @@ import os
 import time
 from typing import Any, Optional, Union
 
-from .client import PageIndexClient, _cloud_client, _pageindex_alias
+from .client import PageIndexClient, _cloud_client, _page_range, _pageindex_alias
 from .errors import PageIndexAPIError
 
 COLLECTION = "Page Extract"
@@ -119,7 +119,7 @@ class PageExtractClient:
                 "schema must be a JSON Schema (a dict) or a Pydantic model class.")
         configuration: dict[str, Any] = {"data_schema": data_schema, "tier": tier}
         if isinstance(pages, tuple):
-            pages = f"{pages[0]}-{pages[1]}"
+            pages = "{}-{}".format(*_page_range(pages))
         if pages is not None:
             configuration["target_pages"] = str(pages)
         if cite_sources:

@@ -38,10 +38,17 @@ def _preload_litellm() -> None:
         os.register_at_fork(before=thread.join)
 
 
+def _page_range(pages: tuple) -> tuple:
+    if len(pages) != 2:
+        raise PageIndexAPIError(
+            f"A tuple of pages is a range, (first, last); got {pages!r}.")
+    return pages
+
+
 def _parse_pages(pages: Union[str, int, tuple[int, int]]) -> list[int]:
     from .agent_tools import _PageSpecError, _expand_pages
     if isinstance(pages, tuple):
-        pages = f"{pages[0]}-{pages[1]}"
+        pages = "{}-{}".format(*_page_range(pages))
     elif isinstance(pages, int):
         pages = str(pages)
     if isinstance(pages, str):
@@ -950,8 +957,8 @@ class PageIndexClient:
             self._wait_until_ready(result["doc_id"], timeout)
             if options.get("outline_structure"):
                 self._wait_for_outline(
-                    result["doc_id"], options["outline_structure"],
-                    deadline - time.monotonic())
+                    result["doc_id"], options["outline_structure"], timeout,
+                    deadline=deadline)
             if "status" in result:
                 result["status"] = "completed"
         return result
@@ -1212,7 +1219,8 @@ class PageIndexClient:
             wait (bool): Return once the outline is built (default), up to
                 ``timeout`` seconds; raises PageIndexAPIError if it could not
                 be built or is not done in time (it goes on in the cloud).
-                False returns at once.
+                False returns at once: ``wait_outline()`` waits later, given
+                the same ``outline_structure``.
             timeout (float): Seconds to wait. Defaults to 30 minutes.
 
         Returns:
@@ -1264,31 +1272,39 @@ class PageIndexClient:
                 "Build one with build_outline(doc_id).")
         return read
 
-    def wait_outline(self, doc_id: str, timeout: float = 1800.0) -> dict[str, Any]:
+    def wait_outline(
+        self, doc_id: str, timeout: float = 1800.0,
+        outline_structure: Optional[Literal["flat", "hierarchical"]] = None,
+    ) -> dict[str, Any]:
         """
         Wait until a cloud document's outline is built, and return it as
         ``get_outline()`` does. Raises PageIndexAPIError if it could not be
         built, if the document has no outline and none is being built, or if
         it is not done within ``timeout`` seconds (it goes on in the cloud).
-        Cloud-only: local mode raises PageIndexAPIError.
+        A document whose new outline could not be built keeps the one it had:
+        given the ``outline_structure`` asked of ``build_outline()``, that
+        raises too. Cloud-only: local mode raises PageIndexAPIError.
         """
         self._require_cloud(
             "wait_outline is cloud-only — get_tree() returns a local "
             "document's tree.")
         self._wait_for_outline(
-            doc_id, None, timeout, self.get_outline(doc_id)["index_status"])
+            doc_id, outline_structure, timeout,
+            self.get_outline(doc_id)["index_status"])
         return self.get_outline(doc_id)
 
     def _wait_for_outline(self, doc_id: str, outline_structure: Optional[str],
                           timeout: float,
-                          index_status: Optional[str] = None) -> None:
+                          index_status: Optional[str] = None,
+                          deadline: Optional[float] = None) -> None:
         import requests
         api = self._require_cloud("An outline is cloud-only.")
         read = None
         if index_status is None:
             read = api.get_outline(doc_id)
             index_status = read["index_status"]
-        deadline = time.monotonic() + timeout
+        if deadline is None:
+            deadline = time.monotonic() + timeout
         poll_failures = 0
         while index_status in ("queued", "processing"):
             if time.monotonic() >= deadline:

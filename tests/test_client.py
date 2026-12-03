@@ -2337,6 +2337,13 @@ def test_wait_outline_waits_for_an_outline_being_built(serving):
     with pytest.raises(PageIndexAPIError, match="Timed out"):
         client.wait_outline("pi/1", timeout=-1)
 
+    # the hierarchical outline asked for could not be built: the flat one is kept
+    serve({"index_status": "queued"}, dict(built))
+    with pytest.raises(PageIndexAPIError, match="keeps the outline it had"):
+        client.wait_outline("pi/1", outline_structure="hierarchical")
+    serve({"index_status": "completed"}, dict(built), dict(built))
+    assert client.wait_outline("pi/1", outline_structure="flat") == built
+
 
 def test_delete_folder(served):
     client, calls, answers = served
@@ -2517,6 +2524,23 @@ def test_outlines_are_cloud_only(local_client, sample_pdf):
         local_client.wait_outline("d")
     with pytest.raises(PageIndexAPIError, match="outline_structure is not supported"):
         local_client.submit_document(sample_pdf, outline_structure="flat")
+
+
+def test_a_tuple_of_pages_is_a_range_of_two(served):
+    client, calls, _ = served
+    for read in (
+        lambda pages: client.get_page_content("pi-1", pages),
+        lambda pages: PageSearchClient(client=client).search(
+            "revenue?", doc_id="pi-1", pages=pages),
+        lambda pages: PageExtractClient(client=client).extract(
+            "pi-1", {"type": "object"}, pages=pages),
+        lambda pages: PageClassifyClient(client=client).classify(
+            "pi-1", ["invoice"], pages=pages),
+    ):
+        for pages in ((5, 7, 9), (5,), ()):
+            with pytest.raises(PageIndexAPIError, match=r"range, \(first, last\)"):
+                read(pages)
+    assert calls == []
 
 
 def test_search_one_document(searching):
@@ -3377,7 +3401,7 @@ def test_wait_document(served, monkeypatch):
 
 
 def test_submit_document_waits_no_longer_than_its_timeout(served, sample_pdf, monkeypatch):
-    client, _, answers = served
+    client, calls, answers = served
     monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
     answers.to = lambda method, path, kw: (
         {"doc_id": "pi-1", "name": "sample.pdf"} if method == "POST"
@@ -3385,17 +3409,18 @@ def test_submit_document_waits_no_longer_than_its_timeout(served, sample_pdf, mo
     with pytest.raises(PageIndexAPIError, match="Timed out after 0s"):
         client.submit_document(sample_pdf, wait=True, timeout=0)
 
-    # the outline is waited for within what is left of the same timeout
+    # the outline is waited for within what is left of the same timeout, and
+    # its time-out names that timeout: here the pages are done past it
     answers.to = lambda method, path, kw: (
         {"doc_id": "pi-1", "name": "sample.pdf"} if method == "POST"
+        else {"index_status": "queued"} if "type=outline" in path
         else {"id": "pi-1", "status": "completed"})
-    left = []
-    monkeypatch.setattr(client, "_wait_for_outline",
-                        lambda doc_id, structure, timeout: left.append(timeout))
-    seconds = iter(range(1000))
+    seconds = iter(range(0, 10000, 50))
     monkeypatch.setattr("pageindex.client.time.monotonic", lambda: next(seconds))
-    client.submit_document(sample_pdf, outline_structure="flat", wait=True, timeout=60)
-    assert 0 < left[0] < 60
+    with pytest.raises(PageIndexAPIError, match="Timed out after 60s waiting for the outline"):
+        client.submit_document(sample_pdf, outline_structure="flat", wait=True, timeout=60)
+    assert [c["path"] for c in calls if "type=outline" in c["path"]] == [
+        "/doc/pi-1/?type=outline"]
 
 
 def test_an_upload_that_waited_says_the_document_is_completed(

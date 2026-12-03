@@ -4,7 +4,8 @@ import time
 import warnings
 from typing import Any, Optional, Union
 
-from .client import PageIndexClient, _cloud_client, _pageindex_alias, _renamed
+from .client import (PageIndexClient, _cloud_client, _page_range,
+                     _pageindex_alias, _renamed)
 from .errors import PageIndexAPIError
 
 
@@ -181,7 +182,7 @@ class PageSearchClient:
                 "release.", DeprecationWarning, stacklevel=2)
             pages = (start_page, end_page)
         if pages is None or isinstance(pages, tuple):
-            first, last = pages or (None, None)
+            first, last = (None, None) if pages is None else _page_range(pages)
         else:
             try:
                 start, dash, end = str(pages).partition("-")

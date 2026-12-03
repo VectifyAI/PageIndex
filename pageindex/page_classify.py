@@ -4,7 +4,8 @@ import os
 import time
 from typing import Any, Iterable, Mapping, Optional, Union
 
-from .client import PageIndexClient, _cloud_client, _warn_job_file_stored_as
+from .client import (PageIndexClient, _cloud_client, _page_range,
+                     _warn_job_file_stored_as)
 from .errors import PageIndexAPIError
 from .page_extract import PageExtractClient
 
@@ -134,7 +135,7 @@ class PageClassifyClient:
         configuration: dict[str, Any] = {
             "types": _types(types), "granularity": granularity}
         if isinstance(pages, tuple):
-            pages = f"{pages[0]}-{pages[1]}"
+            pages = "{}-{}".format(*_page_range(pages))
         if pages is not None:
             configuration["target_pages"] = str(pages)
         if folder_id is not None:
