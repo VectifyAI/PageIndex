@@ -2443,7 +2443,10 @@ class PageIndexClient:
 
     def delete_document(self, doc_id: str) -> dict[str, Any]:
         """
-        Delete a PageIndex document and all its associated data.
+        Delete a PageIndex document and all its associated data. In the
+        cloud, a document still queued or processing stays and
+        PageIndexAPIError (HTTP 409) is raised: call again once it has
+        finished.
 
         Returns:
             dict: {'message': 'Document deleted successfully.'}, or an empty

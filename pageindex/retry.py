@@ -77,8 +77,10 @@ class _CloudRetry(Retry):
 
 
 def cloud_session():
-    """Cloud API session: GET/PUT/DELETE retry; a POST only if it was never sent or got a 429."""
-    retry = _CloudRetry(total=SDK_RETRIES, other=0, status_forcelist=(*RETRY_STATUS, *range(500, 600)),
+    """Cloud API session: GET/PUT/DELETE retry; a POST only if it was never sent or got a 429.
+
+    Never on a 409: the cloud API's 409 is a state the caller acts on, such as a document still processing."""
+    retry = _CloudRetry(total=SDK_RETRIES, other=0, status_forcelist=(408, 429, *range(500, 600)),
                         raise_on_status=False)
     session = requests.Session()
     adapter = HTTPAdapter(max_retries=retry)

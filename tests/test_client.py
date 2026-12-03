@@ -4822,6 +4822,7 @@ def test_litellm_errors_keep_the_shape_the_retry_rule_reads(monkeypatch, model, 
 
 @pytest.mark.parametrize("method, status, hits", [
     ("GET", 503, 3), ("PUT", 503, 3), ("DELETE", 503, 3),
+    ("GET", 408, 3), ("GET", 409, 1), ("PUT", 409, 1), ("DELETE", 409, 1),
     ("POST", 503, 1), ("POST", 500, 1), ("POST", 429, 3)])
 def test_cloud_session_retries_what_is_safe_to_repeat(method, status, hits):
     from pageindex.retry import cloud_session
