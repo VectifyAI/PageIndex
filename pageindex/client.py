@@ -38,8 +38,12 @@ def _preload_litellm() -> None:
         os.register_at_fork(before=thread.join)
 
 
-def _parse_pages(pages: str) -> list[int]:
+def _parse_pages(pages: Union[str, int, tuple[int, int]]) -> list[int]:
     from .agent_tools import _PageSpecError, _expand_pages
+    if isinstance(pages, tuple):
+        pages = f"{pages[0]}-{pages[1]}"
+    elif isinstance(pages, int):
+        pages = str(pages)
     if isinstance(pages, str):
         # 0.2.10 tolerated whitespace on this surface; the tool layer stays
         # on the strict contract pattern.
@@ -865,6 +869,7 @@ class PageIndexClient:
         wait: bool = False,
         collection_id: Optional[str] = None,
         outline_structure: Optional[Literal["flat", "hierarchical"]] = None,
+        timeout: float = 1800.0,
     ) -> dict[str, Any]:
         """
         Submit a PDF document for processing. Returns {'doc_id': ..., 'name': ...}.
@@ -901,9 +906,9 @@ class PageIndexClient:
                 (HTTP 400).
             wait (bool): Return only once the document is ready for use.
                 Cloud: polls status until "completed" (raises on "failed" or
-                after 30 minutes). Local: indexing is synchronous already, so
-                this changes nothing. Leave False to submit many documents
-                concurrently and poll afterwards.
+                after ``timeout`` seconds). Local: indexing is synchronous
+                already, so this changes nothing. Leave False to submit many
+                documents concurrently and poll afterwards.
             collection_id (str, optional): Cloud-only collection to store the
                 document in, in place of a folder: passing ``folder_id`` too
                 raises PageIndexAPIError (HTTP 400).
@@ -915,6 +920,8 @@ class PageIndexClient:
                 outline, and raises PageIndexAPIError if it could not be
                 built. A file that is stored already gets the outline named,
                 which replaces the tree of one uploaded with ``mode="flash"``.
+            timeout (float): Cloud: the seconds ``wait=True`` waits, the
+                outline included. Defaults to 30 minutes.
 
         Returns:
             dict: {'doc_id': ..., 'name': ...}. 'name' is the stored document
@@ -925,7 +932,7 @@ class PageIndexClient:
                 LiteLLM returns.
         """
         return self._upload(
-            file_path, wait, mode=mode, beta_headers=beta_headers,
+            file_path, wait, timeout, mode=mode, beta_headers=beta_headers,
             folder_id=folder_id, metadata=metadata, collection_id=collection_id,
             outline_structure=outline_structure)
 
@@ -940,10 +947,12 @@ class PageIndexClient:
                 stacklevel=3,
             )
         if wait:
+            deadline = time.monotonic() + timeout
             self._wait_until_ready(result["doc_id"], timeout)
             if options.get("outline_structure"):
                 self._wait_for_outline(
-                    result["doc_id"], options["outline_structure"], timeout)
+                    result["doc_id"], options["outline_structure"],
+                    deadline - time.monotonic())
         return result
 
     def wait_document(self, doc_id: str, timeout: float = 1800.0) -> dict[str, Any]:
@@ -1015,13 +1024,16 @@ class PageIndexClient:
         """
         return self._api.get_ocr(doc_id=doc_id, format=format)
 
-    def get_page_content(self, doc_id: str, pages: str) -> list[dict[str, Any]]:
+    def get_page_content(
+        self, doc_id: str, pages: Union[str, int, tuple[int, int]],
+    ) -> list[dict[str, Any]]:
         """
         Get text content of specific pages.
 
         Args:
             doc_id (str): Document ID.
-            pages (str): Page specifier — '5-7', '3,8', or '12'.
+            pages (str | int | tuple): Page specifier — '5-7', '3,8', '12',
+                (5, 7) or 12.
 
         Returns:
             list: Matching entries from get_ocr (format='page').
@@ -1179,8 +1191,8 @@ class PageIndexClient:
         """
         Build a cloud document's outline; ``get_outline()`` and ``get_tree()``
         then return it. Without ``outline_structure``, a document that has
-        none, as one uploaded with ``PageSearchClient`` or
-        ``PageExtractClient``, gets a flat one, and any other is left as it
+        none, as one uploaded for Page Search, Page Extract, Page Classify
+        or Page Split, gets a flat one, and any other is left as it
         is. With it, the document's outline is made the one named: "flat"
         lists the headings at one level, at $1 per 1,000 pages;
         "hierarchical" nests them, each with its level, at $2 per 1,000
@@ -1252,12 +1264,14 @@ class PageIndexClient:
     def _wait_for_outline(self, doc_id: str, outline_structure: Optional[str],
                           timeout: float,
                           index_status: Optional[str] = None) -> None:
+        import requests
         api = self._require_cloud("An outline is cloud-only.")
         read = None
         if index_status is None:
             read = api.get_outline(doc_id)
             index_status = read["index_status"]
         deadline = time.monotonic() + timeout
+        poll_failures = 0
         while index_status in ("queued", "processing"):
             if time.monotonic() >= deadline:
                 raise PageIndexAPIError(
@@ -1266,7 +1280,15 @@ class PageIndexClient:
                     "goes on being built in the cloud — read "
                     "get_outline(doc_id)['index_status'].")
             time.sleep(2)
-            read = api.get_outline(doc_id)
+            try:
+                read = api.get_outline(doc_id)
+                poll_failures = 0
+            except (PageIndexAPIError, requests.RequestException) as exc:
+                poll_failures += 1
+                if poll_failures < 3 and getattr(
+                        exc, "status_code", None) not in (401, 403, 404):
+                    continue
+                raise
             index_status = read["index_status"]
         if index_status != "completed":
             raise PageIndexAPIError(
@@ -3227,6 +3249,22 @@ class PageIndexClient:
                 return collection
         raise PageIndexAPIError(f"Collection not found: {collection_id}")
 
+    def get_collection_id(self, name: str) -> str:
+        """
+        Look up a collection's ID by its name, in any case. Raises
+        PageIndexAPIError if no collection has that name. Cloud-only: local
+        mode raises PageIndexAPIError.
+        """
+        collections = self._require_cloud(
+            "get_collection_id is cloud-only — collections are not supported "
+            "in local mode. Create the client with an api_key to use them."
+        ).list_collections()["collections"]
+        wanted = name.strip().casefold()
+        for collection in collections:
+            if collection["name"].casefold() == wanted:
+                return collection["id"]
+        raise PageIndexAPIError(f"No collection named {name!r} found.")
+
     def delete_collection(self, collection_id: str) -> dict[str, Any]:
         """
         Delete a collection and every document in it. While one of its
@@ -3502,6 +3540,22 @@ def _cloud_client(api_key: Optional[str], client: Optional[PageIndexClient],
         f"{name} is cloud-only — the client given is in local mode. Pass one "
         "created with an api_key.")
     return client
+
+
+def _renamed(method: str, name: str, value: Any, **earlier: Any) -> Any:
+    """``value``, or the one passed under an earlier name of the parameter
+    ``name``, which still works and warns."""
+    for old, given in earlier.items():
+        if given is None:
+            continue
+        if value is not None:
+            raise PageIndexAPIError(
+                f"{method}() takes {name} once: {old} is its earlier name.")
+        warnings.warn(
+            f"{method}({old}=) is now {method}({name}=); {old}= will be "
+            "removed in a future release.", DeprecationWarning, stacklevel=3)
+        value = given
+    return value
 
 
 def _pageindex_alias(name: str) -> property:

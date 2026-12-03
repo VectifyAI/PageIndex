@@ -18,10 +18,9 @@ class PageExtractClient:
         job["extract_result"]
 
     A PDF given by its path is uploaded to the "Page Extract" collection,
-    with no outline built. The documents are the ones
-    ``PageIndexClient`` and ``PageSearchClient`` see with the same key;
-    ``client.documents`` is that ``PageIndexClient``, for listing and
-    deleting them.
+    with no outline built. The documents are the ones every other client
+    sees with the same key; ``client.documents`` is the ``PageIndexClient``
+    over them, for listing and deleting them.
 
     Args:
         api_key (str, optional): Your PageIndex API key. Defaults to the
@@ -202,6 +201,7 @@ class PageExtractClient:
     def _done(self, job: dict, deadline: float, timeout: float) -> dict:
         import requests
         api = self.documents._api
+        poll_failures = 0
         while job["status"] in ("pending", "running"):
             if time.monotonic() > deadline:
                 raise PageIndexAPIError(
@@ -212,7 +212,12 @@ class PageExtractClient:
             time.sleep(3)
             try:
                 job = api.get_extract(job["id"])
+                poll_failures = 0
             except (PageIndexAPIError, requests.RequestException) as exc:
+                poll_failures += 1
+                if poll_failures < 3 and getattr(
+                        exc, "status_code", None) not in (401, 403, 404):
+                    continue
                 raise PageIndexAPIError(
                     f"Could not read extract job {job['id']}: {exc}. It may "
                     "still be running in the cloud — read it with "

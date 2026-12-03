@@ -41,10 +41,9 @@ class PageSplitClient:
         [(d["start_page"], d["end_page"], d["type"]) for d in job["documents"]]
 
     A PDF given by its path is uploaded to the "Page Split" collection, with
-    no outline built. The documents are the ones ``PageIndexClient``,
-    ``PageSearchClient``, ``PageExtractClient`` and ``PageClassifyClient`` see
-    with the same key; ``client.documents`` is that ``PageIndexClient``, for
-    listing and deleting them.
+    no outline built. The documents are the ones every other client sees
+    with the same key; ``client.documents`` is the ``PageIndexClient`` over
+    them, for listing and deleting them.
 
     Args:
         api_key (str, optional): Your PageIndex API key. Defaults to the
@@ -123,7 +122,7 @@ class PageSplitClient:
             None for a document none of the types fits) with its
             'identifier' (for a type with an identifier_key; left out when
             none is read), and 'usage' ({'pages', 'credits'}); failed,
-            'error_message'. Splitting costs $0.005 a page.
+            'error_message'. Splitting costs $5 per 1,000 pages.
         """
         api = self.documents._api
         configuration: dict[str, Any] = {}
