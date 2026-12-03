@@ -734,23 +734,11 @@ def _browse_documents(client, folder_id: str = "root", recursive: bool = False,
         return _folder_unsupported("folder_id")
     if sort not in ("time", "relevance"):
         return _failure(
-            'Invalid sort mode — only the default "time" sort is available '
-            "in local mode.", None,
+            'Invalid sort mode — use "time" (newest first) or "relevance".',
+            None,
             {"summary": "Invalid sort mode",
              "options": ['Use sort="time" (newest first) or omit sort',
-                         "Semantic ranking is available on PageIndex cloud (PageIndexCloudClient with an API key)"]},
-            "INVALID_INPUT",
-        )
-    if sort == "relevance" or query:
-        # Semantic ranking is a cloud capability; like folders, it is not
-        # imitated here.
-        return _failure(
-            "Relevance ranking is not supported in local mode yet — use "
-            "the default time sort.", None,
-            {"summary": "This local library does not have semantic ranking yet",
-             "options": ["Retry without sort/query and match the returned names and descriptions against the intent yourself",
-                         "Page through the full library with `offset: next_offset`",
-                         "Semantic ranking is available on PageIndex cloud (PageIndexCloudClient with an API key)"]},
+                         'Use sort="relevance" with query to rank the local library']},
             "INVALID_INPUT",
         )
     try:
@@ -762,14 +750,40 @@ def _browse_documents(client, folder_id: str = "root", recursive: bool = False,
                          "options": ["Pass integer offset and limit values"]},
                         "INVALID_INPUT")
 
+    rank_query = str(query).strip() if query else ""
+    use_relevance = sort == "relevance" or bool(rank_query)
+    if sort == "relevance" and not rank_query:
+        return _failure(
+            'query is required when sort="relevance".', None,
+            {"summary": "Missing relevance query",
+             "options": ["Pass query with the user's question or topic",
+                         'Omit sort to list documents newest first']},
+            "INVALID_INPUT",
+        )
+
     if _allowed_ids is None:
-        listing = client.list_documents(limit=limit, offset=offset)
-        window = listing.get("documents") or []
-        total = listing.get("total")
+        if use_relevance:
+            candidates = _all_documents(client)
+            total = len(candidates)
+        else:
+            listing = client.list_documents(limit=limit, offset=offset)
+            window = listing.get("documents") or []
+            total = listing.get("total")
+            candidates = None
     else:
         scoped = _scope_documents(_all_documents(client, stop_ids=_allowed_ids),
                                   _allowed_ids)
-        window, total = scoped[offset:offset + limit], len(scoped)
+        candidates = scoped
+        total = len(scoped)
+        window = None
+
+    if use_relevance:
+        from .local_rank import rank_documents
+        window, total = rank_documents(
+            client, rank_query, candidates or [], offset=offset, limit=limit)
+    elif window is None:
+        window, total = candidates[offset:offset + limit], len(candidates)
+
     window_end = offset + len(window)
     has_more = bool(window) and (window_end < total if isinstance(total, int)
                                  else len(window) == limit)
@@ -785,11 +799,14 @@ def _browse_documents(client, folder_id: str = "root", recursive: bool = False,
         elif status != "completed":
             page_has_processing = True
         item = {
+            "id": doc.get("id"),
             "name": doc.get("name") or "Unknown Document",
             "description": doc.get("description") or "No description provided",
             "status": status,
             "created_at": _normalize_created_at(doc.get("createdAt")),
         }
+        if "relevance" in doc:
+            item["relevance"] = doc["relevance"]
         metadata = _flat_metadata(doc.get("metadata"))
         if metadata is not None:
             item["metadata"] = metadata
@@ -797,10 +814,12 @@ def _browse_documents(client, folder_id: str = "root", recursive: bool = False,
 
     data: dict[str, Any] = {
         "documents": items,
-        "sort": sort,
+        "sort": "relevance" if use_relevance else "time",
         "next_offset": next_offset,
         "has_more": has_more,
     }
+    if use_relevance:
+        data["query"] = rank_query
     if not recursive:
         data["folders"] = []
 
@@ -817,6 +836,13 @@ def _browse_documents(client, folder_id: str = "root", recursive: bool = False,
     options = []
     if items:
         options.append("Use get_document() with a document name to view details")
+        if use_relevance:
+            options.append(
+                "Hits are ranked by local relevance (name, description, "
+                "section titles, summaries, page text). Read the top match "
+                "with get_document_structure() then get_page_content() — "
+                "omit pages to load the full document."
+            )
         options.append(
             "Results returned ≠ correct results. Verify these documents match "
             "the user's actual intent (topic, time period, document type) "
@@ -1273,7 +1299,7 @@ def _tool_docstring(description: str, properties: dict[str, Any]) -> str:
 
 
 _LOCAL_HIDDEN_PARAMS: dict[str, tuple[str, ...]] = {
-    "browse_documents": ("folder_id", "recursive", "sort", "query"),
+    "browse_documents": ("folder_id", "recursive"),
     "get_document": ("folder_id",),
     "get_document_structure": ("folder_id",),
     "get_page_content": ("folder_id",),
@@ -1293,8 +1319,10 @@ _LOCAL_DESCRIPTIONS: dict[str, str] = {
         "names and descriptions; match them against the user's intent and "
         "page through with `offset: next_offset` (limit up to 50) while "
         "`has_more` is true. "
-        'Folder browsing and semantic ranking (sort="relevance") are not '
-        "supported in local mode yet — they work on PageIndex cloud."
+        'Pass sort="relevance" and query to rank the local library by name, '
+        "description, section titles, summaries, and page text — no filename "
+        "required. Folder browsing is not supported in local mode yet — it "
+        "works on PageIndex cloud."
     ),
     # Drop the sentence naming the cloud-only image tool, whatever its
     # wording; the contract-refresh test pins that something was removed.
@@ -1304,6 +1332,15 @@ _LOCAL_DESCRIPTIONS: dict[str, str] = {
 }
 
 _LOCAL_PARAM_DESCRIPTIONS: dict[tuple[str, str], str] = {
+    ("browse_documents", "sort"): (
+        'Sort order. "time" (default) is newest first; "relevance" ranks '
+        "the local library against `query` using name, description, section "
+        "titles, summaries, and page text."
+    ),
+    ("browse_documents", "query"): (
+        "Search query for local relevance ranking. Required when "
+        'sort="relevance". Also ranking when passed with the default time sort.'
+    ),
     ("get_document", "doc_name"): _LOCAL_DOC_NAME_DESCRIPTION,
     ("get_document_structure", "doc_name"): _LOCAL_DOC_NAME_DESCRIPTION,
     ("get_page_content", "doc_name"): _LOCAL_DOC_NAME_DESCRIPTION,
@@ -1695,12 +1732,14 @@ TOOL USAGE RULES:
 
 _DISCOVERY = """\
 DOCUMENT DISCOVERY:
-- browse_documents() — DEFAULT discovery tool, first choice for any document-related question. The bare call returns your documents newest first with names and descriptions; match them against the user's intent."""
+- browse_documents() — DEFAULT discovery tool, first choice for any document-related question. The bare call returns your documents newest first with names and descriptions; match them against the user's intent.
+- For a content question with no filename, call browse_documents(sort="relevance", query=the user's question). Local relevance ranks name, description, section titles, summaries, and page text."""
 
 _DECISION = """\
 DECISION:
 - "What do I have / list / recent" → browse_documents()
-- ANY question that needs a document to answer (including "find THE paper about Y") → browse_documents(), then pick the documents whose name/description matches the question"""
+- ANY question that needs a document to answer (including "find THE paper about Y") → browse_documents(), then pick the documents whose name/description matches the question
+- Content search without a filename → browse_documents(sort="relevance", query=the question), then read the top match with get_document_structure() and get_page_content() (omit pages for the full document)"""
 
 _AFTER_DISCOVERY = """\
 - Skip discovery ONLY for questions with NO possible document connection (e.g., "capital of France").
@@ -1709,8 +1748,8 @@ _AFTER_DISCOVERY = """\
 _PERSISTENCE = """\
 PERSISTENCE (before concluding the target document is not in the library):
 Applies both when results are empty AND when returned results do not clearly match the user's intent (wrong topic, time period, or document type) — treat a mismatch as "not found". Do NOT give up after a single discovery attempt. Follow these steps in order:
-1. browse_documents() and compare every returned name/description against the user's intent
-2. Rephrase the query with synonyms or alternative terms and browse again
+1. browse_documents(sort="relevance", query=the question) and compare every returned name/description against the user's intent
+2. Rephrase the query with synonyms or alternative terms and browse again with sort="relevance"
 3. Page through the ENTIRE library with `limit: 50` and `offset: next_offset` until has_more is false — MANDATORY, must be completed before concluding "not found"
 Only after ALL steps have been tried may you conclude the document is not in the library. Do NOT fall back to general knowledge — if the user's question references their own documents, exhaust every discovery path first."""
 

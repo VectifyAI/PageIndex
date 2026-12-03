@@ -38,9 +38,9 @@ _LAZY = {
 }
 _SUBMODULES = {"agent_tools", "chat_stream", "client", "cloud_api", "errors",
                "flash", "imaging", "integrations", "local_api", "local_chat",
-               "local_store", "mcp_bridge", "page_classify", "page_extract",
-               "page_index_classic", "page_outline",
-               "page_index_md", "page_search", "page_split", "retry",
+               "local_rank", "local_store", "mcp_bridge", "page_classify",
+               "page_extract", "page_index_classic", "page_index_md",
+               "page_outline", "page_search", "page_split", "retry",
                "tree_optimize", "types", "utils"}
 
 
