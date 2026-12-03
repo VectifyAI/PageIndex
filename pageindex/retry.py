@@ -1,4 +1,5 @@
-"""One retry rule for every model and cloud call the SDK sends itself, after the official OpenAI and Anthropic SDKs."""
+"""One retry rule for every model and cloud call the SDK sends itself, after the official OpenAI and Anthropic SDKs;
+a cloud call is never sent again on a 409."""
 import random
 
 import requests

@@ -932,9 +932,9 @@ class PageIndexClient:
                 name: a taken name gains a numeric suffix (name_1..name_99)
                 and a UserWarning is emitted. Older cloud servers omit 'name'.
                 Cloud also returns 'status': "queued", or "completed" once
-                ``wait=True`` has waited. Local also returns 'usage', the indexing model's tokens summed
-                over every call, in the Chat Completions usage shape
-                LiteLLM returns.
+                ``wait=True`` has waited. Local also returns 'usage', the
+                indexing model's tokens summed over every call, in the Chat
+                Completions usage shape LiteLLM returns.
         """
         return self._upload(
             os.fspath(file_path), wait, timeout, mode=mode, beta_headers=beta_headers,
@@ -1272,6 +1272,9 @@ class PageIndexClient:
         it is not done within ``timeout`` seconds (it goes on in the cloud).
         Cloud-only: local mode raises PageIndexAPIError.
         """
+        self._require_cloud(
+            "wait_outline is cloud-only — get_tree() returns a local "
+            "document's tree.")
         self._wait_for_outline(
             doc_id, None, timeout, self.get_outline(doc_id)["index_status"])
         return self.get_outline(doc_id)
@@ -3331,10 +3334,10 @@ class PageIndexClient:
 
     def delete_collection(self, collection_id: str) -> dict[str, Any]:
         """
-        Delete a collection and every document in it. While one of its
-        documents is still queued or processing, the collection and that
-        document stay and PageIndexAPIError (HTTP 409) is raised: call again
-        once it has finished. Cloud-only: local mode raises PageIndexAPIError.
+        Delete a collection and every document in it. A document still
+        queued or processing stays, with the collection, while the rest is
+        deleted, and PageIndexAPIError (HTTP 409) is raised: call again once
+        it has finished. Cloud-only: local mode raises PageIndexAPIError.
 
         Returns:
             dict: {'collection_id', 'deleted': True, 'deleted_documents'}.

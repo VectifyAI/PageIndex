@@ -2506,7 +2506,7 @@ def test_outlines_are_cloud_only(local_client, sample_pdf):
         local_client.build_outline("d")
     with pytest.raises(PageIndexAPIError, match="get_outline is cloud-only"):
         local_client.get_outline("d")
-    with pytest.raises(PageIndexAPIError, match="cloud-only"):
+    with pytest.raises(PageIndexAPIError, match="wait_outline is cloud-only"):
         local_client.wait_outline("d")
     with pytest.raises(PageIndexAPIError, match="outline_structure is not supported"):
         local_client.submit_document(sample_pdf, outline_structure="flat")
