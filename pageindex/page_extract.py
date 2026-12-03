@@ -3,7 +3,7 @@ import os
 import time
 from typing import Any, Optional, Union
 
-from .client import PageIndexClient, _cloud_client, _pageindex_alias
+from .client import PageIndexClient, _cloud_client, _page_range, _pageindex_alias
 from .errors import PageIndexAPIError
 
 COLLECTION = "Page Extract"
@@ -18,10 +18,9 @@ class PageExtractClient:
         job["extract_result"]
 
     A PDF given by its path is uploaded to the "Page Extract" collection,
-    with no outline built. The documents are the ones
-    ``PageIndexClient`` and ``PageSearchClient`` see with the same key;
-    ``client.documents`` is that ``PageIndexClient``, for listing and
-    deleting them.
+    with no outline built. The documents are the ones every other client
+    sees with the same key; ``client.documents`` is the ``PageIndexClient``
+    over them, for listing and deleting them.
 
     Args:
         api_key (str, optional): Your PageIndex API key. Defaults to the
@@ -51,6 +50,7 @@ class PageExtractClient:
         wait: bool = True,
         timeout: float = 3600.0,
         collection: Optional[str] = COLLECTION,
+        folder_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Extract JSON that fits ``schema`` from a PDF.
@@ -68,7 +68,8 @@ class PageExtractClient:
                 until you delete it. Uploading the same file again uses the
                 stored document, unless it failed: then the file is uploaded
                 as a new document, usually under a suffixed name such as
-                ``name_1.pdf``. Or
+                ``name_1.pdf``. A stored document still processing is waited
+                for first, with ``wait=False`` too. Or
                 the ``doc_id`` of an uploaded document:
                 one still processing is waited for first, and with
                 ``wait=False`` raises PageIndexAPIError (HTTP 409).
@@ -89,11 +90,14 @@ class PageExtractClient:
                 read it with ``get_extract()``). False returns it pending
                 once it starts: ``wait_extract()`` waits for it later.
             timeout (float): Seconds to wait, the document's upload and
-                processing included. Defaults to an hour.
+                processing included. Defaults to 1 hour.
             collection (str, optional): Where a file is uploaded: a
                 collection's name (any case) or ID, "Page Extract" by
                 default. A name none of your collections has makes one.
                 None stores the document outside any collection.
+            folder_id (str, optional): The ID of the folder a file is
+                uploaded to, in place of ``collection``: naming a collection
+                too raises PageIndexAPIError.
 
         Returns:
             dict: The job: {'id', 'status', 'doc_id', 'configuration',
@@ -115,18 +119,23 @@ class PageExtractClient:
                 "schema must be a JSON Schema (a dict) or a Pydantic model class.")
         configuration: dict[str, Any] = {"data_schema": data_schema, "tier": tier}
         if isinstance(pages, tuple):
-            pages = f"{pages[0]}-{pages[1]}"
+            pages = "{}-{}".format(*_page_range(pages))
         if pages is not None:
             configuration["target_pages"] = str(pages)
         if cite_sources:
             configuration["cite_sources"] = True
         if system_prompt:
             configuration["system_prompt"] = system_prompt
+        if folder_id is not None:
+            if collection not in (None, COLLECTION):
+                raise PageIndexAPIError("Pass collection or folder_id, not both.")
+            collection = None
         document = os.fspath(document)
         deadline = time.monotonic() + timeout
         if os.path.exists(document):
             for last in (False, True):
-                stored = self._store(document, collection, configuration)
+                stored = self._store(
+                    document, collection, folder_id, configuration)
                 if "extract_job_id" in stored:
                     job = api.get_extract(stored["extract_job_id"])
                     return self._done(job, deadline, timeout) if wait else job
@@ -157,11 +166,12 @@ class PageExtractClient:
         return self._done(job, deadline, timeout) if wait else job
 
     def _store(self, file_path: str, collection: Optional[str],
-               configuration: dict) -> dict:
+               folder_id: Optional[str], configuration: dict) -> dict:
         def upload():
             return self.documents._upload(
                 file_path, False, collection_id=self._collection(collection),
-                index=False, extract=configuration)
+                folder_id=folder_id, index=False, extract=configuration,
+                stacklevel=5)
 
         try:
             return upload()
@@ -202,6 +212,7 @@ class PageExtractClient:
     def _done(self, job: dict, deadline: float, timeout: float) -> dict:
         import requests
         api = self.documents._api
+        poll_failures = 0
         while job["status"] in ("pending", "running"):
             if time.monotonic() > deadline:
                 raise PageIndexAPIError(
@@ -212,7 +223,12 @@ class PageExtractClient:
             time.sleep(3)
             try:
                 job = api.get_extract(job["id"])
+                poll_failures = 0
             except (PageIndexAPIError, requests.RequestException) as exc:
+                poll_failures += 1
+                if poll_failures < 3 and getattr(
+                        exc, "status_code", None) not in (401, 403, 404):
+                    continue
                 raise PageIndexAPIError(
                     f"Could not read extract job {job['id']}: {exc}. It may "
                     "still be running in the cloud — read it with "

@@ -1,8 +1,11 @@
 """Page Search: the pages, and the documents, that help answer a question."""
+import os
 import time
+import warnings
 from typing import Any, Optional, Union
 
-from .client import PageIndexClient, _cloud_client, _pageindex_alias
+from .client import (PageIndexClient, _cloud_client, _page_range,
+                     _pageindex_alias, _renamed)
 from .errors import PageIndexAPIError
 
 
@@ -12,12 +15,12 @@ class PageSearchClient:
 
         client = PageSearchClient()   # reads PAGEINDEX_API_KEY
         doc = client.upload("report.pdf")
-        client.search("What was revenue in 2024?", document=doc["doc_id"])
+        client.search("What was revenue in 2024?", doc_id=doc["doc_id"])
 
     ``upload()`` stores a document's pages and builds no outline. The
-    documents are the ones ``PageIndexClient`` and ``PageExtractClient`` see
-    with the same key; ``client.documents`` is that ``PageIndexClient``, for
-    listing and deleting them, collections and metadata.
+    documents are the ones every other client sees with the same key;
+    ``client.documents`` is the ``PageIndexClient`` over them, for listing
+    and deleting them, collections and metadata.
 
     Args:
         api_key (str, optional): Your PageIndex API key. Defaults to the
@@ -36,12 +39,14 @@ class PageSearchClient:
 
     def upload(
         self,
-        file_path: str,
+        file_path: Union[str, os.PathLike],
         *,
-        collection: Optional[str] = None,
+        collection_id: Optional[str] = None,
+        folder_id: Optional[str] = None,
         metadata: Optional[dict] = None,
         wait: bool = True,
         timeout: float = 1800.0,
+        collection: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Upload a PDF to search. Its pages are stored and no outline is
@@ -51,36 +56,50 @@ class PageSearchClient:
 
         Args:
             file_path (str): Path to the PDF file.
-            collection (str, optional): The ID of the collection to store it
-                in.
+            collection_id (str, optional): The ID of the collection to store
+                it in.
+            folder_id (str, optional): The ID of the folder to store it in,
+                in place of a collection: passing ``collection_id`` too
+                raises PageIndexAPIError (HTTP 400).
             metadata (dict, optional): Your own tags for the document, as
                 ``PageIndexClient.submit_document()`` takes them.
             wait (bool): Return once its pages can be searched (default), up
                 to ``timeout`` seconds; raises PageIndexAPIError if its
                 processing failed or is not done in time. False returns at
                 once.
+            timeout (float): Seconds to wait. Defaults to 30 minutes.
+
+        ``collection`` is the earlier name of ``collection_id``: it still
+        works, with a DeprecationWarning.
 
         Returns:
-            dict: {'doc_id': ..., 'name': ...}.
+            dict: {'doc_id': ..., 'name': ..., 'status': ...}. 'status' is
+            "completed" once ``wait`` has waited, and "queued" without it.
         """
+        collection_id = _renamed(
+            "upload", "collection_id", collection_id, collection=collection)
         return self.documents._upload(
-            file_path, wait, timeout, metadata=metadata,
-            collection_id=collection, index=False)
+            os.fspath(file_path), wait, timeout, metadata=metadata,
+            collection_id=collection_id, folder_id=folder_id, index=False)
 
     def search(
         self,
         questions: Union[str, list[str]],
         *,
-        document: Optional[str] = None,
-        documents: Optional[list[str]] = None,
-        collection: Optional[str] = None,
-        folder: Optional[str] = None,
+        doc_id: Optional[Union[str, list[str]]] = None,
+        collection_id: Optional[str] = None,
+        folder_id: Optional[str] = None,
         recursive: bool = False,
         filter: Optional[dict[str, Any]] = None,
         max_documents: Optional[int] = None,
         document_top_k: Optional[int] = None,
         top_k: Optional[int] = None,
         include_text: bool = False,
+        pages: Union[str, int, tuple[Optional[int], Optional[int]], None] = None,
+        document: Optional[str] = None,
+        documents: Optional[list[str]] = None,
+        collection: Optional[str] = None,
+        folder: Optional[str] = None,
         start_page: Optional[int] = None,
         end_page: Optional[int] = None,
     ) -> dict[str, Any]:
@@ -88,9 +107,9 @@ class PageSearchClient:
         Ask up to 10 questions. For each, the pages that help answer it,
         under the documents they are in.
 
-            client.search(questions, document=doc_id)         # one document's pages
-            client.search(questions, collection=collection_id)  # across documents
-            client.search(questions)                          # across all of yours
+            client.search(questions, doc_id=doc_id)                # one document's pages
+            client.search(questions, collection_id=collection_id)  # across documents
+            client.search(questions)                               # across all of yours
 
         Across documents, the most relevant documents for each question are
         found first, as ``search_documents()`` finds them, and only their
@@ -100,15 +119,15 @@ class PageSearchClient:
 
         Args:
             questions (str | list[str]): One question, or up to 10.
-            document (str, optional): The document whose pages to search.
-                Raises PageIndexAPIError (HTTP 409) while it is still
-                processing.
-            documents (list[str], optional): Search among these documents.
-            collection (str, optional): Search among a collection's documents,
-                by its ID.
-            folder (str, optional): Search among a folder's documents, by its
-                ID; "root" is the library root.
-            recursive (bool): With ``folder``, the documents of its
+            doc_id (str | list[str], optional): One document's ID: its pages
+                are searched, and it raises PageIndexAPIError (HTTP 409)
+                while it is still processing. Or a list of IDs: search among
+                these documents.
+            collection_id (str, optional): Search among a collection's
+                documents.
+            folder_id (str, optional): Search among a folder's documents;
+                "root" is the library root.
+            recursive (bool): With ``folder_id``, the documents of its
                 descendant folders too.
             filter (dict, optional): Search among the documents whose metadata
                 meets it, e.g. ``{"year": {"$gte": 2023}}``.
@@ -121,10 +140,14 @@ class PageSearchClient:
                 document. Without it, each lists the pages likely to help,
                 possibly none, and the next most relevant under 'more_pages'.
             include_text (bool): Give each listed page's text.
-            start_page (int, optional): With ``document``, the first page to
-                search, from 1.
-            end_page (int, optional): With ``document``, the last page to
-                search, included.
+            pages (str | int | tuple, optional): With one ``doc_id``, search
+                these pages only: "3-9", (3, 9) or 3. (30, None) runs to the
+                last page, and (None, 9) from the first.
+
+        ``document``, ``documents``, ``collection`` and ``folder`` are the
+        earlier names of ``doc_id`` (one ID, a list), ``collection_id`` and
+        ``folder_id``, and ``start_page`` and ``end_page`` those of
+        ``pages``: they still work, with a DeprecationWarning.
 
         Returns:
             dict: {'id', 'results', 'failed_documents',
@@ -133,7 +156,7 @@ class PageSearchClient:
             Each document is {'id', 'name', 'pageNum', 'folderId',
             'collectionId', 'metadata', 'relevance', 'pages', 'more_pages',
             'failed_pages'}, most relevant first; 'relevance' is 0 to 1, and
-            None for the one you named with ``document``. Each page is
+            None for the one you named with one ``doc_id``. Each page is
             {'page', 'relevance', 'read'} ('read' is "text" or "image": how
             the page was read), with 'text' under ``include_text``.
             'failed_pages' are the pages that could not be judged, and
@@ -143,26 +166,51 @@ class PageSearchClient:
             'billable_documents', 'pages', 'billable_pages', 'questions',
             'credits', 'balance'}: what the search cost and what is left.
         """
+        doc_id = _renamed("search", "doc_id", doc_id,
+                          document=document, documents=documents)
+        collection_id = _renamed(
+            "search", "collection_id", collection_id, collection=collection)
+        folder_id = _renamed("search", "folder_id", folder_id, folder=folder)
+        if start_page is not None or end_page is not None:
+            if pages is not None:
+                raise PageIndexAPIError(
+                    "search() takes pages once: start_page and end_page are "
+                    "its earlier names.")
+            warnings.warn(
+                "search(start_page=, end_page=) is now search(pages=); "
+                "start_page= and end_page= will be removed in a future "
+                "release.", DeprecationWarning, stacklevel=2)
+            pages = (start_page, end_page)
+        if pages is None or isinstance(pages, tuple):
+            first, last = (None, None) if pages is None else _page_range(pages)
+        else:
+            try:
+                start, dash, end = str(pages).partition("-")
+                first = int(start)
+                last = int(end) if dash else first
+            except ValueError:
+                raise PageIndexAPIError(
+                    'pages is one page or a range: "3-9", (3, 9) or 3.') from None
         api = self.documents._api
         questions = [questions] if isinstance(questions, str) else list(questions)
         across = recursive or any(value is not None for value in (
-            documents, collection, folder, filter, max_documents, document_top_k))
+            collection_id, folder_id, filter, max_documents, document_top_k))
 
         def listed(item: dict) -> dict:
             return {key: item[key] for key in ("pages", "more_pages") if key in item}
 
-        if document is not None:
+        if isinstance(doc_id, str):
             if across:
                 raise PageIndexAPIError(
-                    "search takes document alone, or documents, collection, "
-                    "folder, recursive, filter, max_documents and "
-                    "document_top_k.")
-            info = api.get_document(document)
+                    "search takes one doc_id alone, or a list of them, "
+                    "collection_id, folder_id, recursive, filter, "
+                    "max_documents and document_top_k.")
+            info = api.get_document(doc_id)
             entry = {key: info.get(key) for key in (
                 "id", "name", "pageNum", "folderId", "collectionId", "metadata")}
             found = api.search_pages(
-                document, questions, top_k=top_k, include_text=include_text,
-                start_page=start_page, end_page=end_page)
+                doc_id, questions, top_k=top_k, include_text=include_text,
+                start_page=first, end_page=last)
             return {
                 "id": found["id"],
                 "results": [
@@ -175,9 +223,9 @@ class PageSearchClient:
                 "usage": {"documents": 0, "billable_documents": 0, **found["usage"]},
                 "seconds": found["seconds"],
             }
-        if start_page is not None or end_page is not None:
+        if pages is not None:
             raise PageIndexAPIError(
-                "start_page and end_page are for one document: pass document.")
+                "pages is for one document: pass its doc_id.")
         if max_documents is not None and document_top_k is not None:
             raise PageIndexAPIError(
                 "Pass max_documents or document_top_k, not both.")
@@ -188,8 +236,8 @@ class PageSearchClient:
 
         started = time.monotonic()
         judged = api.search_documents(
-            questions, document_ids=documents, collection_id=collection,
-            folder_id=folder, recursive=recursive, metadata_filter=filter,
+            questions, document_ids=doc_id, collection_id=collection_id,
+            folder_id=folder_id, recursive=recursive, metadata_filter=filter,
             top_k=document_top_k)
         chosen = [item["documents"][:most] for item in judged["results"]]
         asked: dict[str, list[int]] = {}
@@ -197,10 +245,10 @@ class PageSearchClient:
             for doc in found:
                 asked.setdefault(doc["id"], []).append(k)
 
-        def search_pages(doc_id: str):
+        def search_pages(found_id: str):
             try:
                 return api.search_pages(
-                    doc_id, [questions[k] for k in asked[doc_id]],
+                    found_id, [questions[k] for k in asked[found_id]],
                     top_k=top_k, include_text=include_text)
             except PageIndexAPIError as exc:
                 if exc.status_code == 402:
@@ -248,12 +296,15 @@ class PageSearchClient:
         self,
         questions: Union[str, list[str]],
         *,
-        document_ids: Optional[list[str]] = None,
-        collection: Optional[str] = None,
-        folder: Optional[str] = None,
+        doc_id: Optional[Union[str, list[str]]] = None,
+        collection_id: Optional[str] = None,
+        folder_id: Optional[str] = None,
         recursive: bool = False,
         filter: Optional[dict[str, Any]] = None,
         top_k: Optional[int] = None,
+        document_ids: Optional[list[str]] = None,
+        collection: Optional[str] = None,
+        folder: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Ask up to 10 questions of your documents. For each, the documents
@@ -262,14 +313,13 @@ class PageSearchClient:
 
         Args:
             questions (str | list[str]): One question, or up to 10.
-            document_ids (list[str], optional): Judge only these documents.
-                Without it, every document of yours in scope, up to 1,000;
-                more raises PageIndexAPIError (HTTP 400).
-            collection (str, optional): Judge a collection's documents, by
-                its ID.
-            folder (str, optional): Judge a folder's documents, by its ID;
-                "root" is the library root.
-            recursive (bool): With ``folder``, the documents of its
+            doc_id (str | list[str], optional): Judge only these documents:
+                one ID, or a list. Without it, every document of yours in
+                scope, up to 1,000; more raises PageIndexAPIError (HTTP 400).
+            collection_id (str, optional): Judge a collection's documents.
+            folder_id (str, optional): Judge a folder's documents; "root" is
+                the library root.
+            recursive (bool): With ``folder_id``, the documents of its
                 descendant folders too.
             filter (dict, optional): Judge the documents whose metadata
                 meets it, e.g. ``{"year": {"$gte": 2023}}``.
@@ -277,6 +327,10 @@ class PageSearchClient:
                 question. Without it, each lists the documents likely to
                 help, possibly none, and the next most relevant under
                 'more_documents'.
+
+        ``document_ids``, ``collection`` and ``folder`` are the earlier names
+        of ``doc_id``, ``collection_id`` and ``folder_id``: they still work,
+        with a DeprecationWarning.
 
         Returns:
             dict: {'id', 'results', 'failed_documents',
@@ -289,8 +343,14 @@ class PageSearchClient:
             not judged. 'usage' is {'documents', 'questions',
             'billable_documents', 'credits', 'balance'}.
         """
+        doc_id = _renamed(
+            "search_documents", "doc_id", doc_id, document_ids=document_ids)
+        collection_id = _renamed("search_documents", "collection_id",
+                                 collection_id, collection=collection)
+        folder_id = _renamed(
+            "search_documents", "folder_id", folder_id, folder=folder)
         return self.documents._api.search_documents(
             [questions] if isinstance(questions, str) else list(questions),
-            document_ids=document_ids, collection_id=collection,
-            folder_id=folder, recursive=recursive, metadata_filter=filter,
-            top_k=top_k)
+            document_ids=[doc_id] if isinstance(doc_id, str) else doc_id,
+            collection_id=collection_id, folder_id=folder_id,
+            recursive=recursive, metadata_filter=filter, top_k=top_k)

@@ -38,8 +38,19 @@ def _preload_litellm() -> None:
         os.register_at_fork(before=thread.join)
 
 
-def _parse_pages(pages: str) -> list[int]:
+def _page_range(pages: tuple) -> tuple:
+    if len(pages) != 2:
+        raise PageIndexAPIError(
+            f"A tuple of pages is a range, (first, last); got {pages!r}.")
+    return pages
+
+
+def _parse_pages(pages: Union[str, int, tuple[int, int]]) -> list[int]:
     from .agent_tools import _PageSpecError, _expand_pages
+    if isinstance(pages, tuple):
+        pages = "{}-{}".format(*_page_range(pages))
+    elif isinstance(pages, int):
+        pages = str(pages)
     if isinstance(pages, str):
         # 0.2.10 tolerated whitespace on this surface; the tool layer stays
         # on the strict contract pattern.
@@ -200,6 +211,10 @@ def _env_key(own: Optional[str] = None) -> Optional[str]:
     names = (_ENV_KEYS[0], own, *_ENV_KEYS[1:])
     return next((os.environ[name] for name in names
                  if name and os.environ.get(name)), None)
+
+
+_NO_KEY = ("{} requires a PageIndex API key — pass api_key=..., or export "
+           "PAGEINDEX_API_KEY. Get one at https://developer.pageindex.ai/api-keys.")
 
 
 def _env_cloud_key(spelling: str, inline: str = "api_key=...") -> str:
@@ -857,7 +872,7 @@ class PageIndexClient:
 
     def submit_document(
         self,
-        file_path: str,
+        file_path: Union[str, os.PathLike],
         mode: Optional[str] = None,
         beta_headers: Optional[list[str]] = None,
         folder_id: Optional[str] = None,
@@ -865,6 +880,7 @@ class PageIndexClient:
         wait: bool = False,
         collection_id: Optional[str] = None,
         outline_structure: Optional[Literal["flat", "hierarchical"]] = None,
+        timeout: float = 1800.0,
     ) -> dict[str, Any]:
         """
         Submit a PDF document for processing. Returns {'doc_id': ..., 'name': ...}.
@@ -901,9 +917,9 @@ class PageIndexClient:
                 (HTTP 400).
             wait (bool): Return only once the document is ready for use.
                 Cloud: polls status until "completed" (raises on "failed" or
-                after 30 minutes). Local: indexing is synchronous already, so
-                this changes nothing. Leave False to submit many documents
-                concurrently and poll afterwards.
+                after ``timeout`` seconds). Local: indexing is synchronous
+                already, so this changes nothing. Leave False to submit many
+                documents concurrently and poll afterwards.
             collection_id (str, optional): Cloud-only collection to store the
                 document in, in place of a folder: passing ``folder_id`` too
                 raises PageIndexAPIError (HTTP 400).
@@ -915,35 +931,36 @@ class PageIndexClient:
                 outline, and raises PageIndexAPIError if it could not be
                 built. A file that is stored already gets the outline named,
                 which replaces the tree of one uploaded with ``mode="flash"``.
+            timeout (float): Cloud: the seconds ``wait=True`` waits, the
+                outline included. Defaults to 30 minutes.
 
         Returns:
             dict: {'doc_id': ..., 'name': ...}. 'name' is the stored document
                 name: a taken name gains a numeric suffix (name_1..name_99)
                 and a UserWarning is emitted. Older cloud servers omit 'name'.
-                Local also returns 'usage', the indexing model's tokens summed
-                over every call, in the Chat Completions usage shape
-                LiteLLM returns.
+                Cloud also returns 'status': "queued", or "completed" once
+                ``wait=True`` has waited. Local also returns 'usage', the
+                indexing model's tokens summed over every call, in the Chat
+                Completions usage shape LiteLLM returns.
         """
         return self._upload(
-            file_path, wait, mode=mode, beta_headers=beta_headers,
+            os.fspath(file_path), wait, timeout, mode=mode, beta_headers=beta_headers,
             folder_id=folder_id, metadata=metadata, collection_id=collection_id,
             outline_structure=outline_structure)
 
     def _upload(self, file_path: str, wait: bool, timeout: float = 1800.0,
-                **options) -> dict[str, Any]:
+                *, stacklevel: int = 3, **options) -> dict[str, Any]:
         result = self._api.submit_document(file_path=file_path, **options)
-        stored = result.get("name")
-        if stored and stored != os.path.basename(file_path):
-            warnings.warn(
-                f'Document "{os.path.basename(file_path)}" was stored as '
-                f'"{stored}".',
-                stacklevel=3,
-            )
+        _warn_stored_as(file_path, result.get("name"), stacklevel + 1)
         if wait:
+            deadline = time.monotonic() + timeout
             self._wait_until_ready(result["doc_id"], timeout)
             if options.get("outline_structure"):
                 self._wait_for_outline(
-                    result["doc_id"], options["outline_structure"], timeout)
+                    result["doc_id"], options["outline_structure"], timeout,
+                    deadline=deadline)
+            if "status" in result:
+                result["status"] = "completed"
         return result
 
     def wait_document(self, doc_id: str, timeout: float = 1800.0) -> dict[str, Any]:
@@ -975,7 +992,8 @@ class PageIndexClient:
                     raise PageIndexAPIError(
                         f"Could not poll document status (doc_id: {doc_id}): "
                         f"{exc}. Processing continues in the cloud — poll "
-                        "get_document(doc_id) for status."
+                        "get_document(doc_id) for status.",
+                        status_code=getattr(exc, "status_code", None),
                     ) from exc
                 status = None
             if status == "completed":
@@ -1015,13 +1033,16 @@ class PageIndexClient:
         """
         return self._api.get_ocr(doc_id=doc_id, format=format)
 
-    def get_page_content(self, doc_id: str, pages: str) -> list[dict[str, Any]]:
+    def get_page_content(
+        self, doc_id: str, pages: Union[str, int, tuple[int, int]],
+    ) -> list[dict[str, Any]]:
         """
         Get text content of specific pages.
 
         Args:
             doc_id (str): Document ID.
-            pages (str): Page specifier — '5-7', '3,8', or '12'.
+            pages (str | int | tuple): Page specifier — '5-7', '3,8', '12',
+                (5, 7) or 12.
 
         Returns:
             list: Matching entries from get_ocr (format='page').
@@ -1179,8 +1200,8 @@ class PageIndexClient:
         """
         Build a cloud document's outline; ``get_outline()`` and ``get_tree()``
         then return it. Without ``outline_structure``, a document that has
-        none, as one uploaded with ``PageSearchClient`` or
-        ``PageExtractClient``, gets a flat one, and any other is left as it
+        none, as one uploaded for Page Search, Page Extract, Page Classify
+        or Page Split, gets a flat one, and any other is left as it
         is. With it, the document's outline is made the one named: "flat"
         lists the headings at one level, at $1 per 1,000 pages;
         "hierarchical" nests them, each with its level, at $2 per 1,000
@@ -1198,7 +1219,9 @@ class PageIndexClient:
             wait (bool): Return once the outline is built (default), up to
                 ``timeout`` seconds; raises PageIndexAPIError if it could not
                 be built or is not done in time (it goes on in the cloud).
-                False returns at once.
+                False returns at once: ``wait_outline()`` waits later, given
+                the same ``outline_structure``.
+            timeout (float): Seconds to wait. Defaults to 30 minutes.
 
         Returns:
             dict: {'doc_id', 'index_status'}, and for a caller who pays in
@@ -1249,15 +1272,40 @@ class PageIndexClient:
                 "Build one with build_outline(doc_id).")
         return read
 
+    def wait_outline(
+        self, doc_id: str, timeout: float = 1800.0,
+        outline_structure: Optional[Literal["flat", "hierarchical"]] = None,
+    ) -> dict[str, Any]:
+        """
+        Wait until a cloud document's outline is built, and return it as
+        ``get_outline()`` does. Raises PageIndexAPIError if it could not be
+        built, if the document has no outline and none is being built, or if
+        it is not done within ``timeout`` seconds (it goes on in the cloud).
+        A document whose new outline could not be built keeps the one it had:
+        given the ``outline_structure`` asked of ``build_outline()``, that
+        raises too. Cloud-only: local mode raises PageIndexAPIError.
+        """
+        self._require_cloud(
+            "wait_outline is cloud-only — get_tree() returns a local "
+            "document's tree.")
+        self._wait_for_outline(
+            doc_id, outline_structure, timeout,
+            self.get_outline(doc_id)["index_status"])
+        return self.get_outline(doc_id)
+
     def _wait_for_outline(self, doc_id: str, outline_structure: Optional[str],
                           timeout: float,
-                          index_status: Optional[str] = None) -> None:
+                          index_status: Optional[str] = None,
+                          deadline: Optional[float] = None) -> None:
+        import requests
         api = self._require_cloud("An outline is cloud-only.")
         read = None
         if index_status is None:
             read = api.get_outline(doc_id)
             index_status = read["index_status"]
-        deadline = time.monotonic() + timeout
+        if deadline is None:
+            deadline = time.monotonic() + timeout
+        poll_failures = 0
         while index_status in ("queued", "processing"):
             if time.monotonic() >= deadline:
                 raise PageIndexAPIError(
@@ -1266,7 +1314,21 @@ class PageIndexClient:
                     "goes on being built in the cloud — read "
                     "get_outline(doc_id)['index_status'].")
             time.sleep(2)
-            read = api.get_outline(doc_id)
+            try:
+                read = api.get_outline(doc_id)
+                poll_failures = 0
+            except (PageIndexAPIError, requests.RequestException) as exc:
+                status = getattr(exc, "status_code", None)
+                if status in (401, 403, 404):
+                    raise
+                poll_failures += 1
+                if poll_failures < 3:
+                    continue
+                raise PageIndexAPIError(
+                    f"Could not read the outline (doc_id: {doc_id}): {exc}. "
+                    "It goes on being built in the cloud — read "
+                    "get_outline(doc_id)['index_status'].",
+                    status_code=status) from exc
             index_status = read["index_status"]
         if index_status != "completed":
             raise PageIndexAPIError(
@@ -2395,11 +2457,15 @@ class PageIndexClient:
         docs = result.get("documents", [])
         if docs:
             return docs[0]["id"]
-        raise PageIndexAPIError(f"No document named {name!r} found.")
+        raise PageIndexAPIError(
+            f"No document named {name!r} found.", status_code=404)
 
     def delete_document(self, doc_id: str) -> dict[str, Any]:
         """
-        Delete a PageIndex document and all its associated data.
+        Delete a PageIndex document and all its associated data. In the
+        cloud, a document still queued or processing stays and
+        PageIndexAPIError (HTTP 409) is raised: call again once it has
+        finished.
 
         Returns:
             dict: {'message': 'Document deleted successfully.'}, or an empty
@@ -3126,7 +3192,7 @@ class PageIndexClient:
         from .agent_tools import folder_targeting_block
         if folder_id is None:
             raise PageIndexAPIError("folder_id must be a string.")
-        return folder_targeting_block(self, folder_id) or ""
+        return folder_targeting_block(self, folder_id, "folder_context") or ""
 
     def collection_context(self, collection_id: str) -> str:
         """
@@ -3142,7 +3208,8 @@ class PageIndexClient:
         from .agent_tools import collection_targeting_block
         if collection_id is None:
             raise PageIndexAPIError("collection_id must be a non-empty string.")
-        return cast(str, collection_targeting_block(self, collection_id)[0])
+        return cast(str, collection_targeting_block(
+            self, collection_id, "collection_context")[0])
 
     # ---------- FOLDER MANAGEMENT ----------
 
@@ -3153,8 +3220,19 @@ class PageIndexClient:
         parent_folder_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """
-        Create a folder (workspace). Cloud-only: local mode raises
-        PageIndexAPIError.
+        Create a folder (workspace). A name another folder in the same place
+        has raises PageIndexAPIError (HTTP 400). Cloud-only: local mode
+        raises PageIndexAPIError.
+
+        Args:
+            name (str): The folder's name.
+            description (str, optional): What the folder holds.
+            parent_folder_id (str, optional): The ID of the folder to create
+                it in. Without it, a top-level folder.
+
+        Returns:
+            dict: {'folder': {'id', 'name', 'description', 'parent_folder_id',
+            'created_at', 'file_count', 'children_count'}}.
         """
         return self._require_cloud(
             "create_folder is cloud-only — folders are not supported in local "
@@ -3166,6 +3244,16 @@ class PageIndexClient:
     def list_folders(self, parent_folder_id: Optional[str] = None) -> dict[str, Any]:
         """
         List folders. Cloud-only: local mode raises PageIndexAPIError.
+
+        Args:
+            parent_folder_id (str, optional): A folder's ID, for its
+                subfolders; "root" for the top-level folders alone. Without
+                it, every folder.
+
+        Returns:
+            dict: {'folders': [...], 'total'}; each folder is {'id', 'name',
+            'description', 'parent_folder_id', 'created_at', 'updated_at',
+            'file_count', 'children_count'}.
         """
         return self._require_cloud(
             "list_folders is cloud-only — folders are not supported in local "
@@ -3173,6 +3261,22 @@ class PageIndexClient:
         ).list_folders(
             parent_folder_id=parent_folder_id,
         )
+
+    def delete_folder(self, folder_id: str) -> dict[str, Any]:
+        """
+        Delete a folder, with every document and subfolder in it. A document
+        still queued or processing stays, with its folder, while the rest is
+        deleted, and PageIndexAPIError (HTTP 409) is raised: call again once
+        it has finished. Cloud-only: local mode raises PageIndexAPIError.
+
+        Returns:
+            dict: {'folder_id', 'deleted': True, 'deleted_documents',
+            'deleted_folders', 'surviving_folders'}.
+        """
+        return self._require_cloud(
+            "delete_folder is cloud-only — folders are not supported in local "
+            "mode. Create the client with an api_key to use folders."
+        ).delete_folder(folder_id=folder_id)
 
     # ---------- COLLECTION MANAGEMENT ----------
 
@@ -3225,14 +3329,32 @@ class PageIndexClient:
         for collection in collections:
             if collection["id"] == collection_id:
                 return collection
-        raise PageIndexAPIError(f"Collection not found: {collection_id}")
+        raise PageIndexAPIError(
+            f"Collection not found: {collection_id}", status_code=404)
+
+    def get_collection_id(self, name: str) -> str:
+        """
+        Look up a collection's ID by its name, in any case. Raises
+        PageIndexAPIError if no collection has that name. Cloud-only: local
+        mode raises PageIndexAPIError.
+        """
+        collections = self._require_cloud(
+            "get_collection_id is cloud-only — collections are not supported "
+            "in local mode. Create the client with an api_key to use them."
+        ).list_collections()["collections"]
+        wanted = name.strip().casefold()
+        for collection in collections:
+            if collection["name"].casefold() == wanted:
+                return collection["id"]
+        raise PageIndexAPIError(
+            f"No collection named {name!r} found.", status_code=404)
 
     def delete_collection(self, collection_id: str) -> dict[str, Any]:
         """
-        Delete a collection and every document in it. While one of its
-        documents is still queued or processing, the collection and that
-        document stay and PageIndexAPIError (HTTP 409) is raised: call again
-        once it has finished. Cloud-only: local mode raises PageIndexAPIError.
+        Delete a collection and every document in it. A document still
+        queued or processing stays, with the collection, while the rest is
+        deleted, and PageIndexAPIError (HTTP 409) is raised: call again once
+        it has finished. Cloud-only: local mode raises PageIndexAPIError.
 
         Returns:
             dict: {'collection_id', 'deleted': True, 'deleted_documents'}.
@@ -3275,6 +3397,10 @@ class PageIndexClient:
                 type is "string", "number" or "boolean".
             collection_id (str, optional): Collection ID, in place of
                 ``folder_id``.
+
+        Returns:
+            dict: {'folder_id', 'schema'}; for a collection,
+            {'collection_id', 'schema'}. 'schema' is {'fields': ...}.
         """
         return self._require_cloud(
             "create_metadata_schema is cloud-only — local mode has no "
@@ -3387,7 +3513,8 @@ class PageIndexClient:
             "local mode. Create the client with an api_key.")
         path = self._folder_paths().get(folder_id)
         if path is None:
-            raise PageIndexAPIError(f"Folder {folder_id!r} not found.")
+            raise PageIndexAPIError(
+                f"Folder {folder_id!r} not found.", status_code=404)
         return path
 
     def get_folder_id(self, path: str) -> str:
@@ -3404,10 +3531,12 @@ class PageIndexClient:
         ids = [fid for fid, p in paths.items() if p == path]
         if not ids and isinstance(path, str):
             ids = [fid for fid, p in paths.items() if p == path.strip("/")]
+        if not ids:
+            raise PageIndexAPIError(
+                f"No folder at path {path!r}.", status_code=404)
         if len(ids) != 1:
             raise PageIndexAPIError(
-                f"{path!r} names {len(ids)} folders ({', '.join(ids)})."
-                if ids else f"No folder at path {path!r}.")
+                f"{path!r} names {len(ids)} folders ({', '.join(ids)}).")
         return ids[0]
 
     def _require_cloud(self, message: str):
@@ -3439,11 +3568,7 @@ class PageIndexCloudClient(PageIndexClient):
             if api_key is None:
                 api_key = _env_key()
             if not api_key:
-                raise PageIndexAPIError(
-                    "PageIndexCloudClient requires a PageIndex API key — "
-                    "pass api_key=..., or export PAGEINDEX_API_KEY. Get one "
-                    "at https://developer.pageindex.ai/api-keys."
-                )
+                raise PageIndexAPIError(_NO_KEY.format("PageIndexCloudClient"))
         super().__init__(api_key, index=index, chat=chat,
                          chat_model=chat_model, retrieve_model=retrieve_model,
                          chat_backend=chat_backend, instructions=instructions)
@@ -3494,14 +3619,51 @@ def _cloud_client(api_key: Optional[str], client: Optional[PageIndexClient],
     if client is None:
         # Its own product's key before the other's: a person's two keys may
         # belong to two accounts.
-        return PageIndexCloudClient(
-            api_key if api_key is not None else _env_key(own_key))
+        key = api_key if api_key is not None else _env_key(own_key)
+        if not key:
+            raise PageIndexAPIError(_NO_KEY.format(name))
+        return PageIndexCloudClient(key)
     if api_key is not None:
         raise PageIndexAPIError(f"{name} takes api_key or client, not both.")
     client._require_cloud(
         f"{name} is cloud-only — the client given is in local mode. Pass one "
         "created with an api_key.")
     return client
+
+
+def _renamed(method: str, name: str, value: Any, **earlier: Any) -> Any:
+    """``value``, or the one passed under an earlier name of the parameter
+    ``name``, which still works and warns."""
+    for old, given in earlier.items():
+        if given is None:
+            continue
+        if value is not None:
+            raise PageIndexAPIError(
+                f"{method}() takes {name} once: {old} is its earlier name.")
+        warnings.warn(
+            f"{method}({old}=) is now {method}({name}=); {old}= will be "
+            "removed in a future release.", DeprecationWarning, stacklevel=3)
+        value = given
+    return value
+
+
+def _warn_stored_as(file_path: str, stored: Optional[str], stacklevel: int) -> None:
+    given = os.path.basename(file_path)
+    if stored and stored != given:
+        warnings.warn(
+            f'Document "{given}" was stored as "{stored}".', stacklevel=stacklevel)
+
+
+def _warn_job_file_stored_as(documents: PageIndexClient, file_path: str,
+                             doc_id: str) -> None:
+    """An upload's stored-name warning, for a file sent with a job. The job
+    has started: a failed read of the name gives no warning."""
+    import requests
+    try:
+        stored = documents.get_document(doc_id).get("name")
+    except (PageIndexAPIError, requests.RequestException):
+        return
+    _warn_stored_as(file_path, stored, 4)
 
 
 def _pageindex_alias(name: str) -> property:
