@@ -10,12 +10,12 @@ Exposes these tools to Open WebUI:
 | Tool | Purpose |
 |------|---------|
 | `list_documents` | List documents in the local store |
-| `get_document_structure` | Tree structure: titles, page ranges, summaries |
-| `get_page_content` | Text of specific pages (e.g. `"5-7"`) or all pages. Omit `pages` for the full PDF text. |
+| `get_document_structure` | Short outline (chapter titles by default). Pass `query` or `node_id` to zoom; never dumps a full 2000-node tree. |
+| `get_page_content` | Text of a short page range (e.g. `"1131-1134"`). Omitting `pages` still returns the full PDF and will blow SI context on large books. |
 | `submit_document` | Index a text-based PDF into the store |
-| `search` | Rank documents for a query (name, outline, page text). No filename required. |
-| `chat` | Grounded answer; ranks first, then reads. Returns `answer` plus `documents`. |
-| `list_folders` | Folder catalog, counts, and document names/ids |
+| `search` | Rank documents for a query (name, outline, page text). Hits include matching section titles and page ranges. |
+| `chat` | Grounded answer; ranks first, then reads. Do not call this from Open WebUI SI on the same llama slot. |
+| `list_folders` | Folder names and counts. Pass `folder="Programming"` to list that folder's id/name/pageNum. |
 
 Read tools (`list_documents`, `get_document_structure`, `get_page_content`)
 work with no API key. `submit_document` needs an index-model key
@@ -55,9 +55,11 @@ The server prints its endpoint, e.g. `http://127.0.0.1:8083/mcp`.
 5. Open a new chat — the PageIndex tools appear in the assistant's tool list.
 
 To use the tools in a conversation, ask the assistant to search a topic
-(no filename needed), list folders, or read a document. `search` and
-`chat` rank the local library; `get_page_content` without `pages` returns
-the full indexed PDF text.
+in a folder (no filename needed). `search` ranks the local library and
+returns matching outline sections with page ranges. Call
+`get_page_content` on those ranges. `get_document_structure` returns
+chapter titles only unless `query` or `node_id` is set. `list_folders`
+with no argument returns names and counts only.
 
 ## Index your documents
 

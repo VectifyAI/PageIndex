@@ -160,3 +160,112 @@ def test_mcp_chat_turns_thinking_off(client, store_path, monkeypatch, tmp_path):
     assert captured["kwargs"]["extra_body"]["chat_template_kwargs"][
         "enable_thinking"] is False
     assert captured["kwargs"]["doc_id"] == ["pi-py"]
+
+
+def _deep_tree():
+    return [{
+        "title": "Root", "node_id": "0000", "start_index": 1, "end_index": 20,
+        "nodes": [
+            {"title": "Concurrent Execution", "node_id": "0001",
+             "start_index": 10, "end_index": 20, "nodes": [
+                 {"title": "asyncio", "node_id": "0002",
+                  "start_index": 12, "end_index": 18, "nodes": [
+                      {"title": "Queues", "node_id": "0003",
+                       "start_index": 14, "end_index": 15},
+                  ]},
+                 {"title": "threading", "node_id": "0004",
+                  "start_index": 19, "end_index": 20},
+             ]},
+            {"title": "JSON", "node_id": "0005", "start_index": 5, "end_index": 6},
+        ],
+    }]
+
+
+def test_clip_structure_default_is_chapter_titles_only():
+    import mcp_server
+    clipped = mcp_server.clip_structure(_deep_tree(), max_depth=0)
+    assert [n["title"] for n in clipped] == ["Root"]
+    assert clipped[0]["child_count"] == 2
+    assert "nodes" not in clipped[0]
+
+
+def test_outline_query_keeps_asyncio_branch():
+    import mcp_server
+    outline = mcp_server.outline_structure(
+        _deep_tree(), query="asyncio queue", max_depth=2)
+    titles = json.dumps(outline["structure"])
+    assert "asyncio" in titles
+    assert "Queues" in titles
+    assert "JSON" not in titles
+    assert "threading" not in titles
+
+
+def test_title_matches_queue_skips_kqueue_and_handler():
+    import mcp_server
+    assert mcp_server.title_matches("Queues", ["queue"])
+    assert mcp_server.title_matches("queue", ["queue"])
+    assert not mcp_server.title_matches("kqueue", ["queue"])
+    assert not mcp_server.title_matches(
+        "logging.handlers.QueueHandler", ["queue"])
+    assert mcp_server.title_matches("asyncio", ["asyncio"])
+
+
+def test_mcp_list_folders_default_omits_document_ids(
+        client, store_path, monkeypatch, tmp_path):
+    seed(store_path, "pi-py", "ImmediatePythonclass.pdf")
+    catalog = {
+        "folders": {"Programming": ["pi-py"], "Religion": ["pi-rel"]},
+        "counts": {"Programming": 1, "Religion": 1},
+    }
+    import mcp_server
+    monkeypatch.setattr(mcp_server, "_client", client)
+    monkeypatch.setattr(mcp_server, "_folder_data", catalog)
+    default = json.loads(mcp_server.list_folders())
+    assert "documents" not in default
+    assert "pi-py" not in json.dumps(default)
+    assert default["folder_names"] == ["Programming", "Religion"]
+    one = json.loads(mcp_server.list_folders("Programming"))
+    assert one["folder"] == "Programming"
+    assert one["documents"][0]["id"] == "pi-py"
+    assert one["documents"][0]["name"] == "ImmediatePythonclass.pdf"
+
+
+def test_search_hits_include_matching_sections(
+        client, store_path, monkeypatch):
+    seed(store_path, "pi-lib", "Python-3.13-library.pdf",
+         tree=_deep_tree(),
+         pages=[{"page_index": i, "markdown": f"p{i}"} for i in range(1, 21)])
+    import mcp_server
+    monkeypatch.setattr(mcp_server, "_client", client)
+    hits = mcp_server.search_hits("asyncio queue", folder="all")
+    assert "error" not in hits
+    assert hits["results"][0]["id"] == "pi-lib"
+    titles = [row["title"] for row in hits["results"][0]["sections"]]
+    assert "asyncio" in titles
+    assert "Queues" in titles
+    assert "hint" in hits
+
+
+def test_mcp_get_document_structure_does_not_dump_full_tree(
+        client, store_path, monkeypatch):
+    seed(store_path, "pi-lib", "Python-3.13-library.pdf",
+         tree=_deep_tree(),
+         pages=[{"page_index": i, "markdown": f"p{i}"} for i in range(1, 21)])
+    import mcp_server
+    monkeypatch.setattr(mcp_server, "_client", client)
+    payload = json.loads(mcp_server.get_document_structure("pi-lib"))
+    assert payload["doc_id"] == "pi-lib"
+    assert payload["max_depth"] == 0
+    root = payload["structure"][0]
+    assert root["title"] == "Root"
+    assert root["child_count"] == 2
+    assert "nodes" not in root
+    zoom = json.loads(mcp_server.get_document_structure(
+        "pi-lib", node_id="0001", max_depth=1))
+    titles = [n["title"] for n in zoom["structure"][0]["nodes"]]
+    assert titles == ["asyncio", "threading"]
+    queried = json.loads(mcp_server.get_document_structure(
+        "pi-lib", query="asyncio"))
+    blob = json.dumps(queried["structure"])
+    assert "asyncio" in blob
+    assert "JSON" not in blob

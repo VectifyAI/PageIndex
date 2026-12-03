@@ -18,7 +18,7 @@ Tools
 - chat                  answer a question grounded in the store, optionally
                         scoped to a named folder (see list_folders); returns
                         the answer plus the documents the ranker selected
-- list_folders          the folder catalog, counts, and document names
+- list_folders          folder names and counts; pass folder= to list that folder
 
 Configuration (environment variables, all optional)
 ---------------------------------------------------
@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Optional
 
 import litellm
@@ -127,6 +128,132 @@ def folder_docs(folder: str) -> Optional[list]:
 
 
 CHAT_SCOPE = 8
+# SI context dies if a 2000-node outline is dumped in one tool result.
+# Chapter titles only by default; zoom with node_id / query.
+STRUCTURE_CHAR_BUDGET = 16_000
+_STRUCTURE_KEYS = ("title", "node_id", "start_index", "end_index",
+                   "summary", "prefix_summary")
+
+
+def _node_shell(node: dict) -> dict:
+    return {key: node[key] for key in _STRUCTURE_KEYS
+            if key in node and node[key] not in (None, "")}
+
+
+def find_structure_node(nodes, node_id: str):
+    """Return the subtree whose node_id matches, or None."""
+    for node in nodes or []:
+        if str(node.get("node_id")) == str(node_id):
+            return node
+        hit = find_structure_node(node.get("nodes"), node_id)
+        if hit is not None:
+            return hit
+    return None
+
+
+def clip_structure(nodes, max_depth: int, depth: int = 0) -> list:
+    """Keep titles and page ranges down to max_depth. Deeper children
+    become child_count so the caller can zoom with node_id."""
+    out = []
+    for node in nodes or []:
+        item = _node_shell(node)
+        kids = node.get("nodes") or []
+        if kids and max_depth >= 0 and depth >= max_depth:
+            item["child_count"] = len(kids)
+        elif kids:
+            item["nodes"] = clip_structure(kids, max_depth, depth + 1)
+        out.append(item)
+    return out
+
+
+def _title_terms(query: str) -> list[str]:
+    return [t.lower() for t in (query or "").replace(",", " ").split()
+            if len(t) >= 4]
+
+
+def title_matches(title: str, terms: list[str]) -> bool:
+    """Match whole tokens, with a short plural suffix.
+
+    'queue' hits Queues and misses kqueue / QueueHandler.
+    """
+    tokens = re.findall(r"[a-z0-9]+", (title or "").lower())
+    for term in terms:
+        for tok in tokens:
+            if tok == term or tok == term + "s" or tok == term + "es":
+                return True
+    return False
+
+
+def matching_sections(tree, query: str, limit: int = 8) -> list:
+    """Outline nodes whose titles match query, with page ranges."""
+    terms = _title_terms(query)
+    if not terms:
+        return []
+    hits = []
+
+    def walk(nodes):
+        for node in nodes or []:
+            if not isinstance(node, dict):
+                continue
+            title = node.get("title") or ""
+            if title_matches(title, terms):
+                n_terms = sum(1 for term in terms
+                              if title_matches(title, [term]))
+                hits.append({
+                    "title": title,
+                    "node_id": node.get("node_id"),
+                    "start_index": node.get("start_index"),
+                    "end_index": node.get("end_index"),
+                    "_terms": n_terms,
+                })
+            walk(node.get("nodes"))
+
+    walk(tree if isinstance(tree, list) else [tree])
+    hits.sort(key=lambda row: (-row["_terms"], row.get("start_index") or 0))
+    out = []
+    for row in hits[:limit]:
+        row.pop("_terms", None)
+        out.append(row)
+    return out
+
+
+def filter_structure(nodes, terms: list[str]) -> list:
+    """Keep a node if its title matches any term, or a descendant does."""
+    kept = []
+    if not terms:
+        return list(nodes or [])
+    for node in nodes or []:
+        kids = filter_structure(node.get("nodes") or [], terms)
+        hit = title_matches(node.get("title") or "", terms)
+        if not hit and not kids:
+            continue
+        item = _node_shell(node)
+        if kids:
+            item["nodes"] = kids
+        elif node.get("nodes"):
+            item["child_count"] = len(node["nodes"])
+        kept.append(item)
+    return kept
+
+
+def outline_structure(tree, *, node_id: Optional[str] = None,
+                      query: Optional[str] = None,
+                      max_depth: int = 0) -> dict:
+    """Clip / filter a full tree into an SI-safe outline."""
+    nodes = tree if isinstance(tree, list) else [tree]
+    if node_id:
+        found = find_structure_node(nodes, node_id)
+        if found is None:
+            return {"error": f"node_id not found: {node_id}"}
+        nodes = [found]
+    terms = _title_terms(query or "")
+    if terms:
+        # Keep matching branches in full so asyncio is not clipped away
+        # under a chapter title.
+        nodes = filter_structure(nodes, terms)
+    else:
+        nodes = clip_structure(nodes, max_depth)
+    return {"structure": nodes}
 
 
 def _unknown_folder(folder: str) -> dict:
@@ -155,13 +282,24 @@ def search_hits(query: str, folder: str = "all",
         return error
     page, total = rank_documents(
         get_client(), query, docs, offset=offset, limit=limit)
-    results = [{
-        "id": doc.get("id"),
-        "name": doc.get("name"),
-        "description": doc.get("description"),
-        "pageNum": doc.get("pageNum"),
-        "relevance": doc.get("relevance", 0),
-    } for doc in page]
+    store = getattr(getattr(get_client(), "_api", None), "_store", None)
+    results = []
+    for doc in page:
+        desc = doc.get("description") or ""
+        if len(desc) > 160:
+            desc = desc[:157] + "..."
+        row = {
+            "id": doc.get("id"),
+            "name": doc.get("name"),
+            "description": desc,
+            "pageNum": doc.get("pageNum"),
+            "relevance": doc.get("relevance", 0),
+        }
+        if store is not None and doc.get("id"):
+            sections = matching_sections(store.get_tree(doc["id"]) or [], query)
+            if sections:
+                row["sections"] = sections
+        results.append(row)
     next_offset = offset + len(results)
     return {
         "query": query,
@@ -169,6 +307,10 @@ def search_hits(query: str, folder: str = "all",
         "results": results,
         "total": total,
         "next_offset": next_offset if next_offset < total else None,
+        "hint": (
+            "Use the top hit's sections page ranges with get_page_content "
+            "(start_index-end_index, a few pages). Then search again if needed."
+        ),
     }
 
 
@@ -182,6 +324,9 @@ server = MCPServer(
 def list_documents(limit: int = 50, offset: int = 0) -> str:
     """List documents in the local PageIndex store (newest first).
 
+    Prefer search(folder=...) to find a document by topic. This listing
+    has no relevance ranking and will fill context if you page through it.
+
     Args:
         limit: max documents to return (1-10000).
         offset: number of documents to skip.
@@ -191,24 +336,66 @@ def list_documents(limit: int = 50, offset: int = 0) -> str:
 
 
 @server.tool()
-def get_document_structure(doc_id: str) -> str:
-    """Return a document's tree structure: titles, page ranges, and summaries.
+def get_document_structure(doc_id: str, node_id: Optional[str] = None,
+                           query: Optional[str] = None,
+                           max_depth: int = 0, part: int = 1) -> str:
+    """Return a short outline (titles and page ranges), not the full tree.
 
-    Use this to find which sections/pages answer a question. Pass the doc_id
-    from list_documents.
+    Default max_depth=0 is chapter titles only. A 2000-node dump will blow
+    SI context. Next: pass query (e.g. "asyncio queue json") or node_id of
+    one chapter, then get_page_content with a tight page range like "983-990".
+
+    Args:
+        doc_id: document id from search or list_folders.
+        node_id: expand this one node instead of the document root.
+        query: keep titles that contain these words, plus their ancestors.
+        max_depth: 0 = this level only; 1 = one child level. Default 0.
+        part: 1-based page of the outline if it is still large.
     """
-    structure = get_client().get_document_structure(doc_id)
-    return _to_json(structure)
+    tree = get_client().get_document_structure(doc_id)
+    outline = outline_structure(
+        tree, node_id=node_id, query=query, max_depth=max_depth)
+    if "error" in outline:
+        outline["doc_id"] = doc_id
+        return _to_json(outline)
+
+    from pageindex.agent_tools import _split_structure
+    chunks = _split_structure(outline["structure"], STRUCTURE_CHAR_BUDGET)
+    total_parts = max(1, len(chunks))
+    try:
+        current = min(max(int(part), 1), total_parts)
+    except (TypeError, ValueError):
+        current = 1
+    payload = {
+        "doc_id": doc_id,
+        "node_id": node_id,
+        "query": query,
+        "max_depth": max_depth,
+        "structure": chunks[current - 1],
+        "hint": (
+            "Chapter titles only unless you pass query or node_id. "
+            "Then get_page_content with a short page range; do not omit pages."
+        ),
+    }
+    if total_parts > 1:
+        payload["pagination"] = {
+            "part": current,
+            "total_parts": total_parts,
+            "has_more": current < total_parts,
+        }
+    return _to_json(payload)
 
 
 @server.tool()
 def get_page_content(doc_id: str, pages: Optional[str] = None) -> str:
-    """Return the text of specific pages of a document.
+    """Return text for a short page range of a document.
+
+    Always pass pages for large PDFs (e.g. "1131-1134"). Omitting pages
+    returns the entire document and will blow SI context on 400+ page books.
 
     Args:
-        doc_id: the document id to read.
-        pages: page specifier like "5-7", "3,8", or "12". Omit to return
-            every page's text.
+        doc_id: document id from search.
+        pages: "5-7", "3,8", or "12". Required for large documents.
     """
     client = get_client()
     if pages:
@@ -235,8 +422,9 @@ def search(query: str, folder: str = "all",
 
     Uses the local ranker (name, description, section titles, summaries,
     and page text). Pass folder=all (default) or a name from list_folders.
-    Then call get_document_structure / get_page_content on a returned id
-    (omit pages for the full PDF text).
+    Hits include matching outline sections with page ranges. Next:
+    get_page_content on those ranges, or get_document_structure with the
+    same query to zoom one id.
     """
     return _to_json(search_hits(query, folder=folder, limit=limit,
                                 offset=offset))
@@ -244,14 +432,11 @@ def search(query: str, folder: str = "all",
 
 @server.tool()
 def chat(query: str, folder: str = "all") -> str:
-    """Answer a question using PageIndex, grounded in the local store.
+    """Grounded answer via an inner PageIndex agent (separate LLM loop).
 
-    Ranks matching documents first, then runs the chat agent on the top
-    hits. Pass folder=all (default) for the whole library, or a folder
-    name from list_folders, e.g. folder="Electronics".
-
-    Returns JSON with ``answer`` and ``documents`` (id, name, relevance)
-    so the caller can then read the full PDF of a hit.
+    Do not call this from Open WebUI SI while the same llama-server is
+    serving that chat: it nests another 35B run on the one slot. Prefer
+    search, then get_document_structure, then get_page_content.
     """
     hits = search_hits(query, folder=folder, limit=CHAT_SCOPE)
     if "error" in hits:
@@ -272,27 +457,43 @@ def chat(query: str, folder: str = "all") -> str:
     })
 
 
-@server.tool()
-def list_folders() -> str:
-    """List available folders, counts, and document names/ids."""
-    data = _load_folders()
-    folders = data.get("folders", {})
+def _folder_entries(ids: list) -> list:
     store = get_client()._api._store
-    documents = {}
-    for name, ids in folders.items():
-        entries = []
-        for doc_id in ids:
-            meta = store.get_meta(doc_id) or {}
-            entries.append({
-                "id": doc_id,
-                "name": meta.get("name"),
-                "description": meta.get("description"),
-                "pageNum": meta.get("pageNum"),
-            })
-        documents[name] = entries
-    return _to_json({"counts": data.get("counts", {}),
-                     "folders": folders,
-                     "documents": documents})
+    entries = []
+    for doc_id in ids:
+        meta = store.get_meta(doc_id) or {}
+        entries.append({
+            "id": doc_id,
+            "name": meta.get("name"),
+            "pageNum": meta.get("pageNum"),
+        })
+    return entries
+
+
+@server.tool()
+def list_folders(folder: Optional[str] = None) -> str:
+    """Folder names and counts only. Does not dump every document id.
+
+    Pass folder="Programming" to list that folder's id/name/pageNum.
+    Then search or get_document_structure; do not page through every id.
+    """
+    data = _load_folders()
+    counts = data.get("counts", {})
+    folders = data.get("folders", {})
+    if not folder:
+        return _to_json({
+            "counts": counts,
+            "folder_names": sorted(folders.keys()),
+            "hint": 'Pass folder="Programming" to list that folder\'s documents.',
+        })
+    ids = folders.get(folder)
+    if ids is None:
+        return _to_json(_unknown_folder(folder))
+    return _to_json({
+        "folder": folder,
+        "count": counts.get(folder, len(ids)),
+        "documents": _folder_entries(ids),
+    })
 
 
 async def alist() -> None:
