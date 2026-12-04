@@ -304,9 +304,13 @@ class CloudAPI:
                 status_code=response.status_code)
         return response.json()
 
-    def get_outline(self, doc_id: str) -> Dict[str, Any]:
+    def get_outline(self, doc_id: str, format: str = "json") -> Dict[str, Any]:
         """
         Get a document's outline.
+
+        Args:
+            format (str): "json" for the headings as a list, "text" for
+                lines of text.
 
         Returns:
             dict: API response with 'index_status', 'outline_structure'
@@ -314,7 +318,8 @@ class CloudAPI:
             'outline'}.
         """
         response = self._http.get(
-            f"{self.BASE_URL}/doc/{_enc(doc_id)}/?type=outline",
+            f"{self.BASE_URL}/doc/{_enc(doc_id)}/?type=outline"
+            + ("" if format == "json" else f"&format={_enc(format)}"),
             headers=self._headers(),
             timeout=30
         )
