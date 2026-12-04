@@ -7,6 +7,7 @@ import re
 import sys
 import time
 import types
+import warnings
 from pathlib import Path
 
 import pytest
@@ -416,8 +417,10 @@ def test_page_content_preserves_blank_pages(client, store_path):
         {"page_index": 2, "markdown": "content"},
     ]
     seed_doc(store_path, "pi-a", "blanks.pdf", pages=pages)
-    payload, is_error = run(client, "get_page_content", doc_name="blanks.pdf",
-                            pages="1-2")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        payload, is_error = run(client, "get_page_content",
+                                doc_name="blanks.pdf", pages="1-2")
     assert not is_error
     assert payload["content"][0] == {"page": 1, "text": ""}
     assert payload["content"][1] == {"page": 2, "text": "content"}

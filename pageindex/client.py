@@ -1025,13 +1025,22 @@ class PageIndexClient:
 
         Returns:
             dict: {'doc_id', 'status', 'retrieval_ready', 'result', ...}.
-            With 'page', result entries are {'page_index', 'markdown', ...}.
+            With 'page', result entries are {'page', 'text', ...}; with
+            'node', {'title', 'level', 'page', 'text'}. Their earlier keys
+            'page_index' and 'markdown' still read, with a
+            DeprecationWarning.
 
         Local: the "OCR" result is the text extracted from the PDF while
         indexing (no OCR model runs locally, so scanned/image-only PDFs have
         no local text).
         """
-        return self._api.get_ocr(doc_id=doc_id, format=format)
+        result = self._api.get_ocr(doc_id=doc_id, format=format)
+        if isinstance(result.get("result"), list):
+            result["result"] = [
+                _PageEntry({_EARLIER_PAGE_KEYS.get(key, key): value
+                            for key, value in entry.items()})
+                for entry in result["result"]]
+        return result
 
     def get_page_content(
         self, doc_id: str, pages: Union[str, int, tuple[int, int]],
@@ -1045,7 +1054,8 @@ class PageIndexClient:
                 (5, 7) or 12.
 
         Returns:
-            list: Matching entries from get_ocr (format='page').
+            list: Matching entries from get_ocr (format='page'), each
+            {'page', 'text', ...}.
         """
         wanted = set(_parse_pages(pages))
         result = self.get_ocr(doc_id, format="page")
@@ -1055,7 +1065,7 @@ class PageIndexClient:
                 f"Document '{doc_id}' is not ready "
                 f"(status: {result.get('status', 'unknown')})"
             )
-        return [p for p in all_pages if p["page_index"] in wanted]
+        return [p for p in all_pages if p["page"] in wanted]
 
     def get_block(self, doc_id: str, block_id: str) -> dict[str, Any]:
         """
@@ -3645,6 +3655,36 @@ def _renamed(method: str, name: str, value: Any, **earlier: Any) -> Any:
             "removed in a future release.", DeprecationWarning, stacklevel=3)
         value = given
     return value
+
+
+_EARLIER_PAGE_KEYS = {"page_index": "page", "markdown": "text"}
+
+
+class _PageEntry(dict):
+    """An entry of get_ocr(): its earlier keys still read, and warn."""
+
+    def _now(self, key: Any) -> Optional[str]:
+        now = _EARLIER_PAGE_KEYS.get(key)
+        if now is None or not dict.__contains__(self, now):
+            return None
+        warnings.warn(f"'{key}' is now '{now}'; '{key}' will be removed in a "
+                      "future release.", DeprecationWarning, stacklevel=3)
+        return now
+
+    def __missing__(self, key: Any) -> Any:
+        now = self._now(key)
+        if now is None:
+            raise KeyError(key)
+        return self[now]
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        if dict.__contains__(self, key):
+            return self[key]
+        now = self._now(key)
+        return default if now is None else self[now]
+
+    def __contains__(self, key: Any) -> bool:
+        return dict.__contains__(self, key) or self._now(key) is not None
 
 
 def _warn_stored_as(file_path: str, stored: Optional[str], stacklevel: int) -> None:
