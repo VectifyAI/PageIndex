@@ -1247,17 +1247,28 @@ class PageIndexClient:
             DeprecationWarning, stacklevel=2)
         return self.build_outline(doc_id, wait=wait, timeout=timeout)
 
-    def get_outline(self, doc_id: str) -> dict[str, Any]:
+    def get_outline(self, doc_id: str,
+                    format: Literal["json", "text"] = "json") -> dict[str, Any]:
         """
         Get a cloud document's outline: its headings, in reading order.
         Cloud-only: local mode raises PageIndexAPIError.
+
+        Args:
+            doc_id (str): Document ID.
+            format (str): "json" (the default) gives the headings as a list.
+                "text" gives them as lines of text, about half the tokens,
+                to give an LLM: a flat outline a line a page, as
+                "p.5 Our Markets|Data Center", any other a line a heading,
+                four spaces of indent a level below 1 and its page after it,
+                as "Our Company p.4". 'outline' is then that text.
 
         Returns:
             dict: {'doc_id', 'status', 'index_status', 'outline_structure',
             'result', ...}. 'result' is {'pages', 'outline'}: the page count
             and the headings, each {'title', 'level', 'page'}, without
-            'level' when 'outline_structure' is "flat". 'outline_structure'
-            is "flat", "hierarchical", or None for a tree that is no outline.
+            'level' when 'outline_structure' is "flat", or with format="text"
+            one string. 'outline_structure' is "flat", "hierarchical", or
+            None for a tree that is no outline.
             While an outline is being built, 'index_status' is "queued" or
             "processing". A document that has no outline raises
             PageIndexAPIError: ``build_outline()`` builds it.
@@ -1265,7 +1276,7 @@ class PageIndexClient:
         api = self._require_cloud(
             "get_outline is cloud-only — get_tree() returns a local "
             "document's tree.")
-        read = api.get_outline(doc_id)
+        read = api.get_outline(doc_id, format)
         if not read.get("result") and read.get("index_status") == "skipped":
             raise PageIndexAPIError(
                 f"Document '{doc_id}' has no outline (index_status: skipped). "

@@ -2268,6 +2268,10 @@ def test_get_outline_returns_the_headings_under_result(serving):
     serve(dict(read))
     assert client.get_outline("pi/1") == read
     assert (calls[0]["method"], calls[0]["path"]) == ("GET", "/doc/pi%2F1/?type=outline")
+    text = {**read, "result": {"pages": 2, "outline": "p.1 Intro"}}
+    serve(dict(text))
+    assert client.get_outline("pi/1", format="text") == text
+    assert calls[0]["path"] == "/doc/pi%2F1/?type=outline&format=text"
 
     serve({"doc_id": "pi/1", "index_status": "processing", "result": None})
     assert client.get_outline("pi/1")["index_status"] == "processing"
