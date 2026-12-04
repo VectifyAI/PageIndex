@@ -1266,8 +1266,9 @@ class PageIndexClient:
             dict: {'doc_id', 'status', 'index_status', 'outline_structure',
             'result', ...}. 'result' is {'pages', 'outline'}: the page count
             and the headings, each {'title', 'level', 'page'}, without
-            'level' when 'outline_structure' is "flat". 'outline_structure'
-            is "flat", "hierarchical", or None for a tree that is no outline.
+            'level' when 'outline_structure' is "flat", or with format="text"
+            one string. 'outline_structure' is "flat", "hierarchical", or
+            None for a tree that is no outline.
             While an outline is being built, 'index_status' is "queued" or
             "processing". A document that has no outline raises
             PageIndexAPIError: ``build_outline()`` builds it.
