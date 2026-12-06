@@ -1,9 +1,19 @@
 """Local BM25-style ranker over a PageIndex document store.
 
-Scores name, description, outline titles/summaries, and (for smaller
-candidate sets) page text. No embeddings and no extra LLM calls.
+Scores name, description, outline titles/summaries, and (for the top-K
+candidate window) page text. No embeddings and no extra LLM calls.
 Filename tokens also match as substrings so ``ImmediatePythonclass.pdf``
 ranks for ``python`` without a usable description.
+
+Cheap-field tokens are cached per document in a compact ``tokens.json``
+sidecar: a document-level term-frequency map plus the raw name/blob the
+substring bonus needs. The sidecar is built when present and otherwise
+computed and persisted lazily on first search, so documents indexed before
+the sidecar existed are still scored instead of being skipped. Per-page
+token counts are never stored in the sidecar — they are scanned from
+``pages.json`` for the top-K restage window only — so a 3,000-page
+dictionary does not turn the sidecar into a multi-megabyte blob. Restaged
+search hits carry a capped, formatted ``matched_pages`` spec.
 """
 from __future__ import annotations
 
@@ -37,8 +47,14 @@ _PAGE_RESTAGE = 8
 _PAGE_JSON_MAX_BYTES = 1_500_000
 _K1 = 1.4
 _B = 0.75
+# Sidecar format version. Bump when the tokens.json shape changes so a
+# stale sidecar is rebuilt rather than misread.
+_SIDECAR_VERSION = 1
+# Cap matched_pages per hit so a broad query does not hand the agent a
+# 150-page range; the top 5-8 highest-scoring pages are the useful hint.
+_MATCHED_PAGES_CAP = 8
 
-# (storage, doc_id, mtime, with_pages) -> field token map
+# (storage, doc_id, mtime, with_pages) -> field term-frequency map
 _CACHE: dict[tuple[str, str, float, bool], dict[str, Any]] = {}
 
 
@@ -84,22 +100,89 @@ def _mtime(path: Path) -> float:
         return 0.0
 
 
+# ── token sidecar (tokens.json) ──
+
+def _load_sidecar(store, doc_id: str, cheap_stamp: float) -> Optional[dict]:
+    """The persisted sidecar for ``doc_id`` when it is current, else None.
+
+    Current means the right version and built from the same tree/doc mtimes
+    the caller sees, so an edited or re-indexed document rebuilds instead of
+    serving a stale map."""
+    data = store.get_tokens(doc_id)
+    if not isinstance(data, dict):
+        return None
+    if data.get("version") != _SIDECAR_VERSION:
+        return None
+    stamp = data.get("src_stamp")
+    if not isinstance(stamp, (int, float)) or isinstance(stamp, bool):
+        return None
+    if abs(float(stamp) - cheap_stamp) > 1e-6:
+        return None
+    if not isinstance(data.get("fields"), dict):
+        return None
+    return data
+
+
+def _build_sidecar(store, doc_id: str, cheap_stamp: float) -> dict:
+    """Compute and persist a document's cheap-field term-frequency map.
+
+    Reads doc.json and tree.json only — never pages.json — so building it
+    is cheap even for a huge book. A write failure degrades to an
+    in-memory map; the sidecar is a cache, not a requirement."""
+    meta = store.get_meta(doc_id) or {}
+    tree = store.get_tree(doc_id) or []
+    titles, summaries = _walk_outline(tree)
+    name = str(meta.get("name") or "")
+    description = str(meta.get("description") or "")
+    sidecar: dict[str, Any] = {
+        "version": _SIDECAR_VERSION,
+        "src_stamp": cheap_stamp,
+        "fields": {
+            "name": Counter(tokenize(name)),
+            "description": Counter(tokenize(description)),
+            "titles": Counter(tokenize(" ".join(titles))),
+            "summaries": Counter(tokenize(" ".join(summaries))),
+        },
+        "raw_name": name.lower(),
+        "raw_blob": " ".join([name, description, *titles]).lower(),
+        "page_count": meta.get("pageNum") or 0,
+    }
+    try:
+        store.save_tokens(doc_id, sidecar)
+    except OSError:
+        pass
+    return sidecar
+
+
 def _fields_for(client, doc: dict[str, Any], *, with_pages: bool) -> dict[str, Any]:
     store = _store(client)
     doc_id = str(doc.get("id") or "")
     doc_dir = store._docs / doc_id
-    stamp = max(_mtime(doc_dir / "tree.json"), _mtime(doc_dir / "doc.json"),
-                _mtime(doc_dir / "pages.json") if with_pages else 0.0)
-    key = (str(store._root), doc_id, stamp, with_pages)
+    tree_mtime = _mtime(doc_dir / "tree.json")
+    doc_mtime = _mtime(doc_dir / "doc.json")
+    pages_mtime = _mtime(doc_dir / "pages.json") if with_pages else 0.0
+    cheap_stamp = max(tree_mtime, doc_mtime)
+    key = (str(store._root), doc_id, max(tree_mtime, doc_mtime, pages_mtime),
+           with_pages)
     cached = _CACHE.get(key)
     if cached is not None:
         return cached
 
-    name = str(doc.get("name") or "")
-    description = str(doc.get("description") or "")
-    tree = store.get_tree(doc_id) or []
-    titles, summaries = _walk_outline(tree)
-    pages_text = ""
+    # Lazy fallback: documents indexed before the sidecar existed get it
+    # built and persisted here on first search rather than skipped.
+    sidecar = _load_sidecar(store, doc_id, cheap_stamp)
+    if sidecar is None:
+        sidecar = _build_sidecar(store, doc_id, cheap_stamp)
+    fields_map = sidecar.get("fields") or {}
+    fields: dict[str, Any] = {
+        "name": fields_map.get("name") or {},
+        "description": fields_map.get("description") or {},
+        "titles": fields_map.get("titles") or {},
+        "summaries": fields_map.get("summaries") or {},
+        "pages": {},
+        "raw_name": str(sidecar.get("raw_name") or ""),
+        "raw_blob": str(sidecar.get("raw_blob") or ""),
+    }
     if with_pages:
         pages_path = doc_dir / "pages.json"
         try:
@@ -110,17 +193,19 @@ def _fields_for(client, doc: dict[str, Any], *, with_pages: bool) -> dict[str, A
         # scored on outline/name only — materializing them for BM25 is a DoS.
         if 0 < pages_size <= _PAGE_JSON_MAX_BYTES:
             pages = store.get_pages(doc_id) or []
-            pages_text = "\n".join(
-                str(page.get("markdown") or "") for page in pages)
-    fields = {
-        "name": tokenize(name),
-        "description": tokenize(description),
-        "titles": tokenize(" ".join(titles)),
-        "summaries": tokenize(" ".join(summaries)),
-        "pages": tokenize(pages_text) if with_pages else [],
-        "raw_name": name.lower(),
-        "raw_blob": " ".join([name, description, *titles]).lower(),
-    }
+            texts: list[str] = []
+            page_tfs: dict[Any, Counter] = {}
+            for page in pages:
+                markdown = str(page.get("markdown") or "")
+                texts.append(markdown)
+                page_index = page.get("page_index")
+                toks = tokenize(markdown)
+                if toks and page_index is not None:
+                    page_tfs[page_index] = Counter(toks)
+            fields["pages"] = Counter(tokenize("\n".join(texts)))
+            # Per-page maps stay in memory for the restage window only; they
+            # are never written to the sidecar, keeping it compact.
+            fields["_page_tfs"] = page_tfs
     if len(_CACHE) > 4000:
         _CACHE.clear()
     _CACHE[key] = fields
@@ -135,17 +220,23 @@ def _df(docs_fields: list[dict[str, Any]], field: str) -> Counter:
 
 
 def _avgdl(docs_fields: list[dict[str, Any]], field: str) -> float:
-    lengths = [len(fields[field]) or 1 for fields in docs_fields]
+    lengths = []
+    for fields in docs_fields:
+        value = fields[field]
+        # A field is a term-frequency map; its length for BM25 is the total
+        # token count (sum of counts), not the number of distinct terms.
+        total = sum(value.values()) if isinstance(value, dict) else len(value)
+        lengths.append(total or 1)
     return (sum(lengths) / len(lengths)) if lengths else 1.0
 
 
-def _bm25(query: Counter, doc_tf: list[str], df: Counter, n_docs: int,
+def _bm25(query: Counter, doc_tf: Any, df: Counter, n_docs: int,
           avgdl: float) -> float:
-    tf_map = Counter(doc_tf)
-    dl = sum(tf_map.values()) or 1
+    dl = (sum(doc_tf.values()) if isinstance(doc_tf, dict)
+          else sum(Counter(doc_tf).values())) or 1
     score = 0.0
     for term in query:
-        tf = tf_map.get(term, 0)
+        tf = doc_tf.get(term, 0)
         if tf == 0:
             continue
         n_qi = df.get(term, 0) or 1
@@ -195,6 +286,30 @@ def _normalize(scores: list[float]) -> list[float]:
     return [round(score / peak, 4) for score in scores]
 
 
+def _pages_spec(fields: dict[str, Any], query_tokens: list[str],
+                limit: int) -> Optional[str]:
+    """Format the top ``limit`` pages of a restaged document by term match.
+
+    Uses the per-page maps already loaded for restaging (no extra
+    pages.json read) and caps the result so a broad query hands the agent a
+    short range instead of a 150-page span."""
+    page_tfs = fields.get("_page_tfs")
+    if not page_tfs:
+        return None
+    query = Counter(query_tokens)
+    scored = []
+    for page_index, tf in page_tfs.items():
+        hits = sum(tf.get(term, 0) for term in query)
+        if hits > 0:
+            scored.append((hits, page_index))
+    if not scored:
+        return None
+    scored.sort(key=lambda row: (-row[0], row[1]))
+    top = sorted(page_index for _, page_index in scored[:limit])
+    from .agent_tools import _format_page_spec  # lazy: avoid an import cycle
+    return _format_page_spec(top)
+
+
 def rank_documents(
     client,
     query: str,
@@ -206,9 +321,9 @@ def rank_documents(
     """Rank ``documents`` (meta dicts with ``id``) for ``query``.
 
     Returns ``(page, total)``. Each page entry is the original meta plus
-    ``relevance`` in ``0..1``. Zero-score documents stay last in the
-    original newest-first order.
-    """
+    ``relevance`` in ``0..1`` and, for restaged documents, ``matched_pages``
+    (a capped ``"1-3,7"`` spec of the highest-scoring pages). Zero-score
+    documents stay last in the original newest-first order."""
     query_tokens = tokenize(query)
     if not documents:
         return [], 0
@@ -231,6 +346,7 @@ def rank_documents(
         # restage window in the caller's newest-first order.
         order = list(range(len(documents)))
     restage = order[:_PAGE_RESTAGE]
+    matched: dict[str, str] = {}
     if restage:
         page_fields = [_fields_for(client, documents[i], with_pages=True)
                        for i in restage]
@@ -239,6 +355,10 @@ def rank_documents(
             cheap_fields + ("pages",))
         for local, index in enumerate(restage):
             scores[index] = page_scores[local]
+            spec = _pages_spec(page_fields[local], query_tokens,
+                               _MATCHED_PAGES_CAP)
+            if spec:
+                matched[str(documents[index].get("id"))] = spec
 
     ranked_idx = sorted(
         range(len(documents)),
@@ -246,8 +366,13 @@ def rank_documents(
         reverse=True,
     )
     relevance = _normalize([scores[i] for i in ranked_idx])
-    ranked = [{**documents[index], "relevance": relevance[pos]}
-              for pos, index in enumerate(ranked_idx)]
+    ranked = []
+    for position, index in enumerate(ranked_idx):
+        entry = {**documents[index], "relevance": relevance[position]}
+        spec = matched.get(str(documents[index].get("id")))
+        if spec:
+            entry["matched_pages"] = spec
+        ranked.append(entry)
     return ranked[offset:offset + limit], len(ranked)
 
 

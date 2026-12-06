@@ -145,6 +145,27 @@ class DocStore:
     def get_pages(self, doc_id: str) -> list | None:
         return self._read_doc_file(doc_id, "pages.json")
 
+    # ── precomputed token sidecar ──
+    # tokens.json holds a document-level term-frequency map (and the raw
+    # name/blob the substring bonus needs) so search scores without
+    # re-reading tree.json/doc.json every call. Kept separate from
+    # pages.json and compact: no per-page data, so a large book never
+    # turns it into a multi-megabyte blob. Built lazily by the ranker on
+    # first search for documents indexed before this sidecar existed.
+    def get_tokens(self, doc_id: str) -> dict | None:
+        doc_dir = self._doc_dir(doc_id)
+        if doc_dir is None or not (doc_dir / "tokens.json").is_file():
+            return None
+        data = _read_json(doc_dir / "tokens.json")
+        return data if isinstance(data, dict) else None
+
+    def save_tokens(self, doc_id: str, data: dict) -> None:
+        doc_dir = self._doc_dir(doc_id)
+        if doc_dir is None:
+            raise ValueError(f"Invalid doc_id: {doc_id!r}")
+        doc_dir.mkdir(parents=True, exist_ok=True)
+        _write_json_atomic(doc_dir / "tokens.json", data)
+
     def list_metas(self) -> list[dict]:
         if not self._docs.is_dir():
             return []
@@ -178,6 +199,14 @@ class DocStore:
             if not (doc_dir / "doc.json").is_dir():
                 raise
             existed = False
+        # Remove the precomputed token sidecar alongside doc.json so a
+        # deleted document leaves no orphaned index behind.
+        try:
+            (doc_dir / "tokens.json").unlink()
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError:
+            pass
         if doc_dir.is_dir():
             shutil.rmtree(doc_dir, ignore_errors=True)
         manifest = self._read_manifest()

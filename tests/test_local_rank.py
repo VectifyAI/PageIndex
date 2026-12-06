@@ -332,3 +332,87 @@ def test_mcp_host_loopback_helper_and_default():
     # Source default (env may override in a live shell).
     assert 'os.environ.get("PAGEINDEX_HOST", "127.0.0.1")' in open(
         mcp_server.__file__, encoding="utf-8").read()
+
+
+def test_sidecar_built_lazily_for_existing_document_and_reused(
+        client, store_path):
+    """A document indexed before the sidecar existed gets it built and
+    persisted on first search, then reused (not rebuilt) afterward."""
+    import os
+    from pageindex import local_rank
+    seed(store_path, "pi-py", "ImmediatePythonclass.pdf",
+         description="Classroom etiquette",
+         tree=[{"title": "Queues", "node_id": "0000", "start_index": 1,
+                "end_index": 1, "summary": "queue", "nodes": []}],
+         pages=[{"page_index": 1, "markdown": "python queues json"}])
+    store = DocStore(store_path)
+    sidecar_path = store._docs / "pi-py" / "tokens.json"
+    # An existing document has no sidecar until something searches for it.
+    assert not sidecar_path.exists()
+    docs = client.list_documents(limit=10)["documents"]
+    local_rank.clear_cache()
+    rank_documents(client, "python queues", docs)
+    # Lazy fallback computed and persisted the document-level token map.
+    assert sidecar_path.exists()
+    data = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    assert data["version"] == local_rank._SIDECAR_VERSION
+    assert set(data["fields"]) >= {"name", "description", "titles",
+                                   "summaries"}
+    assert "immediate" in data["fields"]["name"]
+    # Compact: per-page token counts are never stored in the sidecar.
+    assert "pages" not in data
+    # A second search reuses the sidecar instead of rewriting it.
+    before = sidecar_path.stat().st_mtime_ns
+    local_rank.clear_cache()
+    rank_documents(client, "python queues", docs)
+    assert sidecar_path.stat().st_mtime_ns == before
+
+
+def test_matched_pages_capped_and_formatted(client, store_path):
+    """matched_pages is a formatted page spec capped to the top pages."""
+    from pageindex.agent_tools import _expand_pages
+    from pageindex.local_rank import _MATCHED_PAGES_CAP
+    seed(store_path, "pi-big", "Big.pdf",
+         description="lots of pages",
+         tree=[{"title": "Ch", "node_id": "0000", "start_index": 1,
+                "end_index": 20, "nodes": []}],
+         pages=[{"page_index": i, "markdown": f"python page {i}"}
+                for i in range(1, 21)])
+    docs = client.list_documents(limit=10)["documents"]
+    page, _ = rank_documents(client, "python", docs)
+    assert page[0]["id"] == "pi-big"
+    matched = page[0]["matched_pages"]
+    assert isinstance(matched, str)
+    # A 20-page all-match must not hand back a 20-page range.
+    pages = _expand_pages(matched)
+    assert len(pages) <= _MATCHED_PAGES_CAP
+    assert pages == list(range(1, _MATCHED_PAGES_CAP + 1))
+
+
+def test_mcp_search_hits_expose_matched_pages(client, store_path, monkeypatch):
+    seed(store_path, "pi-py", "ImmediatePythonclass.pdf",
+         description="Classroom etiquette",
+         pages=[{"page_index": 1, "markdown": "python asyncio queues"}])
+    import mcp_server
+    monkeypatch.setattr(mcp_server, "_client", client)
+    hits = mcp_server.search_hits("python asyncio", folder="all")
+    assert "error" not in hits
+    row = hits["results"][0]
+    assert row["id"] == "pi-py"
+    assert row.get("matched_pages") == "1"
+
+
+def test_delete_document_removes_token_sidecar(client, store_path):
+    from pageindex import local_rank
+    seed(store_path, "pi-py", "ImmediatePythonclass.pdf",
+         description="x",
+         pages=[{"page_index": 1, "markdown": "python"}])
+    store = DocStore(store_path)
+    docs = client.list_documents(limit=10)["documents"]
+    local_rank.clear_cache()
+    rank_documents(client, "python", docs)
+    sidecar = store._docs / "pi-py" / "tokens.json"
+    assert sidecar.exists()
+    assert store.delete_document("pi-py") is True
+    assert store.get_tokens("pi-py") is None
+    assert not sidecar.exists()

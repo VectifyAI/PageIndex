@@ -315,8 +315,12 @@ def search_hits(query: str, folder: str = "all",
             sections = matching_sections(store.get_tree(doc["id"]) or [], query)
             if sections:
                 row["sections"] = sections
+        # Capped "1-3,7" spec of the highest-scoring pages, for restaged hits.
+        if doc.get("matched_pages"):
+            row["matched_pages"] = doc["matched_pages"]
         results.append(row)
     next_offset = offset + len(results)
+    has_matched = any(row.get("matched_pages") for row in results)
     return {
         "query": query,
         "folder": folder if folder else "all",
@@ -324,6 +328,9 @@ def search_hits(query: str, folder: str = "all",
         "total": total,
         "next_offset": next_offset if next_offset < total else None,
         "hint": (
+            "Use the top hit's matched_pages or sections page ranges with "
+            "get_page_content (a few pages). Then search again if needed."
+            if has_matched else
             "Use the top hit's sections page ranges with get_page_content "
             "(start_index-end_index, a few pages). Then search again if needed."
         ),
