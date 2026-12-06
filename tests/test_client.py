@@ -2672,27 +2672,47 @@ def test_outline_jobs_are_read_waited_for_and_deleted_by_id(outlining):
     assert raised.value.status_code == 409
 
 
+def test_an_outline_format_it_does_not_know_is_refused_before_a_job(outlining, sample_pdf):
+    client, calls, _ = outlining
+    for ask in (lambda: client.outline(sample_pdf, format="md"),
+                lambda: client.outline(sample_pdf, format="md", wait=False),
+                lambda: client.wait_outline("otl_1", format="md"),
+                lambda: client.get_outline("otl_1", format="md")):
+        with pytest.raises(PageIndexAPIError, match='format must be "json" or "text"'):
+            ask()
+    assert calls == []
+
+
 def test_a_local_outline_is_lites_made_by_flash(sample_pdf, tmp_path, monkeypatch):
     from tests.conftest import build_pdf
+    from tests.test_flash_extraction import _layout_pdf
     monkeypatch.delenv("PAGEINDEX_API_KEY", raising=False)
     client = PageOutlineClient()
+    memo = tmp_path / "memo.pdf"
+    memo.write_bytes(_layout_pdf([("Mission", ["The launch is named Skylark."]),
+                                  ("Budget", ["The budget is 420 euros."]),
+                                  ("Team", ["The lead is Ada."])]))
 
-    job = client.outline(sample_pdf)
+    job = client.outline(memo)
 
     assert (job["status"], job["outline_structure"], job["tier"]) == (
         "completed", "flat", "lite")
-    assert job["result"]["pages"] == 2
-    assert job["result"]["outline"]
-    assert all(set(h) == {"title", "page"} for h in job["result"]["outline"])
-    assert client.outline(sample_pdf, format="text")["result"]["outline"].startswith("p.1 ")
+    assert job["result"] == {"pages": 3, "outline": [
+        {"title": "Preface", "page": 1}, {"title": "Budget", "page": 2},
+        {"title": "Team", "page": 3}]}
+    assert client.outline(memo, format="text")["result"]["outline"].startswith("p.1 ")
     for asked, said in (({"tier": "pro"}, "cloud-only"),
-                        ({"outline_structure": "hierarchical"}, "flat outlines only")):
+                        ({"outline_structure": "hierarchical"}, "flat outlines only"),
+                        ({"format": "TEXT"}, 'format must be "json" or "text"')):
         with pytest.raises(PageIndexAPIError, match=said):
-            client.outline(sample_pdf, **asked)
+            client.outline(memo, **asked)
     scan = tmp_path / "scan.pdf"
     scan.write_bytes(build_pdf(["", ""]))
-    with pytest.raises(PageIndexAPIError, match="no text layer"):
-        client.outline(scan)
+    # The scan has no text; sample.pdf's text has no structure, so Flash
+    # titles its pages "Page 1" and "Page 2", which are no headings
+    for pdf in (scan, sample_pdf):
+        with pytest.raises(PageIndexAPIError, match="Lite found no headings"):
+            client.outline(pdf)
     for method in (client.get_outline, client.wait_outline, client.delete_outline):
         with pytest.raises(PageIndexAPIError, match="cloud-only"):
             method("otl_1")

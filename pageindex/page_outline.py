@@ -68,12 +68,13 @@ class PageOutlineClient:
                 job and kept only while the job runs.
             tier (str, optional): What finds the headings. "lite", flat
                 only, reads the PDF's text layer with Flash and no model, at
-                $0.50 per 1,000 pages; a scan, which has none, raises
-                PageIndexAPIError. "standard", a model reading each page, at
-                $1 flat and $2 hierarchical. "pro", our most accurate model,
-                at $3 flat and $5 hierarchical. In the cloud "standard" is
-                the default, and a job is charged once its outline is made;
-                one that fails is not. Locally only "lite" runs, free.
+                $0.50 per 1,000 pages; a PDF it finds no headings in, as a
+                scan, raises PageIndexAPIError. "standard", a model reading
+                each page, at $1 flat and $2 hierarchical. "pro", our most
+                accurate model, at $3 flat and $5 hierarchical. In the cloud
+                "standard" is the default, and a job is charged once its
+                outline is made; one that fails is not. Locally only "lite"
+                runs, free.
             outline_structure (str, optional): "flat" (the default) lists
                 the headings at one level; "hierarchical" nests them, each
                 with its level.
@@ -100,6 +101,7 @@ class PageOutlineClient:
             Failed, 'error_message'. Locally {'status': "completed",
             'outline_structure': "flat", 'tier': "lite", 'result'}.
         """
+        _known_format(format)
         document = os.fspath(document)
         if not os.path.isfile(document):
             raise FileNotFoundError(document)
@@ -156,7 +158,7 @@ class PageOutlineClient:
         Cloud-only.
         """
         api = self._cloud("wait_outline")
-        return self._done(api.get_outline_job(job_id, format), format,
+        return self._done(api.get_outline_job(job_id, _known_format(format)), format,
                           time.monotonic() + timeout, timeout)
 
     def get_outline(self, job_id: str,
@@ -166,7 +168,7 @@ class PageOutlineClient:
         ``outline()`` returns. A job is deleted 24 hours after it ends: then
         this raises PageIndexAPIError (HTTP 404). Cloud-only.
         """
-        return self._cloud("get_outline").get_outline_job(job_id, format)
+        return self._cloud("get_outline").get_outline_job(job_id, _known_format(format))
 
     def delete_outline(self, job_id: str) -> dict[str, Any]:
         """
@@ -178,6 +180,13 @@ class PageOutlineClient:
             dict: {'id', 'deleted': True}.
         """
         return self._cloud("delete_outline").delete_outline_job(job_id)
+
+
+def _known_format(format: str) -> str:
+    if format not in ("json", "text"):
+        raise PageIndexAPIError(
+            f'format must be "json" or "text", not {format!r}.')
+    return format
 
 
 def _local_outline(pdf: str, tier: Optional[str],
@@ -197,13 +206,16 @@ def _local_outline(pdf: str, tier: Optional[str],
 
     from .flash import page_index_flash
     from .utils import outline_headings, outline_text
-    tree = page_index_flash(pdf, summary=False, optimize=False)["structure"]
-    outline = [{"title": h["title"], "page": h["page"]}
-               for h in outline_headings(tree)]
+    tree = page_index_flash(pdf, summary=False, optimize=False)
+    # Finding no structure, Flash titles each page "Page N": no headings
+    outline = [] if tree.get("toc_source") == "pages" else [
+        {"title": h["title"], "page": h["page"]}
+        for h in outline_headings(tree["structure"])]
     if not outline:
         raise PageIndexAPIError(
-            "Lite found no text layer in the PDF, such as a scan has; the "
-            "standard or pro tier reads it in the cloud.")
+            "Lite found no headings in the PDF's text layer, which a scan "
+            "does not have; the standard or pro tier reads the pages in the "
+            "cloud.")
     document = pdfium.PdfDocument(pdf)
     try:
         pages = len(document)

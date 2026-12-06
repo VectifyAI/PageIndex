@@ -1213,9 +1213,13 @@ class PageIndexClient:
         any other is left as it is. With either, the document's outline is
         made the one named, flat and standard where unnamed. An outline the
         document has, or one of a higher tier, is free, a hierarchical one
-        serving as the flat one; any other is built, at its price less what
-        the document paid for the outline it has. A document uploaded with
-        ``mode="flash"`` has no outline: the one named replaces its tree.
+        serving as the flat one; any other is built and replaces the
+        outline the document has. It costs its price less what the document
+        paid for that outline when it serves in that one's place, as pro
+        flat does for standard flat ($2 per 1,000 pages), and its full price
+        when not, as pro flat over standard hierarchical ($3). A document
+        uploaded with ``mode="flash"`` has no outline: the one named
+        replaces its tree.
         Cloud-only: local mode raises PageIndexAPIError.
 
         Args:
