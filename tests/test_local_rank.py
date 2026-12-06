@@ -269,3 +269,66 @@ def test_mcp_get_document_structure_does_not_dump_full_tree(
     blob = json.dumps(queried["structure"])
     assert "asyncio" in blob
     assert "JSON" not in blob
+
+
+def test_rank_small_folder_does_not_load_every_pages_json(
+        client, store_path, monkeypatch):
+    """Critical #3: folder <= restage window must not materialize every OCR."""
+    from pageindex import local_rank
+
+    # Cheap-score bait in titles so only the top restage window needs pages.
+    for i in range(12):
+        seed(store_path, f"pi-{i:02d}", f"Doc-{i}.pdf",
+             description=f"document {i}",
+             tree=[{"title": "TopicAlpha" if i < 3 else f"Other{i}",
+                    "node_id": "0000", "start_index": 1, "end_index": 1,
+                    "summary": "s", "nodes": []}],
+             pages=[{"page_index": 1,
+                     "markdown": "uniquebodytoken" if i == 0 else f"pad{i}"}])
+    docs = client.list_documents(limit=20)["documents"]
+    assert len(docs) == 12
+
+    loaded = []
+    real_get_pages = client._api._store.get_pages
+
+    def tracking_get_pages(doc_id):
+        loaded.append(doc_id)
+        return real_get_pages(doc_id)
+
+    monkeypatch.setattr(client._api._store, "get_pages", tracking_get_pages)
+    local_rank.clear_cache()
+    page, total = rank_documents(client, "TopicAlpha", docs, limit=5)
+    assert total == 12
+    assert page[0]["id"] in {"pi-00", "pi-01", "pi-02"}
+    # Only the restage window may touch pages.json — never all 12.
+    assert len(loaded) <= local_rank._PAGE_RESTAGE
+    assert len(loaded) < len(docs)
+
+
+def test_mcp_get_page_content_requires_pages(client, store_path, monkeypatch):
+    seed(store_path, "pi-py", "ImmediatePythonclass.pdf",
+         pages=[{"page_index": 1, "markdown": "hello"},
+                {"page_index": 2, "markdown": "world"}])
+    import mcp_server
+    monkeypatch.setattr(mcp_server, "_client", client)
+    missing = json.loads(mcp_server.get_page_content("pi-py", pages=""))
+    assert "error" in missing
+    wide = json.loads(mcp_server.get_page_content(
+        "pi-py", pages="1-100"))
+    assert "error" in wide
+    ok = json.loads(mcp_server.get_page_content("pi-py", pages="1-2"))
+    assert isinstance(ok, list)
+    assert len(ok) == 2
+    assert ok[0]["page_index"] == 1
+
+
+def test_mcp_host_loopback_helper_and_default():
+    import mcp_server
+    assert mcp_server._is_loopback("127.0.0.1")
+    assert mcp_server._is_loopback("localhost")
+    assert mcp_server._is_loopback("::1")
+    assert not mcp_server._is_loopback("0.0.0.0")
+    assert not mcp_server._is_loopback("192.168.1.114")
+    # Source default (env may override in a live shell).
+    assert 'os.environ.get("PAGEINDEX_HOST", "127.0.0.1")' in open(
+        mcp_server.__file__, encoding="utf-8").read()

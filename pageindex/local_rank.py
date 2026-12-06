@@ -29,7 +29,12 @@ _FIELD_WEIGHTS = {
     "summaries": 1.5,
     "pages": 1.0,
 }
-_PAGE_STAGE = 32
+# Max docs that get pages.json loaded for BM25 restaging. Never load every
+# pages.json for a folder query — small folders used to take that path and
+# peak at hundreds of MB on Dictionary-sized OCR dumps.
+_PAGE_RESTAGE = 8
+# Skip page-text scoring when pages.json alone would dominate RAM.
+_PAGE_JSON_MAX_BYTES = 1_500_000
 _K1 = 1.4
 _B = 0.75
 
@@ -96,8 +101,17 @@ def _fields_for(client, doc: dict[str, Any], *, with_pages: bool) -> dict[str, A
     titles, summaries = _walk_outline(tree)
     pages_text = ""
     if with_pages:
-        pages = store.get_pages(doc_id) or []
-        pages_text = "\n".join(str(page.get("markdown") or "") for page in pages)
+        pages_path = doc_dir / "pages.json"
+        try:
+            pages_size = pages_path.stat().st_size
+        except OSError:
+            pages_size = 0
+        # Oversized OCR dumps (e.g. multi-thousand-page dictionaries) are
+        # scored on outline/name only — materializing them for BM25 is a DoS.
+        if 0 < pages_size <= _PAGE_JSON_MAX_BYTES:
+            pages = store.get_pages(doc_id) or []
+            pages_text = "\n".join(
+                str(page.get("markdown") or "") for page in pages)
     fields = {
         "name": tokenize(name),
         "description": tokenize(description),
@@ -202,16 +216,22 @@ def rank_documents(
         page = documents[offset:offset + limit]
         return [{**doc, "relevance": 0.0} for doc in page], len(documents)
 
-    use_pages = len(documents) <= _PAGE_STAGE
-    fields_list = [_fields_for(client, doc, with_pages=use_pages)
+    # Always score metadata/outline first. Page text is only loaded for the
+    # top-_PAGE_RESTAGE candidates — never for every doc in a small folder.
+    fields_list = [_fields_for(client, doc, with_pages=False)
                    for doc in documents]
     cheap_fields = ("name", "description", "titles", "summaries")
     scores = _score_docs(query_tokens, fields_list, cheap_fields)
 
-    if not use_pages and any(score > 0 for score in scores):
+    if any(score > 0 for score in scores):
         order = sorted(range(len(documents)), key=lambda i: scores[i],
                        reverse=True)
-        restage = order[:_PAGE_STAGE]
+    else:
+        # Body-only terms: cheap scores are all zero; still probe the first
+        # restage window in the caller's newest-first order.
+        order = list(range(len(documents)))
+    restage = order[:_PAGE_RESTAGE]
+    if restage:
         page_fields = [_fields_for(client, documents[i], with_pages=True)
                        for i in restage]
         page_scores = _score_docs(

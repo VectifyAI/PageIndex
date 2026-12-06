@@ -12,7 +12,7 @@ Tools
 -----
 - list_documents        list documents in the local store
 - get_document_structure tree structure (titles, page ranges, summaries)
-- get_page_content      text of specific pages (e.g. "5-7") or all pages
+- get_page_content      text of specific pages (required, e.g. "5-7")
 - submit_document       index a text-based PDF into the local store
 - search                rank documents by query (name, outline, page text)
 - chat                  answer a question grounded in the store, optionally
@@ -30,6 +30,7 @@ PAGEINDEX_HOST          bind host               (default 127.0.0.1)
 PAGEINDEX_PORT          bind port               (default 8083)
 PAGEINDEX_STREAM_PATH   MCP endpoint path       (default /mcp)
 PAGEINDEX_FOLDERS       folder catalog json     (default C:\\PageIndex\\folders.json)
+PAGEINDEX_MCP_TOKEN     Bearer token; required when PAGEINDEX_HOST is not loopback
 
 Inner-agent and indexing LLM calls send reasoning_effort=none plus
 chat_template_kwargs.enable_thinking=false so Ornith/Qwen does not
@@ -48,9 +49,17 @@ import litellm
 # instead of failing the call.
 litellm.drop_params = True
 
+from mcp.server.auth.provider import AccessToken
+from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
 
 from pageindex import PageIndexClient
+from pageindex.agent_tools import (
+    TOOL_RESPONSE_CHAR_LIMIT,
+    _PageSpecError,
+    _expand_pages,
+    _serialized_size,
+)
 from pageindex.local_rank import rank_documents
 
 STORAGE_PATH = os.environ.get(
@@ -59,11 +68,18 @@ LLM_BASE = os.environ.get(
     "PAGEINDEX_LLM_BASE", "http://192.168.1.114:8082/v1")
 LLM_KEY = os.environ.get("PAGEINDEX_LLM_KEY", "")
 LLM_MODEL = os.environ.get("PAGEINDEX_LLM_MODEL", "35B-A3B")
-HOST = os.environ.get("PAGEINDEX_HOST", "0.0.0.0")
+HOST = os.environ.get("PAGEINDEX_HOST", "127.0.0.1")
 PORT = int(os.environ.get("PAGEINDEX_PORT", "8083"))
 STREAM_PATH = os.environ.get("PAGEINDEX_STREAM_PATH", "/mcp")
 FOLDERS_PATH = os.environ.get(
     "PAGEINDEX_FOLDERS", os.path.join(os.path.dirname(__file__), "folders.json"))
+MCP_TOKEN = os.environ.get("PAGEINDEX_MCP_TOKEN", "").strip()
+
+# SI-safe budgets for get_page_content (mirror agent_tools char budget;
+# page window is tighter than the SDK expand cap so one tool call cannot
+# dump a whole book into Open WebUI context).
+_MCP_MAX_PAGES = 40
+_MCP_CHAR_BUDGET = int(TOOL_RESPONSE_CHAR_LIMIT * 0.95)
 
 # Constructed lazily so `--list`/health checks work without an LLM key.
 _client: Optional[PageIndexClient] = None
@@ -314,10 +330,48 @@ def search_hits(query: str, folder: str = "all",
     }
 
 
-server = MCPServer(
-    name="pageindex",
-    description=("Vectorless, reasoning-based document retrieval over a local "
-                 "PageIndex store, with folder-scoped chat."))
+def _is_loopback(host: str) -> bool:
+    return (host or "").strip().lower() in {"127.0.0.1", "::1", "localhost"}
+
+
+class _StaticTokenVerifier:
+    """Accept a single shared Bearer token (LAN bind only)."""
+
+    def __init__(self, expected: str) -> None:
+        self._expected = expected
+
+    async def verify_token(self, token: str) -> AccessToken | None:
+        if not token or token != self._expected:
+            return None
+        return AccessToken(
+            token=token,
+            client_id="pageindex-local",
+            scopes=["pageindex"],
+            expires_at=None,
+        )
+
+
+def _mcp_server_kwargs() -> dict:
+    """Auth only when PAGEINDEX_MCP_TOKEN is set (required for non-loopback)."""
+    kwargs: dict = {
+        "name": "pageindex",
+        "description": (
+            "Vectorless, reasoning-based document retrieval over a local "
+            "PageIndex store, with folder-scoped chat."),
+    }
+    if not MCP_TOKEN:
+        return kwargs
+    resource = f"http://{HOST}:{PORT}{STREAM_PATH}"
+    kwargs["auth"] = AuthSettings(
+        issuer_url=resource,
+        resource_server_url=resource,
+        validate_token_resource=False,
+    )
+    kwargs["token_verifier"] = _StaticTokenVerifier(MCP_TOKEN)
+    return kwargs
+
+
+server = MCPServer(**_mcp_server_kwargs())
 
 
 @server.tool()
@@ -387,21 +441,57 @@ def get_document_structure(doc_id: str, node_id: Optional[str] = None,
 
 
 @server.tool()
-def get_page_content(doc_id: str, pages: Optional[str] = None) -> str:
+def get_page_content(doc_id: str, pages: str) -> str:
     """Return text for a short page range of a document.
 
-    Always pass pages for large PDFs (e.g. "1131-1134"). Omitting pages
-    returns the entire document and will blow SI context on 400+ page books.
+    pages is required (e.g. "1131-1134"). Omitting it or requesting a wide
+    range is rejected — never dumps the full OCR into SI context.
 
     Args:
         doc_id: document id from search.
-        pages: "5-7", "3,8", or "12". Required for large documents.
+        pages: "5-7", "3,8", or "12". Required; at most 40 pages per call.
     """
+    if not pages or not str(pages).strip():
+        return _to_json({
+            "error": "pages is required",
+            "hint": 'Pass a short range such as "1131-1134" or "5-7".',
+        })
+    try:
+        requested = _expand_pages(str(pages).strip())
+    except _PageSpecError as exc:
+        return _to_json({"error": str(exc), "pages": pages})
+    if len(requested) > _MCP_MAX_PAGES:
+        return _to_json({
+            "error": (
+                f"Page specification spans {len(requested)} pages; "
+                f"request at most {_MCP_MAX_PAGES} pages per call"),
+            "pages": pages,
+            "hint": "Use get_document_structure to pick a tight range.",
+        })
     client = get_client()
-    if pages:
-        return _to_json(client.get_page_content(doc_id, pages))
-    # No pages given: return the full page-level text extraction.
-    return _to_json(client.get_ocr(doc_id, format="page"))
+    entries = client.get_page_content(doc_id, pages)
+    # Apply the same style of char budget as agent_tools so one call cannot
+    # still flood SI with dense OCR on a 40-page window. Success shape stays
+    # a JSON array of page entries (prior MCP contract); truncation adds a
+    # trailing hint object rather than dumping the rest.
+    kept = []
+    omitted = []
+    budget = _MCP_CHAR_BUDGET
+    for entry in entries:
+        size = _serialized_size(entry) + 2
+        if not kept or budget - size >= 0:
+            kept.append(entry)
+            budget -= size
+        else:
+            omitted.append(entry.get("page_index"))
+    if omitted:
+        kept.append({
+            "omitted_pages": omitted,
+            "hint": (
+                "Response truncated to the SI char budget; request the "
+                "omitted pages in a follow-up call."),
+        })
+    return _to_json(kept)
 
 
 @server.tool()
@@ -503,11 +593,17 @@ async def alist() -> None:
 
 
 def main() -> None:
+    if not _is_loopback(HOST) and not MCP_TOKEN:
+        raise SystemExit(
+            f"PAGEINDEX_HOST={HOST!r} is not loopback. Set PAGEINDEX_MCP_TOKEN "
+            "to a shared Bearer secret (Open WebUI must send it), or bind "
+            "PAGEINDEX_HOST=127.0.0.1.")
     print(f"PageIndex MCP server")
     print(f"  storage : {STORAGE_PATH}")
     print(f"  model   : openai/{LLM_MODEL} via {LLM_BASE}")
     print(f"  thinking: off")
     print(f"  endpoint: http://{HOST}:{PORT}{STREAM_PATH}")
+    print(f"  auth    : {'Bearer token required' if MCP_TOKEN else 'loopback only (no token)'}")
     import anyio
     anyio.run(lambda: server.run_streamable_http_async(
         host=HOST, port=PORT, streamable_http_path=STREAM_PATH))

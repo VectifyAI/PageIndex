@@ -11,15 +11,15 @@ Exposes these tools to Open WebUI:
 |------|---------|
 | `list_documents` | List documents in the local store |
 | `get_document_structure` | Short outline (chapter titles by default). Pass `query` or `node_id` to zoom; never dumps a full 2000-node tree. |
-| `get_page_content` | Text of a short page range (e.g. `"1131-1134"`). Omitting `pages` still returns the full PDF and will blow SI context on large books. |
+| `get_page_content` | Text of a **required** short page range (e.g. `"1131-1134"`). Omitting `pages` or requesting more than 40 pages is rejected. |
 | `submit_document` | Index a text-based PDF into the store |
 | `search` | Rank documents for a query (name, outline, page text). Hits include matching section titles and page ranges. |
 | `chat` | Grounded answer; ranks first, then reads. Do not call this from Open WebUI SI on the same llama slot. |
 | `list_folders` | Folder names and counts. Pass `folder="Programming"` to list that folder's id/name/pageNum. |
 
 Read tools (`list_documents`, `get_document_structure`, `get_page_content`)
-work with no API key. `submit_document` needs an index-model key
-(`OPENAI_API_KEY` or similar) because node summaries use the model.
+work with no LLM key. `submit_document` and `chat` call the inference
+backend configured by `PAGEINDEX_LLM_*`.
 
 ## Run it
 
@@ -38,11 +38,14 @@ Configurable via environment variables (all optional):
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `PAGEINDEX_STORAGE_PATH` | `C:\PageIndex\.pageindex` | Local index directory |
-| `PAGEINDEX_INDEX_MODEL` | `gpt-6-luna` | Model used for indexing |
-| `PAGEINDEX_CHAT_MODEL` | `gpt-6-sol` | Model used for `chat()` (if added) |
-| `PAGEINDEX_HOST` | `127.0.0.1` | Bind host |
+| `PAGEINDEX_LLM_BASE` | `http://192.168.1.114:8082/v1` | OpenAI-compatible inference base URL |
+| `PAGEINDEX_LLM_KEY` | *(empty)* | Inference API key |
+| `PAGEINDEX_LLM_MODEL` | `35B-A3B` | Model id for indexing and chat |
+| `PAGEINDEX_HOST` | `127.0.0.1` | Bind host (loopback by default) |
 | `PAGEINDEX_PORT` | `8083` | Bind port |
 | `PAGEINDEX_STREAM_PATH` | `/mcp` | MCP endpoint path |
+| `PAGEINDEX_FOLDERS` | `C:\PageIndex\folders.json` | Folder catalog |
+| `PAGEINDEX_MCP_TOKEN` | *(unset)* | Shared Bearer token; **required** when `PAGEINDEX_HOST` is not loopback |
 
 The server prints its endpoint, e.g. `http://127.0.0.1:8083/mcp`.
 
@@ -75,8 +78,15 @@ Cloud) or conversion first.
 ## Notes
 
 - The server binds to `127.0.0.1` by default. Open WebUI on the same machine
-  reaches it directly. For another machine, set `PAGEINDEX_HOST=0.0.0.0` and
-  allow the port through the firewall.
+  reaches it directly. For another machine, set `PAGEINDEX_HOST=0.0.0.0` **and**
+  `PAGEINDEX_MCP_TOKEN` to a shared secret; configure Open WebUI to send
+  `Authorization: Bearer <token>`. Without a token, a non-loopback bind refuses
+  to start. Allow the port through the firewall only after the token is set.
+- `get_page_content` never returns full-document OCR. Pass a tight `pages`
+  range (at most 40 pages); oversized responses are truncated to an SI char
+  budget.
+- Folder `search` scores name/outline first and only loads `pages.json` for a
+  small top-N restage window (oversized OCR files are skipped for ranking).
 - The server keeps the local index read/write; it does not run PageIndex's
   managed chat surface.
 - Inner-agent `chat` and indexing LLM calls send `reasoning_effort=none`
