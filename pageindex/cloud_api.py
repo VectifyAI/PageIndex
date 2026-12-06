@@ -62,6 +62,7 @@ class CloudAPI:
         index: bool = True,
         extract: Optional[Dict[str, Any]] = None,
         outline_structure: Optional[str] = None,
+        tier: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Upload a PDF document for processing; the tree is built in the background,
@@ -85,6 +86,8 @@ class CloudAPI:
                 no pages, until you delete it.
             outline_structure (str, optional): The outline the default
                 pipeline builds, "flat" (the default) or "hierarchical".
+            tier (str, optional): What finds its headings: "lite",
+                "standard" (the default) or "pro".
 
         Returns:
             dict: {'doc_id': ...} — plus 'name', the stored document name
@@ -115,14 +118,16 @@ class CloudAPI:
             data['collection_id'] = collection_id
         if extract is not None:
             data['extract'] = json.dumps(extract)
-        if outline_structure is not None:
+        for name, value in (("outline_structure", outline_structure), ("tier", tier)):
+            if value is None:
+                continue
             if mode == "flash":
                 raise PageIndexAPIError(
-                    "Failed to submit document: outline_structure names the "
+                    f"Failed to submit document: {name} names the "
                     "outline the default cloud pipeline builds; mode='flash' "
                     "builds a Flash tree instead."
                 )
-            data['outline_structure'] = outline_structure
+            data[name] = value
 
         with open(file_path, "rb") as f:
             response = self._http.post(
@@ -330,20 +335,23 @@ class CloudAPI:
         return response.json()
 
     def build_outline(self, doc_id: str,
-                      outline_structure: Optional[str] = None) -> Dict[str, Any]:
+                      outline_structure: Optional[str] = None,
+                      tier: Optional[str] = None) -> Dict[str, Any]:
         """
         Build the outline of a document stored without one, or, with
-        ``outline_structure`` ("flat" or "hierarchical"), build that outline
-        unless the document has it.
+        ``outline_structure`` ("flat" or "hierarchical") or ``tier`` ("lite",
+        "standard" or "pro"), build that outline unless the document has it.
 
         Returns:
             dict: {'doc_id', 'index_status'}.
         """
+        named = {name: value for name, value in
+                 (("outline_structure", outline_structure), ("tier", tier))
+                 if value is not None}
         response = self._http.post(
             f"{self.BASE_URL}/doc/{_enc(doc_id)}/index",
             headers=self._headers(),
-            json=({"outline_structure": outline_structure}
-                  if outline_structure is not None else None),
+            json=named or None,
             timeout=30
         )
         if response.status_code != 200:
@@ -1091,6 +1099,76 @@ class CloudAPI:
         if response.status_code != 200:
             raise PageIndexAPIError(
                 f"Failed to delete extract job: {response.text}",
+                status_code=response.status_code)
+        return response.json()
+
+    # ---------- OUTLINE JOBS ----------
+
+    def create_outline_job(
+        self,
+        file_path: str,
+        outline_structure: Optional[str] = None,
+        tier: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Start an outline job on a PDF, read for the job only and not kept.
+
+        Returns:
+            dict: The job, pending: {"id", "status", "outline_structure",
+                "tier", "created_at", "updated_at"}
+        """
+        data = {name: value for name, value in
+                (("outline_structure", outline_structure), ("tier", tier))
+                if value is not None}
+        with open(file_path, "rb") as f:
+            response = self._http.post(
+                f"{self.BASE_URL}/outline/",
+                headers=self._headers(),
+                files={'file': (sanitize_filename(Path(file_path).name), f)},
+                data=data,
+                timeout=UPLOAD_TIMEOUT
+            )
+        if response.status_code != 202:
+            raise PageIndexAPIError(
+                f"Failed to start outline job: {response.text}",
+                status_code=response.status_code)
+        return response.json()
+
+    def get_outline_job(self, job_id: str, format: str = "json") -> Dict[str, Any]:
+        """
+        Get an outline job, with its outline once completed.
+
+        Returns:
+            dict: The job; completed: "result" ({"pages", "outline"}) and
+                "usage" too; failed: "error_message" too.
+        """
+        response = self._http.get(
+            f"{self.BASE_URL}/outline/{_enc(job_id)}/"
+            + ("" if format == "json" else f"?format={_enc(format)}"),
+            headers=self._headers(),
+            timeout=30
+        )
+        if response.status_code != 200:
+            raise PageIndexAPIError(
+                f"Failed to get outline job: {response.text}",
+                status_code=response.status_code)
+        return response.json()
+
+    def delete_outline_job(self, job_id: str) -> Dict[str, Any]:
+        """
+        Delete an outline job that has ended, and its outline.
+
+        Returns:
+            dict: {"id": ..., "deleted": True}
+        """
+        response = self._http.delete(
+            f"{self.BASE_URL}/outline/{_enc(job_id)}/",
+            headers=self._headers(),
+            timeout=30
+        )
+        if response.status_code != 200:
+            raise PageIndexAPIError(
+                f"Failed to delete outline job: {response.text}",
                 status_code=response.status_code)
         return response.json()
 

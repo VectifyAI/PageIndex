@@ -13,7 +13,8 @@ from typing import Any
 from .errors import PageIndexAPIError
 from .local_store import DocStore
 from .naming import sanitize_filename, truncate_filename
-from .utils import LLMRetriesExhausted, count_tokens, run_off_loop
+from .utils import (LLMRetriesExhausted, count_tokens, outline_headings,
+                    outline_text, run_off_loop)
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +93,7 @@ class LocalAPI:
         metadata: dict | None = None,
         collection_id: str | None = None,
         outline_structure: str | None = None,
+        tier: str | None = None,
     ) -> dict[str, Any]:
         if getattr(multiprocessing.current_process(), "_inheriting", False):
             raise PageIndexAPIError(
@@ -111,10 +113,11 @@ class LocalAPI:
             raise PageIndexAPIError(
                 "Failed to submit document: collections are not supported in local mode."
             )
-        if outline_structure is not None:
-            raise PageIndexAPIError(
-                "Failed to submit document: outline_structure is not supported in local mode."
-            )
+        for name, value in (("outline_structure", outline_structure), ("tier", tier)):
+            if value is not None:
+                raise PageIndexAPIError(
+                    f"Failed to submit document: {name} is not supported in local mode."
+                )
         if metadata is not None:
             if not isinstance(metadata, dict):
                 raise PageIndexAPIError(
@@ -317,6 +320,24 @@ class LocalAPI:
                 self._store.get_tree(doc_id), "Failed to get tree result")
         result = [_format_tree_node(node, node_summary) for node in structure]
         return self._completed_envelope(doc_id, result, meta)
+
+    def get_outline(self, doc_id: str, format: str = "json") -> dict[str, Any]:
+        """The document's tree as a hierarchical outline, in the cloud's shape."""
+        meta = self._require_doc(doc_id, "Failed to get outline")
+        outline = list(outline_headings(self._require_data(
+            self._store.get_tree(doc_id), "Failed to get outline")))
+        return {
+            "doc_id": doc_id,
+            "status": "completed",
+            "index_status": "completed",
+            "outline_structure": "hierarchical",
+            "tier": None,
+            "result": {
+                "pages": meta.get("pageNum"),
+                "outline": (outline_text(outline, flat=False)
+                            if format == "text" else outline),
+            },
+        }
 
     def get_ocr(self, doc_id: str, format: str = "page") -> dict[str, Any]:
         if format not in ["page", "node", "raw"]:
