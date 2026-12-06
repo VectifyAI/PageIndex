@@ -19,7 +19,8 @@ import pytest
 import pageindex.flash
 import pageindex.utils
 from pageindex import (PageClassifyClient, PageExtractClient, PageIndexAPIError,
-                       PageIndexClient, PageSearchClient, PageSplitClient)
+                       PageIndexClient, PageOutlineClient, PageSearchClient,
+                       PageSplitClient)
 
 page_index_module = importlib.import_module("pageindex.page_index_classic")
 
@@ -2226,8 +2227,10 @@ def test_build_outline_builds_the_outline_of_a_document_stored_without_one(servi
 def test_build_outline_makes_the_outline_the_one_named_or_raises(serving):
     client, calls, serve = serving
     queued = {"doc_id": "pi/1", "index_status": "queued", "usage": {"credits": 0.4}}
-    built = {"index_status": "completed", "outline_structure": "hierarchical"}
-    kept = {"index_status": "completed", "outline_structure": "flat"}
+    built = {"index_status": "completed", "outline_structure": "hierarchical",
+             "tier": "standard"}
+    kept = {"index_status": "completed", "outline_structure": "flat",
+            "tier": "standard"}
 
     serve(dict(queued), {"index_status": "processing"}, built)
     assert client.build_outline("pi/1", "hierarchical") == {
@@ -2268,6 +2271,10 @@ def test_get_outline_returns_the_headings_under_result(serving):
     serve(dict(read))
     assert client.get_outline("pi/1") == read
     assert (calls[0]["method"], calls[0]["path"]) == ("GET", "/doc/pi%2F1/?type=outline")
+    text = {**read, "result": {"pages": 2, "outline": "p.1 Intro"}}
+    serve(dict(text))
+    assert client.get_outline("pi/1", format="text") == text
+    assert calls[0]["path"] == "/doc/pi%2F1/?type=outline&format=text"
 
     serve({"doc_id": "pi/1", "index_status": "processing", "result": None})
     assert client.get_outline("pi/1")["index_status"] == "processing"
@@ -2477,7 +2484,8 @@ def test_an_upload_that_names_its_outline_waits_for_it_too(serving, sample_pdf):
     ready = {"id": "pi-1", "status": "completed"}
 
     serve(dict(stored), dict(ready), {"index_status": "processing"},
-          {"index_status": "completed", "outline_structure": "hierarchical"})
+          {"index_status": "completed", "outline_structure": "hierarchical",
+           "tier": "standard"})
     assert client.submit_document(
         sample_pdf, outline_structure="hierarchical", wait=True) == stored
     assert calls[0]["data"] == {"if_retrieval": True,
@@ -2515,15 +2523,213 @@ def test_get_tree_of_a_document_without_an_outline_says_how_to_build_it(served):
     assert client.get_tree("pi-1")["index_status"] == "processing"
 
 
-def test_outlines_are_cloud_only(local_client, sample_pdf):
+def test_outlines_are_built_in_the_cloud(local_client, sample_pdf):
     with pytest.raises(PageIndexAPIError, match="build_outline is cloud-only"):
         local_client.build_outline("d")
-    with pytest.raises(PageIndexAPIError, match="get_outline is cloud-only"):
-        local_client.get_outline("d")
     with pytest.raises(PageIndexAPIError, match="wait_outline is cloud-only"):
         local_client.wait_outline("d")
-    with pytest.raises(PageIndexAPIError, match="outline_structure is not supported"):
-        local_client.submit_document(sample_pdf, outline_structure="flat")
+    for name, value in (("outline_structure", "flat"), ("tier", "lite")):
+        with pytest.raises(PageIndexAPIError, match=f"{name} is not supported"):
+            local_client.submit_document(sample_pdf, **{name: value})
+
+
+def test_a_local_documents_outline_is_its_trees_headings(local_client, indexed_doc):
+    read = local_client.get_outline(indexed_doc)
+
+    assert (read["outline_structure"], read["tier"]) == ("hierarchical", None)
+    assert read["result"] == {"pages": 2, "outline": [
+        {"title": "Root Section", "level": 1, "page": 1},
+        {"title": "Child Section", "level": 2, "page": 2}]}
+    assert local_client.get_outline(indexed_doc, "text")["result"]["outline"] == (
+        "Root Section p.1\n    Child Section p.2")
+    flat = local_client.get_outline(indexed_doc, "text", outline_structure="flat")
+    assert flat["outline_structure"] == "flat"
+    assert flat["result"]["outline"] == "p.1 Root Section\np.2 Child Section"
+    with pytest.raises(PageIndexAPIError, match='format must be "json" or "text"'):
+        local_client.get_outline(indexed_doc, "flat")
+    with pytest.raises(PageIndexAPIError, match='outline_structure must be "flat"'):
+        local_client.get_outline(indexed_doc, outline_structure="Flat")
+    with pytest.raises(PageIndexAPIError, match="Document not found") as raised:
+        local_client.get_outline("pi-missing")
+    assert raised.value.status_code == 404
+
+
+def test_a_hierarchical_outline_serves_as_the_flat_one(serving):
+    client, calls, serve = serving
+    read = {"doc_id": "pi-1", "status": "completed", "index_status": "completed",
+            "outline_structure": "hierarchical", "tier": "pro",
+            "result": {"pages": 3, "outline": [
+                {"title": "Our Company", "level": 1, "page": 1},
+                {"title": "Data  Center", "level": 2, "page": 1}]}}
+
+    serve(json.loads(json.dumps(read)))
+    flat = client.get_outline("pi-1", "text", outline_structure="flat")
+    assert calls[0]["path"] == "/doc/pi-1/?type=outline"
+    assert flat["outline_structure"] == "flat"
+    assert flat["result"]["outline"] == "p.1 Our Company|Data Center"
+    serve(json.loads(json.dumps(read)))
+    assert client.get_outline("pi-1", outline_structure="hierarchical") == read
+    serve({**read, "outline_structure": "flat"})
+    with pytest.raises(PageIndexAPIError,
+                       match=r'build_outline\(doc_id, "hierarchical"\)'):
+        client.get_outline("pi-1", outline_structure="hierarchical")
+
+
+def test_build_outline_builds_the_tier_named_or_raises(serving):
+    client, calls, serve = serving
+    queued = {"doc_id": "pi-1", "index_status": "queued"}
+
+    serve(dict(queued), {"index_status": "completed",
+                         "outline_structure": "flat", "tier": "pro"})
+    assert client.build_outline("pi-1", tier="pro")["index_status"] == "completed"
+    assert calls[0]["json"] == {"tier": "pro"}
+    serve(dict(queued), {"index_status": "completed",
+                         "outline_structure": "hierarchical", "tier": "standard"})
+    with pytest.raises(PageIndexAPIError, match="The pro flat outline could not be built"):
+        client.build_outline("pi-1", "flat", tier="pro")
+    assert calls[0]["json"] == {"outline_structure": "flat", "tier": "pro"}
+    # A higher tier serves a lower one.
+    serve({"doc_id": "pi-1", "index_status": "completed"},
+          {"index_status": "completed", "outline_structure": "hierarchical",
+           "tier": "pro"})
+    assert client.build_outline("pi-1", "flat", tier="lite")["index_status"] == "completed"
+    serve(dict(queued), {"index_status": "completed",
+                         "outline_structure": "flat", "tier": "lite"})
+    with pytest.raises(PageIndexAPIError, match="The standard flat outline could not be built"):
+        client.build_outline("pi-1", "flat")
+
+
+def test_an_upload_that_names_its_tier_waits_for_that_outline(serving, sample_pdf):
+    client, calls, serve = serving
+    stored = {"doc_id": "pi-1", "name": "sample.pdf"}
+    ready = {"id": "pi-1", "status": "completed"}
+
+    serve(dict(stored), dict(ready),
+          {"index_status": "completed", "outline_structure": "flat", "tier": "lite"})
+    assert client.submit_document(sample_pdf, tier="lite", wait=True) == stored
+    assert calls[0]["data"] == {"if_retrieval": True, "tier": "lite"}
+    serve(dict(stored), dict(ready),
+          {"index_status": "completed", "outline_structure": "flat", "tier": "lite"})
+    with pytest.raises(PageIndexAPIError, match="The standard flat outline could not be built"):
+        client.submit_document(sample_pdf, outline_structure="flat", wait=True)
+    serve()
+    with pytest.raises(PageIndexAPIError, match="tier names the outline"):
+        client.submit_document(sample_pdf, mode="flash", tier="lite")
+
+
+@pytest.fixture
+def outlining(served, monkeypatch):
+    client, calls, answers = served
+    monkeypatch.setattr("pageindex.page_outline.time.sleep", lambda s: None)
+    return PageOutlineClient(client=client), calls, answers
+
+
+def test_outline_sends_the_pdf_and_waits_for_its_job(outlining, sample_pdf):
+    client, calls, answers = outlining
+    pending = {"id": "otl_1", "status": "pending",
+               "outline_structure": "hierarchical", "tier": "pro"}
+    done = {**pending, "status": "completed", "usage": {"pages": 2, "credits": 1.0},
+            "result": {"pages": 2, "outline": "Hello p.1"}}
+    replies = iter([(202, pending), {**pending, "status": "running"}, done])
+    answers.to = lambda method, path, kw: next(replies)
+
+    job = client.outline(sample_pdf, tier="pro", outline_structure="hierarchical",
+                         format="text")
+
+    assert job == done
+    assert (calls[0]["method"], calls[0]["path"]) == ("POST", "/outline/")
+    assert calls[0]["data"] == {"outline_structure": "hierarchical", "tier": "pro"}
+    assert [c["path"] for c in calls[1:]] == ["/outline/otl_1/?format=text"] * 2
+
+
+def test_an_outline_job_that_fails_raises_its_error(outlining, sample_pdf):
+    client, calls, answers = outlining
+    answers.to = lambda method, path, kw: (
+        (202, {"id": "otl_1", "status": "pending"}) if method == "POST" else
+        {"id": "otl_1", "status": "failed",
+         "error_message": "Lite found no text layer in the PDF."})
+
+    with pytest.raises(PageIndexAPIError, match="otl_1 failed: Lite found no text"):
+        client.outline(sample_pdf, tier="lite")
+    assert client.outline(sample_pdf, wait=False)["status"] == "pending"
+    assert calls[-1]["data"] == {}
+
+
+def test_outline_jobs_are_read_waited_for_and_deleted_by_id(outlining):
+    client, calls, answers = outlining
+    answers.to = lambda method, path, kw: {"id": "otl_1", "status": "completed"}
+
+    client.get_outline("otl_1")
+    client.wait_outline("otl_1", format="text")
+    answers.to = lambda method, path, kw: {"id": "otl_1", "deleted": True}
+    assert client.delete_outline("otl_1") == {"id": "otl_1", "deleted": True}
+    assert [(c["method"], c["path"]) for c in calls] == [
+        ("GET", "/outline/otl_1/"), ("GET", "/outline/otl_1/?format=text"),
+        ("DELETE", "/outline/otl_1/")]
+    answers.to = lambda method, path, kw: (409, {"detail": "Outline job otl_1 is running"})
+    with pytest.raises(PageIndexAPIError) as raised:
+        client.delete_outline("otl_1")
+    assert raised.value.status_code == 409
+
+
+def test_an_outline_format_it_does_not_know_is_refused_before_a_job(outlining, sample_pdf):
+    client, calls, _ = outlining
+    for ask in (lambda: client.outline(sample_pdf, format="md"),
+                lambda: client.outline(sample_pdf, format="md", wait=False),
+                lambda: client.wait_outline("otl_1", format="md"),
+                lambda: client.get_outline("otl_1", format="md")):
+        with pytest.raises(PageIndexAPIError, match='format must be "json" or "text"'):
+            ask()
+    assert calls == []
+
+
+def test_a_local_outline_is_lites_made_by_flash(sample_pdf, tmp_path, monkeypatch):
+    from tests.conftest import build_pdf
+    from tests.test_flash_extraction import _layout_pdf
+    monkeypatch.delenv("PAGEINDEX_API_KEY", raising=False)
+    client = PageOutlineClient()
+    memo = tmp_path / "memo.pdf"
+    memo.write_bytes(_layout_pdf([("Mission", ["The launch is named Skylark."]),
+                                  ("Budget", ["The budget is 420 euros."]),
+                                  ("Team", ["The lead is Ada."])]))
+
+    job = client.outline(memo)
+
+    assert (job["status"], job["outline_structure"], job["tier"]) == (
+        "completed", "flat", "lite")
+    assert job["result"] == {"pages": 3, "outline": [
+        {"title": "Preface", "page": 1}, {"title": "Budget", "page": 2},
+        {"title": "Team", "page": 3}]}
+    assert client.outline(memo, format="text")["result"]["outline"].startswith("p.1 ")
+    for asked, said in (({"tier": "pro"}, "cloud-only"),
+                        ({"outline_structure": "hierarchical"}, "flat outlines only"),
+                        ({"format": "TEXT"}, 'format must be "json" or "text"')):
+        with pytest.raises(PageIndexAPIError, match=said):
+            client.outline(memo, **asked)
+    scan = tmp_path / "scan.pdf"
+    scan.write_bytes(build_pdf(["", ""]))
+    # The scan has no text; sample.pdf's text has no structure, so Flash
+    # titles its pages "Page 1" and "Page 2", which are no headings
+    for pdf in (scan, sample_pdf):
+        with pytest.raises(PageIndexAPIError, match="Lite found no headings"):
+            client.outline(pdf)
+    for method in (client.get_outline, client.wait_outline, client.delete_outline):
+        with pytest.raises(PageIndexAPIError, match="cloud-only"):
+            method("otl_1")
+    with pytest.raises(FileNotFoundError):
+        client.outline(tmp_path / "missing.pdf")
+
+
+def test_an_outline_client_works_through_one_client_or_key(monkeypatch):
+    with pytest.raises(PageIndexAPIError, match="not both"):
+        PageOutlineClient("secret", client=PageIndexClient(api_key="secret"))
+    assert PageOutlineClient("secret")._api is not None
+    assert PageOutlineClient(client=PageIndexClient())._api is None
+    monkeypatch.delenv("PAGEINDEX_API_KEY", raising=False)
+    assert PageOutlineClient()._api is None
+    monkeypatch.setenv("PAGEINDEX_API_KEY", "secret")
+    assert PageOutlineClient()._api is not None
+    assert PageOutlineClient(client=PageIndexClient())._api is None
 
 
 def test_a_tuple_of_pages_is_a_range_of_two(served):
