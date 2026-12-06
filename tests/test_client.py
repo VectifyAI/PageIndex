@@ -2227,8 +2227,10 @@ def test_build_outline_builds_the_outline_of_a_document_stored_without_one(servi
 def test_build_outline_makes_the_outline_the_one_named_or_raises(serving):
     client, calls, serve = serving
     queued = {"doc_id": "pi/1", "index_status": "queued", "usage": {"credits": 0.4}}
-    built = {"index_status": "completed", "outline_structure": "hierarchical"}
-    kept = {"index_status": "completed", "outline_structure": "flat"}
+    built = {"index_status": "completed", "outline_structure": "hierarchical",
+             "tier": "standard"}
+    kept = {"index_status": "completed", "outline_structure": "flat",
+            "tier": "standard"}
 
     serve(dict(queued), {"index_status": "processing"}, built)
     assert client.build_outline("pi/1", "hierarchical") == {
@@ -2482,7 +2484,8 @@ def test_an_upload_that_names_its_outline_waits_for_it_too(serving, sample_pdf):
     ready = {"id": "pi-1", "status": "completed"}
 
     serve(dict(stored), dict(ready), {"index_status": "processing"},
-          {"index_status": "completed", "outline_structure": "hierarchical"})
+          {"index_status": "completed", "outline_structure": "hierarchical",
+           "tier": "standard"})
     assert client.submit_document(
         sample_pdf, outline_structure="hierarchical", wait=True) == stored
     assert calls[0]["data"] == {"if_retrieval": True,
@@ -2542,6 +2545,10 @@ def test_a_local_documents_outline_is_its_trees_headings(local_client, indexed_d
     flat = local_client.get_outline(indexed_doc, "text", outline_structure="flat")
     assert flat["outline_structure"] == "flat"
     assert flat["result"]["outline"] == "p.1 Root Section\np.2 Child Section"
+    with pytest.raises(PageIndexAPIError, match='format must be "json" or "text"'):
+        local_client.get_outline(indexed_doc, "flat")
+    with pytest.raises(PageIndexAPIError, match='outline_structure must be "flat"'):
+        local_client.get_outline(indexed_doc, outline_structure="Flat")
     with pytest.raises(PageIndexAPIError, match="Document not found") as raised:
         local_client.get_outline("pi-missing")
     assert raised.value.status_code == 404
@@ -2586,6 +2593,10 @@ def test_build_outline_builds_the_tier_named_or_raises(serving):
           {"index_status": "completed", "outline_structure": "hierarchical",
            "tier": "pro"})
     assert client.build_outline("pi-1", "flat", tier="lite")["index_status"] == "completed"
+    serve(dict(queued), {"index_status": "completed",
+                         "outline_structure": "flat", "tier": "lite"})
+    with pytest.raises(PageIndexAPIError, match="The standard flat outline could not be built"):
+        client.build_outline("pi-1", "flat")
 
 
 def test_an_upload_that_names_its_tier_waits_for_that_outline(serving, sample_pdf):
@@ -2597,6 +2608,10 @@ def test_an_upload_that_names_its_tier_waits_for_that_outline(serving, sample_pd
           {"index_status": "completed", "outline_structure": "flat", "tier": "lite"})
     assert client.submit_document(sample_pdf, tier="lite", wait=True) == stored
     assert calls[0]["data"] == {"if_retrieval": True, "tier": "lite"}
+    serve(dict(stored), dict(ready),
+          {"index_status": "completed", "outline_structure": "flat", "tier": "lite"})
+    with pytest.raises(PageIndexAPIError, match="The standard flat outline could not be built"):
+        client.submit_document(sample_pdf, outline_structure="flat", wait=True)
     serve()
     with pytest.raises(PageIndexAPIError, match="tier names the outline"):
         client.submit_document(sample_pdf, mode="flash", tier="lite")

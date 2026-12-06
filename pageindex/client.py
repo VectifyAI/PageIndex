@@ -965,7 +965,7 @@ class PageIndexClient:
             if options.get("outline_structure") or options.get("tier"):
                 self._wait_for_outline(
                     result["doc_id"], options.get("outline_structure"), timeout,
-                    deadline=deadline, tier=options.get("tier"))
+                    deadline=deadline, tier=options.get("tier") or "standard")
             if "status" in result:
                 result["status"] = "completed"
         return result
@@ -1248,7 +1248,7 @@ class PageIndexClient:
         if wait:
             self._wait_for_outline(
                 doc_id, outline_structure, timeout, built["index_status"],
-                tier=tier)
+                tier=tier or ("standard" if outline_structure else None))
             built["index_status"] = "completed"
         return built
 
@@ -1298,6 +1298,13 @@ class PageIndexClient:
             "processing". A document that has no outline raises
             PageIndexAPIError: ``build_outline()`` builds it.
         """
+        if format not in ("json", "text"):
+            raise PageIndexAPIError(
+                f'format must be "json" or "text", not {format!r}.')
+        if outline_structure not in (None, "flat", "hierarchical"):
+            raise PageIndexAPIError(
+                'outline_structure must be "flat" or "hierarchical", not '
+                f"{outline_structure!r}.")
         read = self._api.get_outline(doc_id, "json" if outline_structure else format)
         if not read.get("result") and read.get("index_status") == "skipped":
             raise PageIndexAPIError(
