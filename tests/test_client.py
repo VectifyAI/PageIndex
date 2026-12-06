@@ -750,20 +750,18 @@ def test_create_node_mapping_reads_get_tree_ranges():
 
 def test_get_page_content(local_client, indexed_doc):
     pages = local_client.get_page_content(indexed_doc, "1")
-    assert len(pages) == 1
-    assert pages[0]["page_index"] == 1
-    assert "Hello page one" in pages[0]["markdown"]
+    assert pages == [{"page": 1, "text": "Hello page one about apples"}]
 
     pages = local_client.get_page_content(indexed_doc, "1-2")
     assert len(pages) == 2
 
     pages = local_client.get_page_content(indexed_doc, "2,1")
-    assert [p["page_index"] for p in pages] == [1, 2]
+    assert [p["page"] for p in pages] == [1, 2]
 
     pages = local_client.get_page_content(indexed_doc, (1, 2))
-    assert [p["page_index"] for p in pages] == [1, 2]
+    assert [p["page"] for p in pages] == [1, 2]
     pages = local_client.get_page_content(indexed_doc, 2)
-    assert [p["page_index"] for p in pages] == [2]
+    assert [p["page"] for p in pages] == [2]
 
     assert local_client.get_page_content(indexed_doc, "99") == []
 
@@ -945,9 +943,9 @@ def test_submit_survives_pypdf2_lone_surrogates(local_client, sample_pdf,
     monkeypatch.setattr(pageindex.utils, "llm_completion",
                         lambda model, prompt, **kw: "d.")
     doc_id = local_client.submit_document(sample_pdf)["doc_id"]
-    markdown = local_client.get_ocr(doc_id)["result"][0]["markdown"]
-    assert "\ud83d" not in markdown
-    assert markdown.startswith("�ello")
+    text = local_client.get_ocr(doc_id)["result"][0]["text"]
+    assert "\ud83d" not in text
+    assert text.startswith("�ello")
 
 
 def test_page_index_flash_rejects_unknown_optimize():
@@ -1117,18 +1115,20 @@ def test_blank_pdf_rejected(local_client, tmp_path):
 
 def test_get_ocr(local_client, indexed_doc):
     page = local_client.get_ocr(indexed_doc)
-    assert page["result"][0] == {"page_index": 1,
-                                 "markdown": "Hello page one about apples"}
+    assert page["result"][0] == {"page": 1,
+                                 "text": "Hello page one about apples"}
     raw = local_client.get_ocr(indexed_doc, format="raw")
     assert raw["result"] == ("Hello page one about apples\n\n"
                              "Second page about bananas")
     node = local_client.get_ocr(indexed_doc, format="node")
     assert node["result"] == [
-        {"title": "Root Section", "level": 1, "page_index": 1,
+        {"title": "Root Section", "level": 1, "page": 1,
          "text": "Hello page one about applesSecond page about bananas"},
-        {"title": "Child Section", "level": 2, "page_index": 2,
+        {"title": "Child Section", "level": 2, "page": 2,
          "text": "Second page about bananas"},
     ]
+    assert [list(entry) for entry in node["result"]] == [
+        ["title", "level", "page", "text"]] * 2
     with pytest.raises(ValueError):
         local_client.get_ocr(indexed_doc, format="bogus")
 
@@ -2541,6 +2541,34 @@ def test_a_tuple_of_pages_is_a_range_of_two(served):
             with pytest.raises(PageIndexAPIError, match=r"range, \(first, last\)"):
                 read(pages)
     assert calls == []
+
+
+def test_page_text_comes_as_page_and_text(served):
+    client, calls, answers = served
+    wire = [{"page_index": 1, "markdown": "Revenue", "images": []},
+            {"page_index": 2, "markdown": "Costs", "images": []}]
+    answers.to = lambda method, path, kw: {
+        "doc_id": "pi-1", "status": "completed", "retrieval_ready": True,
+        "result": [dict(entry) for entry in wire]}
+
+    assert client.get_ocr("pi-1")["result"] == [
+        {"page": 1, "text": "Revenue", "images": []},
+        {"page": 2, "text": "Costs", "images": []}]
+    [page] = client.get_page_content("pi-1", 2)
+    assert json.loads(json.dumps(page)) == {"page": 2, "text": "Costs", "images": []}
+
+    with pytest.warns(DeprecationWarning) as record:
+        assert page["markdown"] == "Costs"
+        assert page.get("page_index") == 2
+        assert "markdown" in page
+    assert [str(w.message) for w in record] == [
+        "'markdown' is now 'text'; 'markdown' will be removed in a future release.",
+        "'page_index' is now 'page'; 'page_index' will be removed in a future release.",
+        "'markdown' is now 'text'; 'markdown' will be removed in a future release."]
+    assert {w.filename for w in record} == {__file__}
+    with pytest.raises(KeyError):
+        page["bogus"]
+    assert page.get("bogus", "-") == "-" and "bogus" not in page
 
 
 def test_search_one_document(searching):

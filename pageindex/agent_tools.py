@@ -1050,9 +1050,9 @@ def _get_page_content(client, doc_name: str, pages: str,
             "INTERNAL_ERROR",
         )
 
-    by_index = {item["page_index"]: item for item in page_data
+    by_index = {item["page"]: item for item in page_data
                 if isinstance(item, dict)
-                and isinstance(item.get("page_index"), int)}
+                and isinstance(item.get("page"), int)}
     max_page = max(by_index, default=0)
 
     out_of_range = [page for page in requested if page > max_page]
@@ -1082,9 +1082,9 @@ def _get_page_content(client, doc_name: str, pages: str,
     budget = _CHAR_BUDGET
     for page in valid_pages:
         item = by_index.get(page)
-        markdown = item.get("markdown") if item else None
-        text = (markdown if isinstance(markdown, str)
-                else f"Page {page} content not available")
+        text = item.get("text") if item else None
+        if not isinstance(text, str):
+            text = f"Page {page} content not available"
         entry = {"page": page, "text": text}
         size = _serialized_size(entry) + 2  # +2: json ", " item separator
         if not included or budget - size >= 0:
