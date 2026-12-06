@@ -30,6 +30,9 @@
 <details open>
 <summary><h2>Updates</h2></summary>
 
+- [Nov '26] [**Page Split API**](https://pageindex.ai/split): cut a PDF that bundles several documents, such as a scanned stack or a tax return with its schedules, into those documents, each with its pages and type. *#1 on PoliTax-Split*.
+- [Nov '26] [**Page Outline API**](https://pageindex.ai/outline): every heading of a document with the page it starts on, as a flat list or nested by level.
+- [Nov '26] [**Page Classify API**](https://pageindex.ai/classify): the type of a document, or of each of its pages, among the types you name. Scans included.
 - [Nov '26] 🔥 [**PageIndex Agent**](https://pageindex.ai/blog/pageindex-agent): vectorless, OCR-free, multimodal RAG for complex documents, with line-level citations for every answer.
 - [Nov '26] 🔥 [**Page Extract API**](https://pageindex.ai/blog/page-extract-api): describe the fields you want in a JSON Schema and get them back from any PDF. *#1 on ExtractBench*, and its standard tier beats every other method at $0.03 a page.
 - [Nov '26] [**Do We Still Need OCR?**](https://pageindex.ai/blog/do-we-need-ocr): we removed OCR from every PageIndex product. Reading the original pages raised accuracy and lowered cost.
@@ -164,6 +167,9 @@ The same API key and SDK also work with:
 - [**Page Search API**](https://pageindex.ai/docs/search/quick-start): find the pages that answer a question.
   - Cookbook: [**Vectorless, OCR-free RAG**](https://pageindex.ai/docs/cookbook/vectorless-rag) ([notebook](cookbook/vectorless-rag.ipynb)): upload a PDF, search its pages, and answer with any vision model, cited to a box on the page.
 - [**Page Extract API**](https://pageindex.ai/docs/extract/quick-start): extract fields and tables as JSON.
+- [**Page Classify API**](https://pageindex.ai/docs/classify/quick-start): name the type of a document or of each of its pages.
+- [**Page Split API**](https://pageindex.ai/docs/split/quick-start): split a PDF bundle into its documents.
+- [**Page Outline API**](https://pageindex.ai/docs/outline/quick-start): get a document's headings, each with its page.
 
 ### Ready to Try It?
 
