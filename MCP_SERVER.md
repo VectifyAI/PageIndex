@@ -89,7 +89,6 @@ Cloud) or conversion first.
   small top-N restage window (oversized OCR files are skipped for ranking).
 - The server keeps the local index read/write; it does not run PageIndex's
   managed chat surface.
-- Inner-agent `chat` and indexing LLM calls send `reasoning_effort=none`
-  and `chat_template_kwargs.enable_thinking=false`. Restart MCP after this
-  change. Leave llama-server `--reasoning on` so Open WebUI SI can still
-  think.
+- Inner-agent `chat` and indexing LLM calls send no per-request thinking
+  override; they follow the llama-server `--reasoning` default like Open
+  WebUI. Restart MCP after a change here.

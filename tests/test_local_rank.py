@@ -119,20 +119,19 @@ def test_browse_relevance_respects_doc_id_scope(client, store_path):
     assert [doc["id"] for doc in payload["documents"]] == ["pi-py"]
 
 
-def test_mcp_get_client_turns_thinking_off(monkeypatch, tmp_path):
+def test_mcp_get_client_leaves_reasoning_to_server(monkeypatch, tmp_path):
     import mcp_server
     monkeypatch.setattr(mcp_server, "_client", None)
     monkeypatch.setattr(mcp_server, "STORAGE_PATH", str(tmp_path / "store"))
     monkeypatch.setattr(mcp_server, "LLM_KEY", "test-key")
     built = mcp_server.get_client()
-    off = {"chat_template_kwargs": {"enable_thinking": False}}
-    assert built.chat_backend["reasoning_effort"] == "none"
-    assert built.chat_backend["extra_body"] == off
-    assert built._api._index_backend["reasoning_effort"] == "none"
-    assert built._api._index_backend["extra_body"] == off
+    assert "reasoning_effort" not in built.chat_backend
+    assert "extra_body" not in built.chat_backend
+    assert "reasoning_effort" not in built._api._index_backend
+    assert "extra_body" not in built._api._index_backend
 
 
-def test_mcp_chat_turns_thinking_off(client, store_path, monkeypatch, tmp_path):
+def test_mcp_chat_sends_no_reasoning_override(client, store_path, monkeypatch, tmp_path):
     seed(store_path, "pi-py", "ImmediatePythonclass.pdf",
          description="Classroom etiquette",
          pages=[{"page_index": 1, "markdown": "python queues json"}])
@@ -155,10 +154,8 @@ def test_mcp_chat_turns_thinking_off(client, store_path, monkeypatch, tmp_path):
         catalog.read_text(encoding="utf-8")))
     payload = json.loads(mcp_server.chat("python queues", folder="Programming"))
     assert payload["answer"] == "grounded"
-    assert captured["kwargs"]["reasoning_effort"] == "none"
-    assert captured["kwargs"]["extra_body"] == mcp_server.THINKING_OFF_BODY
-    assert captured["kwargs"]["extra_body"]["chat_template_kwargs"][
-        "enable_thinking"] is False
+    assert "reasoning_effort" not in captured["kwargs"]
+    assert "extra_body" not in captured["kwargs"]
     assert captured["kwargs"]["doc_id"] == ["pi-py"]
 
 
