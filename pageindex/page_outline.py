@@ -4,7 +4,7 @@ import os
 import time
 from typing import Any, Literal, Optional, Union
 
-from .client import PageIndexClient
+from .client import PageIndexClient, _env_key
 from .errors import PageIndexAPIError
 
 
@@ -13,11 +13,11 @@ class PageOutlineClient:
     Page Outline: a PDF's outline, its headings in reading order, made
     without keeping the PDF as a document.
 
-        client = PageOutlineClient(api_key="...")
+        client = PageOutlineClient()   # reads PAGEINDEX_API_KEY
         job = client.outline("report.pdf", tier="pro", format="text")
         print(job["result"]["outline"])
 
-        PageOutlineClient().outline("report.pdf")   # local: Flash, no key
+        PageOutlineClient().outline("report.pdf")   # no key set: Flash, locally
 
     In the cloud a job makes the outline: the PDF is deleted as the job
     ends, and the job, with its outline, 24 hours later, or sooner with
@@ -25,12 +25,13 @@ class PageOutlineClient:
     no model, and nothing is stored.
 
     Args:
-        api_key (str, optional): Your PageIndex API key, for the cloud. Omit
-            it for local mode: as with a bare ``PageIndexClient()``, the
-            PAGEINDEX_API_KEY environment variable is not read.
+        api_key (str, optional): Your PageIndex API key, for the cloud.
+            Defaults to the PAGEINDEX_API_KEY environment variable, as Page
+            Search's, Page Extract's, Page Classify's and Page Split's
+            clients do; with no key there, the client works locally.
         client (PageIndexClient, optional): A ``PageIndexClient`` to work
             through, in place of ``api_key``: a cloud one for the cloud, a
-            local one for local mode.
+            local one (``PageIndexClient()``) for local mode with a key set.
     """
 
     def __init__(self, api_key: Optional[str] = None, *,
@@ -38,8 +39,10 @@ class PageOutlineClient:
         from .cloud_api import CloudAPI
         if client is not None and api_key is not None:
             raise PageIndexAPIError("PageOutlineClient takes api_key or client, not both.")
-        if client is None and api_key is not None:
-            client = PageIndexClient(api_key)
+        if client is None:
+            key = api_key if api_key is not None else _env_key()
+            if key is not None:
+                client = PageIndexClient(key)
         self._api = (client._api if client is not None
                      and isinstance(client._api, CloudAPI) else None)
 
@@ -126,7 +129,7 @@ class PageOutlineClient:
                     "it with get_outline(job_id).")
             time.sleep(2)
             try:
-                job = self._api.get_outline_job(job["id"], format)
+                job = self._cloud("wait_outline").get_outline_job(job["id"], format)
                 poll_failures = 0
             except (PageIndexAPIError, requests.RequestException) as exc:
                 poll_failures += 1

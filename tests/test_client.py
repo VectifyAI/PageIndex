@@ -2657,8 +2657,9 @@ def test_outline_jobs_are_read_waited_for_and_deleted_by_id(outlining):
     assert raised.value.status_code == 409
 
 
-def test_a_local_outline_is_lites_made_by_flash(sample_pdf, tmp_path):
+def test_a_local_outline_is_lites_made_by_flash(sample_pdf, tmp_path, monkeypatch):
     from tests.conftest import build_pdf
+    monkeypatch.delenv("PAGEINDEX_API_KEY", raising=False)
     client = PageOutlineClient()
 
     job = client.outline(sample_pdf)
@@ -2684,10 +2685,15 @@ def test_a_local_outline_is_lites_made_by_flash(sample_pdf, tmp_path):
         client.outline(tmp_path / "missing.pdf")
 
 
-def test_an_outline_client_works_through_one_client_or_key():
+def test_an_outline_client_works_through_one_client_or_key(monkeypatch):
     with pytest.raises(PageIndexAPIError, match="not both"):
         PageOutlineClient("secret", client=PageIndexClient(api_key="secret"))
     assert PageOutlineClient("secret")._api is not None
+    assert PageOutlineClient(client=PageIndexClient())._api is None
+    monkeypatch.delenv("PAGEINDEX_API_KEY", raising=False)
+    assert PageOutlineClient()._api is None
+    monkeypatch.setenv("PAGEINDEX_API_KEY", "secret")
+    assert PageOutlineClient()._api is not None
     assert PageOutlineClient(client=PageIndexClient())._api is None
 
 
