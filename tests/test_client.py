@@ -2173,19 +2173,21 @@ def test_an_upload_to_search_builds_no_index(searching, sample_pdf, monkeypatch)
 
     stored = client.upload(sample_pdf, collection_id="c-1", metadata={"year": 2025})
 
-    assert stored == {"doc_id": "pi-1", "name": "sample.pdf"}
+    posted = {"doc_id": "pi-1", "name": "sample.pdf"}
+    assert stored == {**posted, "id": "pi-1", "status": "completed"}
     assert (calls[0]["method"], calls[0]["path"]) == ("POST", "/doc/")
     assert calls[0]["data"] == {"algorithm": "none", "collection_id": "c-1",
                                 "metadata": '{"year": 2025}'}
-    assert [(c["method"], c["path"]) for c in calls[1:]] == [("GET", "/doc/pi-1/metadata/")]
+    assert [(c["method"], c["path"]) for c in calls[1:]] == [
+        ("GET", "/doc/pi-1/metadata/")]
 
     del calls[:]
     client.upload(sample_pdf, wait=False)
     assert len(calls) == 1 and calls[0]["data"] == {"algorithm": "none"}
     client.upload(sample_pdf, folder_id="f-1", wait=False)
     assert calls[-1]["data"] == {"algorithm": "none", "folder_id": "f-1"}
-    assert client.upload(Path(sample_pdf), wait=False) == stored
-    assert client.documents.submit_document(Path(sample_pdf)) == stored
+    assert client.upload(Path(sample_pdf), wait=False) == posted
+    assert client.documents.submit_document(Path(sample_pdf)) == posted
 
 
 @pytest.fixture
@@ -2203,9 +2205,11 @@ def serving(served, monkeypatch):
 def test_build_outline_builds_the_outline_of_a_document_stored_without_one(serving):
     client, calls, serve = serving
     queued = {"doc_id": "pi/1", "index_status": "queued"}
+    read = {"doc_id": "pi/1", "index_status": "completed", "outline_structure": "flat",
+            "tier": "standard", "result": {"pages": 2, "outline": []}}
 
-    serve(dict(queued), {"index_status": "processing"}, {"index_status": "completed"})
-    assert client.build_outline("pi/1") == {"doc_id": "pi/1", "index_status": "completed"}
+    serve(dict(queued), {"index_status": "processing"}, dict(read))
+    assert client.build_outline("pi/1") == read
     assert (calls[0]["method"], calls[0]["path"]) == ("POST", "/doc/pi%2F1/index")
     assert calls[0]["json"] is None
     assert [c["path"] for c in calls[1:]] == ["/doc/pi%2F1/?type=outline"] * 2
@@ -2232,14 +2236,14 @@ def test_build_outline_makes_the_outline_the_one_named_or_raises(serving):
     kept = {"index_status": "completed", "outline_structure": "flat",
             "tier": "standard"}
 
-    serve(dict(queued), {"index_status": "processing"}, built)
+    serve(dict(queued), {"index_status": "processing"}, dict(built))
     assert client.build_outline("pi/1", "hierarchical") == {
-        **queued, "index_status": "completed"}
+        **built, "usage": {"credits": 0.4}}
     assert calls[0]["json"] == {"outline_structure": "hierarchical"}
     assert len(calls) == 3
 
-    serve({"doc_id": "pi/1", "index_status": "completed"}, built)
-    assert client.build_outline("pi/1", "flat")["index_status"] == "completed"
+    serve({"doc_id": "pi/1", "index_status": "completed"}, dict(built))
+    assert client.build_outline("pi/1", "flat") == built
     serve(dict(queued), kept)
     with pytest.raises(PageIndexAPIError, match="keeps the outline it had"):
         client.build_outline("pi/1", "hierarchical")
@@ -2326,13 +2330,12 @@ def test_a_wait_names_what_it_waited_for_when_reading_it_fails(served, monkeypat
 def test_wait_outline_waits_for_an_outline_being_built(serving):
     client, calls, serve = serving
     built = {"index_status": "completed", "outline_structure": "flat",
-             "result": {"pages": 2, "outline": []}}
+             "tier": "standard", "result": {"pages": 2, "outline": []}}
 
-    serve({"index_status": "queued"}, {"index_status": "processing"},
-          {"index_status": "completed"}, dict(built))
+    serve({"index_status": "queued"}, {"index_status": "processing"}, dict(built))
     assert client.wait_outline("pi/1") == built
     assert [(c["method"], c["path"]) for c in calls] == [
-        ("GET", "/doc/pi%2F1/?type=outline")] * 4
+        ("GET", "/doc/pi%2F1/?type=outline")] * 3
 
     serve({"index_status": "skipped"})
     with pytest.raises(PageIndexAPIError, match="has no outline"):
@@ -2348,8 +2351,12 @@ def test_wait_outline_waits_for_an_outline_being_built(serving):
     serve({"index_status": "queued"}, dict(built))
     with pytest.raises(PageIndexAPIError, match="keeps the outline it had"):
         client.wait_outline("pi/1", outline_structure="hierarchical")
-    serve({"index_status": "completed"}, dict(built), dict(built))
+    serve(dict(built))
     assert client.wait_outline("pi/1", outline_structure="flat") == built
+    assert len(calls) == 1
+    serve({"index_status": "queued"}, {**built, "tier": "lite"})
+    with pytest.raises(PageIndexAPIError, match="The standard flat outline could not be built"):
+        client.wait_outline("pi/1", outline_structure="flat")
 
 
 def test_delete_folder(served):
@@ -2487,7 +2494,7 @@ def test_an_upload_that_names_its_outline_waits_for_it_too(serving, sample_pdf):
           {"index_status": "completed", "outline_structure": "hierarchical",
            "tier": "standard"})
     assert client.submit_document(
-        sample_pdf, outline_structure="hierarchical", wait=True) == stored
+        sample_pdf, outline_structure="hierarchical", wait=True) == {**stored, **ready}
     assert calls[0]["data"] == {"if_retrieval": True,
                                 "outline_structure": "hierarchical"}
     assert [c["path"] for c in calls[2:]] == ["/doc/pi-1/?type=outline"] * 2
@@ -2579,9 +2586,9 @@ def test_build_outline_builds_the_tier_named_or_raises(serving):
     client, calls, serve = serving
     queued = {"doc_id": "pi-1", "index_status": "queued"}
 
-    serve(dict(queued), {"index_status": "completed",
-                         "outline_structure": "flat", "tier": "pro"})
-    assert client.build_outline("pi-1", tier="pro")["index_status"] == "completed"
+    pro = {"index_status": "completed", "outline_structure": "flat", "tier": "pro"}
+    serve(dict(queued), dict(pro))
+    assert client.build_outline("pi-1", tier="pro") == pro
     assert calls[0]["json"] == {"tier": "pro"}
     serve(dict(queued), {"index_status": "completed",
                          "outline_structure": "hierarchical", "tier": "standard"})
@@ -2589,10 +2596,9 @@ def test_build_outline_builds_the_tier_named_or_raises(serving):
         client.build_outline("pi-1", "flat", tier="pro")
     assert calls[0]["json"] == {"outline_structure": "flat", "tier": "pro"}
     # A higher tier serves a lower one.
-    serve({"doc_id": "pi-1", "index_status": "completed"},
-          {"index_status": "completed", "outline_structure": "hierarchical",
-           "tier": "pro"})
-    assert client.build_outline("pi-1", "flat", tier="lite")["index_status"] == "completed"
+    hierarchical = {**pro, "outline_structure": "hierarchical"}
+    serve({"doc_id": "pi-1", "index_status": "completed"}, dict(hierarchical))
+    assert client.build_outline("pi-1", "flat", tier="lite") == hierarchical
     serve(dict(queued), {"index_status": "completed",
                          "outline_structure": "flat", "tier": "lite"})
     with pytest.raises(PageIndexAPIError, match="The standard flat outline could not be built"):
@@ -2606,7 +2612,7 @@ def test_an_upload_that_names_its_tier_waits_for_that_outline(serving, sample_pd
 
     serve(dict(stored), dict(ready),
           {"index_status": "completed", "outline_structure": "flat", "tier": "lite"})
-    assert client.submit_document(sample_pdf, tier="lite", wait=True) == stored
+    assert client.submit_document(sample_pdf, tier="lite", wait=True) == {**stored, **ready}
     assert calls[0]["data"] == {"if_retrieval": True, "tier": "lite"}
     serve(dict(stored), dict(ready),
           {"index_status": "completed", "outline_structure": "flat", "tier": "lite"})
@@ -3625,7 +3631,7 @@ def test_list_documents_by_metadata(served, local_client):
 def test_wait_document(served, monkeypatch):
     client, _, answers = served
     monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
-    states = iter(["processing", "completed", "completed"])
+    states = iter(["processing", "completed"])
     answers.to = lambda method, path, kw: {"id": "pi-1", "status": next(states)}
     assert client.wait_document("pi-1") == {"id": "pi-1", "status": "completed"}
 
@@ -3670,8 +3676,8 @@ def test_an_upload_that_waited_says_the_document_is_completed(
     search = PageSearchClient(client=client)
     assert search.upload(sample_pdf)["status"] == "completed"
     assert search.upload(sample_pdf, wait=False)["status"] == "queued"
-    del sent["status"]  # an older server's answer gains no key
-    assert client.submit_document(sample_pdf, wait=True) == sent
+    assert client.submit_document(sample_pdf, wait=True) == {
+        **sent, "id": "pi-1", "status": "completed"}
 
 
 def test_wait_document_local_is_ready_at_once(local_client, indexed_doc, monkeypatch):
