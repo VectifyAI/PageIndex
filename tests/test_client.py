@@ -2633,8 +2633,7 @@ def test_outline_sends_the_pdf_and_waits_for_its_job(outlining, sample_pdf):
     replies = iter([(202, pending), {**pending, "status": "running"}, done])
     answers.to = lambda method, path, kw: next(replies)
 
-    job = client.outline(sample_pdf, tier="pro", outline_structure="hierarchical",
-                         format="text")
+    job = client.outline(sample_pdf, tier="pro", outline_structure="hierarchical")
 
     assert job == done
     assert (calls[0]["method"], calls[0]["path"]) == ("POST", "/outline/")
@@ -2662,11 +2661,11 @@ def test_outline_jobs_are_read_waited_for_and_deleted_by_id(outlining):
     answers.to = lambda method, path, kw: {"id": "otl_1", "status": "completed"}
 
     client.get_outline("otl_1")
-    client.wait_outline("otl_1", format="text")
+    client.wait_outline("otl_1", format="json")
     answers.to = lambda method, path, kw: {"id": "otl_1", "deleted": True}
     assert client.delete_outline("otl_1") == {"id": "otl_1", "deleted": True}
     assert [(c["method"], c["path"]) for c in calls] == [
-        ("GET", "/outline/otl_1/"), ("GET", "/outline/otl_1/?format=text"),
+        ("GET", "/outline/otl_1/?format=text"), ("GET", "/outline/otl_1/"),
         ("DELETE", "/outline/otl_1/")]
     answers.to = lambda method, path, kw: (409, {"detail": "Outline job otl_1 is running"})
     with pytest.raises(PageIndexAPIError) as raised:
@@ -2695,14 +2694,14 @@ def test_a_local_outline_is_lites_made_by_flash(sample_pdf, tmp_path, monkeypatc
                                   ("Budget", ["The budget is 420 euros."]),
                                   ("Team", ["The lead is Ada."])]))
 
-    job = client.outline(memo)
+    job = client.outline(memo, format="json")
 
     assert (job["status"], job["outline_structure"], job["tier"]) == (
         "completed", "flat", "lite")
     assert job["result"] == {"pages": 3, "outline": [
         {"title": "Preface", "page": 1}, {"title": "Budget", "page": 2},
         {"title": "Team", "page": 3}]}
-    assert client.outline(memo, format="text")["result"]["outline"].startswith("p.1 ")
+    assert client.outline(memo)["result"]["outline"].startswith("p.1 ")
     for asked, said in (({"tier": "pro"}, "cloud-only"),
                         ({"outline_structure": "hierarchical"}, "flat outlines only"),
                         ({"format": "TEXT"}, 'format must be "json" or "text"')):
