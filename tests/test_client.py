@@ -2660,6 +2660,8 @@ def test_an_outline_job_that_fails_raises_its_error(outlining, sample_pdf):
     assert calls[-1]["data"] == {}
     client.outline(sample_pdf, wait=False, cache=False)
     assert calls[-1]["data"] == {"cache": "false"}
+    client.outline(sample_pdf, wait=False, persist_results=True)
+    assert calls[-1]["data"] == {"persist_results": "true"}
 
 
 def test_an_outline_made_before_is_read_in_the_format_asked_for(outlining, sample_pdf):
@@ -2722,6 +2724,7 @@ def test_a_local_outline_is_lites_made_by_flash(sample_pdf, tmp_path, monkeypatc
         {"title": "Team", "page": 3}]}
     assert client.outline(memo)["result"]["outline"].startswith("p.1 ")
     for asked, said in (({"tier": "pro"}, "cloud-only"),
+                        ({"persist_results": True}, "persist_results is cloud-only"),
                         ({"outline_structure": "hierarchical"}, "flat outlines only"),
                         ({"format": "TEXT"}, 'format must be "json" or "text"')):
         with pytest.raises(PageIndexAPIError, match=said):

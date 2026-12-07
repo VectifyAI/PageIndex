@@ -19,9 +19,10 @@ class PageOutlineClient:
 
         PageOutlineClient().outline("report.pdf")   # no key set: Flash, locally
 
-    In the cloud a job makes the outline: the PDF and the job, with its
-    outline, are deleted 48 hours after the job ends, or sooner with
-    ``delete_outline()``. Locally Flash reads the PDF on your machine, with
+    In the cloud a job makes the outline: the PDF is deleted 48 hours after
+    the job ends, and the job, with its outline, 7 days after, or kept until
+    you delete it with ``persist_results=True``; ``delete_outline()``
+    deletes both sooner. Locally Flash reads the PDF on your machine, with
     no model, and nothing is stored.
 
     Args:
@@ -56,6 +57,7 @@ class PageOutlineClient:
         wait: bool = True,
         timeout: float = 3600.0,
         cache: bool = True,
+        persist_results: bool = False,
     ) -> dict[str, Any]:
         """
         Outline a PDF.
@@ -92,13 +94,19 @@ class PageOutlineClient:
                 Local: the outline is made in this call.
             timeout (float): Cloud: seconds to wait. Defaults to 1 hour.
             cache (bool): Cloud: the same PDF sent again with the same
-                ``tier`` and ``outline_structure``, within 48 hours of the
+                ``tier`` and ``outline_structure``, within 7 days of the
                 job that made its outline, gets that outline at once, free
                 (default). False makes the outline again, charged.
+            persist_results (bool): Cloud: keep the job, with its outline,
+                until you delete it with ``delete_outline()``, at no charge,
+                and read it any time with ``get_outline(job_id)``. False
+                (default) deletes it 7 days after it ends. The PDF is deleted
+                48 hours after the job ends either way. Locally nothing is
+                stored, so True raises PageIndexAPIError.
 
         Returns:
             dict: The job: {'id', 'status', 'outline_structure', 'tier',
-            'created_at', 'updated_at'}. 'status' is "pending", "running",
+            'persist_results', 'created_at', 'updated_at'}. 'status' is "pending", "running",
             "completed" or "failed". Completed, it also has 'result',
             {'pages', 'outline'}: the page count and the headings, one
             string, or with format="json" a list, each {'title', 'level',
@@ -112,8 +120,13 @@ class PageOutlineClient:
         if not os.path.isfile(document):
             raise FileNotFoundError(document)
         if self._api is None:
+            if persist_results:
+                raise PageIndexAPIError(
+                    "persist_results is cloud-only: locally outline() returns "
+                    "the outline itself, and nothing is stored.")
             return _local_outline(document, tier, outline_structure, format)
-        job = self._api.create_outline_job(document, outline_structure, tier, cache)
+        job = self._api.create_outline_job(document, outline_structure, tier, cache,
+                                           persist_results)
         if not wait:
             return job
         if job["status"] == "completed" and format == "text":
@@ -174,16 +187,18 @@ class PageOutlineClient:
                     format: Literal["json", "text"] = "text") -> dict[str, Any]:
         """
         Get an outline job, with its outline once it is completed: the dict
-        ``outline()`` returns. A job is deleted 48 hours after it ends: then
-        this raises PageIndexAPIError (HTTP 404). Cloud-only.
+        ``outline()`` returns. A job is deleted 7 days after it ends, unless
+        it persists its results: then this raises PageIndexAPIError (HTTP
+        404). Cloud-only.
         """
         return self._cloud("get_outline").get_outline_job(job_id, _known_format(format))
 
     def delete_outline(self, job_id: str) -> dict[str, Any]:
         """
-        Delete an outline job that has ended, its outline and its PDF,
-        before the 48 hours are up. One still pending or running raises
-        PageIndexAPIError (HTTP 409). Cloud-only.
+        Delete an outline job that has ended, its outline and its PDF, before
+        they are deleted on their own; a job that persists its results goes
+        only this way. One still pending or running raises PageIndexAPIError
+        (HTTP 409). Cloud-only.
 
         Returns:
             dict: {'id', 'deleted': True}.
