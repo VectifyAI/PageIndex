@@ -1238,7 +1238,7 @@ class PageIndexClient:
                 409).
             outline_structure (str, optional): "flat" lists the headings at
                 one level; "hierarchical" nests them, each with its level.
-            wait (bool): Return once the outline is built (default), up to
+            wait (bool): Return the outline once it is built (default), up to
                 ``timeout`` seconds; raises PageIndexAPIError if it could not
                 be built or is not done in time (it goes on in the cloud).
                 False returns at once: ``wait_outline()`` waits later, given
@@ -1251,20 +1251,24 @@ class PageIndexClient:
                 $3 flat and $5 hierarchical.
 
         Returns:
-            dict: {'doc_id', 'index_status'}, and for a caller who pays in
-            credits 'usage', what the build costs; 'index_status' is
-            "queued", "processing" or "completed".
+            dict: With ``wait``, the outline as ``wait_outline()`` gives it;
+            without, {'doc_id', 'index_status'}, 'index_status' being
+            "queued", "processing" or "completed". Both carry 'usage', what
+            the build costs, for a caller who pays in credits.
         """
         api = self._require_cloud(
             "build_outline is cloud-only — a local document is indexed when "
             "it is submitted.")
         built = api.build_outline(doc_id, outline_structure, tier)
-        if wait:
-            self._wait_for_outline(
-                doc_id, outline_structure, timeout, built["index_status"],
-                tier=tier or ("standard" if outline_structure else None))
-            built["index_status"] = "completed"
-        return built
+        if not wait:
+            return built
+        self._wait_for_outline(
+            doc_id, outline_structure, timeout, built["index_status"],
+            tier=tier or ("standard" if outline_structure else None))
+        read = self.get_outline(doc_id)
+        if "usage" in built:
+            read["usage"] = built["usage"]
+        return read
 
     def build_outline_index(self, doc_id: str, wait: bool = True,
                             timeout: float = 1800.0) -> dict[str, Any]:
@@ -1360,7 +1364,8 @@ class PageIndexClient:
             "ready once it is submitted: get_outline() returns it.")
         self._wait_for_outline(
             doc_id, outline_structure, timeout,
-            self.get_outline(doc_id)["index_status"], tier=tier)
+            self.get_outline(doc_id)["index_status"],
+            tier=tier or ("standard" if outline_structure else None))
         return self.get_outline(doc_id)
 
     def _wait_for_outline(self, doc_id: str, outline_structure: Optional[str],

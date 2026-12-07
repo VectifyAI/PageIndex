@@ -2203,12 +2203,15 @@ def serving(served, monkeypatch):
 def test_build_outline_builds_the_outline_of_a_document_stored_without_one(serving):
     client, calls, serve = serving
     queued = {"doc_id": "pi/1", "index_status": "queued"}
+    read = {"doc_id": "pi/1", "index_status": "completed", "outline_structure": "flat",
+            "tier": "standard", "result": {"pages": 2, "outline": []}}
 
-    serve(dict(queued), {"index_status": "processing"}, {"index_status": "completed"})
-    assert client.build_outline("pi/1") == {"doc_id": "pi/1", "index_status": "completed"}
+    serve(dict(queued), {"index_status": "processing"}, {"index_status": "completed"},
+          dict(read))
+    assert client.build_outline("pi/1") == read
     assert (calls[0]["method"], calls[0]["path"]) == ("POST", "/doc/pi%2F1/index")
     assert calls[0]["json"] is None
-    assert [c["path"] for c in calls[1:]] == ["/doc/pi%2F1/?type=outline"] * 2
+    assert [c["path"] for c in calls[1:]] == ["/doc/pi%2F1/?type=outline"] * 3
 
     serve(dict(queued))
     assert client.build_outline("pi/1", wait=False)["index_status"] == "queued"
@@ -2232,14 +2235,14 @@ def test_build_outline_makes_the_outline_the_one_named_or_raises(serving):
     kept = {"index_status": "completed", "outline_structure": "flat",
             "tier": "standard"}
 
-    serve(dict(queued), {"index_status": "processing"}, built)
+    serve(dict(queued), {"index_status": "processing"}, built, dict(built))
     assert client.build_outline("pi/1", "hierarchical") == {
-        **queued, "index_status": "completed"}
+        **built, "usage": {"credits": 0.4}}
     assert calls[0]["json"] == {"outline_structure": "hierarchical"}
-    assert len(calls) == 3
+    assert len(calls) == 4
 
-    serve({"doc_id": "pi/1", "index_status": "completed"}, built)
-    assert client.build_outline("pi/1", "flat")["index_status"] == "completed"
+    serve({"doc_id": "pi/1", "index_status": "completed"}, built, dict(built))
+    assert client.build_outline("pi/1", "flat") == built
     serve(dict(queued), kept)
     with pytest.raises(PageIndexAPIError, match="keeps the outline it had"):
         client.build_outline("pi/1", "hierarchical")
@@ -2288,7 +2291,8 @@ def test_build_outline_reads_the_outline_again_after_a_failed_read(serving):
     queued = {"doc_id": "pi/1", "index_status": "queued"}
     bad = (502, {"detail": "Bad gateway"})
 
-    serve(dict(queued), bad, bad, {"index_status": "completed"})
+    serve(dict(queued), bad, bad, {"index_status": "completed"},
+          {"index_status": "completed"})
     assert client.build_outline("pi/1")["index_status"] == "completed"
     serve(dict(queued), bad, bad, bad)
     with pytest.raises(PageIndexAPIError,
@@ -2326,7 +2330,7 @@ def test_a_wait_names_what_it_waited_for_when_reading_it_fails(served, monkeypat
 def test_wait_outline_waits_for_an_outline_being_built(serving):
     client, calls, serve = serving
     built = {"index_status": "completed", "outline_structure": "flat",
-             "result": {"pages": 2, "outline": []}}
+             "tier": "standard", "result": {"pages": 2, "outline": []}}
 
     serve({"index_status": "queued"}, {"index_status": "processing"},
           {"index_status": "completed"}, dict(built))
@@ -2350,6 +2354,9 @@ def test_wait_outline_waits_for_an_outline_being_built(serving):
         client.wait_outline("pi/1", outline_structure="hierarchical")
     serve({"index_status": "completed"}, dict(built), dict(built))
     assert client.wait_outline("pi/1", outline_structure="flat") == built
+    serve({"index_status": "queued"}, {**built, "tier": "lite"})
+    with pytest.raises(PageIndexAPIError, match="The standard flat outline could not be built"):
+        client.wait_outline("pi/1", outline_structure="flat")
 
 
 def test_delete_folder(served):
@@ -2579,9 +2586,9 @@ def test_build_outline_builds_the_tier_named_or_raises(serving):
     client, calls, serve = serving
     queued = {"doc_id": "pi-1", "index_status": "queued"}
 
-    serve(dict(queued), {"index_status": "completed",
-                         "outline_structure": "flat", "tier": "pro"})
-    assert client.build_outline("pi-1", tier="pro")["index_status"] == "completed"
+    pro = {"index_status": "completed", "outline_structure": "flat", "tier": "pro"}
+    serve(dict(queued), dict(pro), dict(pro))
+    assert client.build_outline("pi-1", tier="pro") == pro
     assert calls[0]["json"] == {"tier": "pro"}
     serve(dict(queued), {"index_status": "completed",
                          "outline_structure": "hierarchical", "tier": "standard"})
@@ -2589,10 +2596,9 @@ def test_build_outline_builds_the_tier_named_or_raises(serving):
         client.build_outline("pi-1", "flat", tier="pro")
     assert calls[0]["json"] == {"outline_structure": "flat", "tier": "pro"}
     # A higher tier serves a lower one.
-    serve({"doc_id": "pi-1", "index_status": "completed"},
-          {"index_status": "completed", "outline_structure": "hierarchical",
-           "tier": "pro"})
-    assert client.build_outline("pi-1", "flat", tier="lite")["index_status"] == "completed"
+    hierarchical = {**pro, "outline_structure": "hierarchical"}
+    serve({"doc_id": "pi-1", "index_status": "completed"}, hierarchical, hierarchical)
+    assert client.build_outline("pi-1", "flat", tier="lite") == hierarchical
     serve(dict(queued), {"index_status": "completed",
                          "outline_structure": "flat", "tier": "lite"})
     with pytest.raises(PageIndexAPIError, match="The standard flat outline could not be built"):
