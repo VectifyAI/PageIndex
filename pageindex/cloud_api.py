@@ -1160,7 +1160,7 @@ class CloudAPI:
 
     def delete_outline_job(self, job_id: str) -> Dict[str, Any]:
         """
-        Delete an outline job that has ended, and its outline.
+        Delete an outline job that has ended, its outline and its PDF.
 
         Returns:
             dict: {"id": ..., "deleted": True}
