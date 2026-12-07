@@ -2173,19 +2173,21 @@ def test_an_upload_to_search_builds_no_index(searching, sample_pdf, monkeypatch)
 
     stored = client.upload(sample_pdf, collection_id="c-1", metadata={"year": 2025})
 
-    assert stored == {"doc_id": "pi-1", "name": "sample.pdf"}
+    posted = {"doc_id": "pi-1", "name": "sample.pdf"}
+    assert stored == {**posted, "id": "pi-1", "status": "completed"}
     assert (calls[0]["method"], calls[0]["path"]) == ("POST", "/doc/")
     assert calls[0]["data"] == {"algorithm": "none", "collection_id": "c-1",
                                 "metadata": '{"year": 2025}'}
-    assert [(c["method"], c["path"]) for c in calls[1:]] == [("GET", "/doc/pi-1/metadata/")]
+    assert [(c["method"], c["path"]) for c in calls[1:]] == [
+        ("GET", "/doc/pi-1/metadata/")] * 2
 
     del calls[:]
     client.upload(sample_pdf, wait=False)
     assert len(calls) == 1 and calls[0]["data"] == {"algorithm": "none"}
     client.upload(sample_pdf, folder_id="f-1", wait=False)
     assert calls[-1]["data"] == {"algorithm": "none", "folder_id": "f-1"}
-    assert client.upload(Path(sample_pdf), wait=False) == stored
-    assert client.documents.submit_document(Path(sample_pdf)) == stored
+    assert client.upload(Path(sample_pdf), wait=False) == posted
+    assert client.documents.submit_document(Path(sample_pdf)) == posted
 
 
 @pytest.fixture
@@ -2492,12 +2494,13 @@ def test_an_upload_that_names_its_outline_waits_for_it_too(serving, sample_pdf):
 
     serve(dict(stored), dict(ready), {"index_status": "processing"},
           {"index_status": "completed", "outline_structure": "hierarchical",
-           "tier": "standard"})
+           "tier": "standard"}, dict(ready))
     assert client.submit_document(
-        sample_pdf, outline_structure="hierarchical", wait=True) == stored
+        sample_pdf, outline_structure="hierarchical", wait=True) == {**stored, **ready}
     assert calls[0]["data"] == {"if_retrieval": True,
                                 "outline_structure": "hierarchical"}
-    assert [c["path"] for c in calls[2:]] == ["/doc/pi-1/?type=outline"] * 2
+    assert [c["path"] for c in calls[2:]] == [
+        "/doc/pi-1/?type=outline", "/doc/pi-1/?type=outline", "/doc/pi-1/metadata/"]
 
     serve(dict(stored), dict(ready), {"index_status": "failed"})
     with pytest.raises(PageIndexAPIError, match="could not be built"):
@@ -2505,9 +2508,9 @@ def test_an_upload_that_names_its_outline_waits_for_it_too(serving, sample_pdf):
     serve(dict(stored))
     client.submit_document(sample_pdf, outline_structure="flat")
     assert len(calls) == 1
-    serve(dict(stored), dict(ready))
+    serve(dict(stored), dict(ready), dict(ready))
     client.submit_document(sample_pdf, wait=True)
-    assert len(calls) == 2
+    assert len(calls) == 3
 
     serve()
     with pytest.raises(PageIndexAPIError, match="mode='flash'"):
@@ -2611,8 +2614,9 @@ def test_an_upload_that_names_its_tier_waits_for_that_outline(serving, sample_pd
     ready = {"id": "pi-1", "status": "completed"}
 
     serve(dict(stored), dict(ready),
-          {"index_status": "completed", "outline_structure": "flat", "tier": "lite"})
-    assert client.submit_document(sample_pdf, tier="lite", wait=True) == stored
+          {"index_status": "completed", "outline_structure": "flat", "tier": "lite"},
+          dict(ready))
+    assert client.submit_document(sample_pdf, tier="lite", wait=True) == {**stored, **ready}
     assert calls[0]["data"] == {"if_retrieval": True, "tier": "lite"}
     serve(dict(stored), dict(ready),
           {"index_status": "completed", "outline_structure": "flat", "tier": "lite"})
@@ -3676,8 +3680,8 @@ def test_an_upload_that_waited_says_the_document_is_completed(
     search = PageSearchClient(client=client)
     assert search.upload(sample_pdf)["status"] == "completed"
     assert search.upload(sample_pdf, wait=False)["status"] == "queued"
-    del sent["status"]  # an older server's answer gains no key
-    assert client.submit_document(sample_pdf, wait=True) == sent
+    assert client.submit_document(sample_pdf, wait=True) == {
+        **sent, "id": "pi-1", "status": "completed"}
 
 
 def test_wait_document_local_is_ready_at_once(local_client, indexed_doc, monkeypatch):

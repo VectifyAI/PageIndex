@@ -945,8 +945,9 @@ class PageIndexClient:
             dict: {'doc_id': ..., 'name': ...}. 'name' is the stored document
                 name: a taken name gains a numeric suffix (name_1..name_99)
                 and a UserWarning is emitted. Older cloud servers omit 'name'.
-                Cloud also returns 'status': "queued", or "completed" once
-                ``wait=True`` has waited. Local also returns 'usage', the
+                Cloud also returns 'status': "queued". With ``wait=True``,
+                the document as ``wait_document()`` gives it, with 'doc_id'
+                added. Local also returns 'usage', the
                 indexing model's tokens summed over every call, in the Chat
                 Completions usage shape LiteLLM returns.
         """
@@ -959,16 +960,15 @@ class PageIndexClient:
                 *, stacklevel: int = 3, **options) -> dict[str, Any]:
         result = self._api.submit_document(file_path=file_path, **options)
         _warn_stored_as(file_path, result.get("name"), stacklevel + 1)
-        if wait:
-            deadline = time.monotonic() + timeout
-            self._wait_until_ready(result["doc_id"], timeout)
-            if options.get("outline_structure") or options.get("tier"):
-                self._wait_for_outline(
-                    result["doc_id"], options.get("outline_structure"), timeout,
-                    deadline=deadline, tier=options.get("tier") or "standard")
-            if "status" in result:
-                result["status"] = "completed"
-        return result
+        if not wait:
+            return result
+        deadline = time.monotonic() + timeout
+        self._wait_until_ready(result["doc_id"], timeout)
+        if options.get("outline_structure") or options.get("tier"):
+            self._wait_for_outline(
+                result["doc_id"], options.get("outline_structure"), timeout,
+                deadline=deadline, tier=options.get("tier") or "standard")
+        return {**result, **self.get_document(result["doc_id"])}
 
     def wait_document(self, doc_id: str, timeout: float = 1800.0) -> dict[str, Any]:
         """
