@@ -2,9 +2,10 @@
 keeping the PDF as a document."""
 import os
 import time
+from functools import partial
 from typing import Any, Literal, Optional, Union
 
-from .client import PageIndexClient, _env_key
+from .client import PageIndexClient, _env_key, _start_job
 from .errors import PageIndexAPIError
 
 
@@ -46,6 +47,7 @@ class PageOutlineClient:
                 client = PageIndexClient(key)
         self._api = (client._api if client is not None
                      and isinstance(client._api, CloudAPI) else None)
+        self._documents = client if self._api is not None else None
 
     def outline(
         self,
@@ -68,7 +70,12 @@ class PageOutlineClient:
 
         Args:
             document (str): A PDF's path. In the cloud it is sent with the
-                job and kept until 48 hours after the job ends.
+                job and kept until 48 hours after the job ends. Or, in the
+                cloud, the ``doc_id`` of an uploaded document: one still
+                processing is waited for first, and with ``wait=False``
+                raises PageIndexAPIError (HTTP 409). The outline is the
+                job's; the document's own, which
+                ``PageIndexClient.get_outline()`` reads, is not changed.
             tier (str, optional): What finds the headings. "lite", flat
                 only, reads the PDF's text layer with Flash and no model, at
                 $0.50 per 1,000 pages; a PDF it finds no headings in, as a
@@ -93,10 +100,11 @@ class PageOutlineClient:
                 returns it pending: ``wait_outline()`` waits for it later.
                 Local: the outline is made in this call.
             timeout (float): Cloud: seconds to wait. Defaults to 1 hour.
-            cache (bool): Cloud: the same PDF sent again with the same
-                ``tier`` and ``outline_structure``, within 7 days of the
-                job that made its outline, gets that outline at once, free
-                (default). False makes the outline again, charged.
+            cache (bool): Cloud: the same PDF sent again, or the same
+                document, with the same ``tier`` and ``outline_structure``,
+                within 7 days of the job that made its outline, gets that
+                outline at once, free (default). False makes the outline
+                again, charged.
             persist_results (bool): Cloud: keep the job, with its outline,
                 until you delete it with ``delete_outline()``, at no charge,
                 and read it any time with ``get_outline(job_id)``. False
@@ -105,8 +113,9 @@ class PageOutlineClient:
                 stored, so True raises PageIndexAPIError.
 
         Returns:
-            dict: The job: {'id', 'status', 'outline_structure', 'tier',
-            'persist_results', 'created_at', 'updated_at'}. 'status' is "pending", "running",
+            dict: The job: {'id', 'status', 'doc_id', 'outline_structure',
+            'tier', 'persist_results', 'created_at', 'updated_at'}; 'doc_id'
+            is None for a PDF sent. 'status' is "pending", "running",
             "completed" or "failed". Completed, it also has 'result',
             {'pages', 'outline'}: the page count and the headings, one
             string, or with format="json" a list, each {'title', 'level',
@@ -117,22 +126,24 @@ class PageOutlineClient:
         """
         _known_format(format)
         document = os.fspath(document)
-        if not os.path.isfile(document):
-            raise FileNotFoundError(document)
-        if self._api is None:
+        if self._api is None or self._documents is None:
+            if not os.path.isfile(document):
+                raise FileNotFoundError(document)
             if persist_results:
                 raise PageIndexAPIError(
                     "persist_results is cloud-only: locally outline() returns "
                     "the outline itself, and nothing is stored.")
             return _local_outline(document, tier, outline_structure, format)
-        job = self._api.create_outline_job(document, outline_structure, tier, cache,
-                                           persist_results)
+        deadline = time.monotonic() + timeout
+        create = partial(self._api.create_outline_job, outline_structure=outline_structure,
+                         tier=tier, cache=cache, persist_results=persist_results)
+        job = _start_job(create, self._documents, document, wait, deadline)
         if not wait:
             return job
         if job["status"] == "completed" and format == "text":
             # An outline made before comes back with the job, as JSON
             job = self._api.get_outline_job(job["id"], format)
-        return self._done(job, format, time.monotonic() + timeout, timeout)
+        return self._done(job, format, deadline, timeout)
 
     def _cloud(self, method: str):
         if self._api is None:

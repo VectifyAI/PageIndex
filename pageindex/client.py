@@ -3765,16 +3765,36 @@ def _warn_stored_as(file_path: str, stored: Optional[str], stacklevel: int) -> N
             f'Document "{given}" was stored as "{stored}".', stacklevel=stacklevel)
 
 
-def _warn_job_file_stored_as(documents: PageIndexClient, file_path: str,
-                             doc_id: str) -> None:
-    """An upload's stored-name warning, for a file sent with a job. The job
-    has started: a failed read of the name gives no warning."""
-    import requests
+def _start_job(create: Callable[..., dict], documents: PageIndexClient,
+               document: str, wait: bool, deadline: float) -> dict:
+    """Starts a job, ``create(file_path=)`` or ``create(doc_id=)``, on the PDF
+    at the path ``document``, sent with it, or on the document of that
+    doc_id: one still processing is waited for, up to ``deadline``, when the
+    job is to be waited for too."""
+    if os.path.exists(document):
+        return create(file_path=document)
+    if document.lower().endswith(".pdf"):
+        raise FileNotFoundError(document)
     try:
-        stored = documents.get_document(doc_id).get("name")
-    except (PageIndexAPIError, requests.RequestException):
-        return
-    _warn_stored_as(file_path, stored, 4)
+        return create(doc_id=document)
+    except PageIndexAPIError as exc:
+        if not wait or exc.status_code != 409:
+            raise
+    documents._wait_until_ready(document, deadline - time.monotonic())
+    return create(doc_id=document)
+
+
+def _warn_job_keeps_no_file(method: str, collection: Optional[str],
+                            folder_id: Optional[str]) -> None:
+    """collection= and folder_id= placed the document a PDF sent with a job
+    was kept as; a PDF sent is no longer kept."""
+    if collection is not None or folder_id is not None:
+        warnings.warn(
+            f"{method}(collection=, folder_id=) are no longer used: a PDF sent "
+            "with a job is read for it alone and not kept as a document. To "
+            "keep one, upload it with client.documents.submit_document() and "
+            "pass its doc_id. collection= and folder_id= will be removed in a "
+            "future release.", DeprecationWarning, stacklevel=3)
 
 
 def _pageindex_alias(name: str) -> property:
