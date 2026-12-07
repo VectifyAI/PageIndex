@@ -19,8 +19,8 @@ class PageOutlineClient:
 
         PageOutlineClient().outline("report.pdf")   # no key set: Flash, locally
 
-    In the cloud a job makes the outline: the PDF is deleted as the job
-    ends, and the job, with its outline, 24 hours later, or sooner with
+    In the cloud a job makes the outline: the PDF and the job, with its
+    outline, are deleted 48 hours after the job ends, or sooner with
     ``delete_outline()``. Locally Flash reads the PDF on your machine, with
     no model, and nothing is stored.
 
@@ -55,6 +55,7 @@ class PageOutlineClient:
         format: Literal["json", "text"] = "json",
         wait: bool = True,
         timeout: float = 3600.0,
+        cache: bool = True,
     ) -> dict[str, Any]:
         """
         Outline a PDF.
@@ -65,7 +66,7 @@ class PageOutlineClient:
 
         Args:
             document (str): A PDF's path. In the cloud it is sent with the
-                job and kept only while the job runs.
+                job and kept until 48 hours after the job ends.
             tier (str, optional): What finds the headings. "lite", flat
                 only, reads the PDF's text layer with Flash and no model, at
                 $0.50 per 1,000 pages; a PDF it finds no headings in, as a
@@ -90,6 +91,10 @@ class PageOutlineClient:
                 returns it pending: ``wait_outline()`` waits for it later.
                 Local: the outline is made in this call.
             timeout (float): Cloud: seconds to wait. Defaults to 1 hour.
+            cache (bool): Cloud: the same PDF sent again with the same
+                ``tier`` and ``outline_structure``, within 48 hours of the
+                job that made its outline, gets that outline at once, free
+                (default). False makes the outline again, charged.
 
         Returns:
             dict: The job: {'id', 'status', 'outline_structure', 'tier',
@@ -107,7 +112,7 @@ class PageOutlineClient:
             raise FileNotFoundError(document)
         if self._api is None:
             return _local_outline(document, tier, outline_structure, format)
-        job = self._api.create_outline_job(document, outline_structure, tier)
+        job = self._api.create_outline_job(document, outline_structure, tier, cache)
         if not wait:
             return job
         return self._done(job, format, time.monotonic() + timeout, timeout)
@@ -165,15 +170,15 @@ class PageOutlineClient:
                     format: Literal["json", "text"] = "json") -> dict[str, Any]:
         """
         Get an outline job, with its outline once it is completed: the dict
-        ``outline()`` returns. A job is deleted 24 hours after it ends: then
+        ``outline()`` returns. A job is deleted 48 hours after it ends: then
         this raises PageIndexAPIError (HTTP 404). Cloud-only.
         """
         return self._cloud("get_outline").get_outline_job(job_id, _known_format(format))
 
     def delete_outline(self, job_id: str) -> dict[str, Any]:
         """
-        Delete an outline job that has ended, and its outline, before the
-        24 hours are up. One still pending or running raises
+        Delete an outline job that has ended, its outline and its PDF,
+        before the 48 hours are up. One still pending or running raises
         PageIndexAPIError (HTTP 409). Cloud-only.
 
         Returns:

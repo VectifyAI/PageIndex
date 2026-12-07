@@ -2653,6 +2653,8 @@ def test_an_outline_job_that_fails_raises_its_error(outlining, sample_pdf):
         client.outline(sample_pdf, tier="lite")
     assert client.outline(sample_pdf, wait=False)["status"] == "pending"
     assert calls[-1]["data"] == {}
+    client.outline(sample_pdf, wait=False, cache=False)
+    assert calls[-1]["data"] == {"cache": "false"}
 
 
 def test_outline_jobs_are_read_waited_for_and_deleted_by_id(outlining):

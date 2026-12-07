@@ -1109,17 +1109,21 @@ class CloudAPI:
         file_path: str,
         outline_structure: Optional[str] = None,
         tier: Optional[str] = None,
+        cache: bool = True,
     ) -> Dict[str, Any]:
         """
-        Start an outline job on a PDF, read for the job only and not kept.
+        Start an outline job on a PDF, kept until 48 hours after the job ends.
 
         Returns:
-            dict: The job, pending: {"id", "status", "outline_structure",
-                "tier", "created_at", "updated_at"}
+            dict: The job: {"id", "status", "outline_structure", "tier",
+                "created_at", "updated_at"}, pending, or completed with the
+                outline of the same PDF made within 48 hours.
         """
         data = {name: value for name, value in
                 (("outline_structure", outline_structure), ("tier", tier))
                 if value is not None}
+        if not cache:
+            data["cache"] = "false"
         with open(file_path, "rb") as f:
             response = self._http.post(
                 f"{self.BASE_URL}/outline/",
