@@ -14,13 +14,13 @@ class PageOutlineClient:
     without keeping the PDF as a document.
 
         client = PageOutlineClient()   # reads PAGEINDEX_API_KEY
-        job = client.outline("report.pdf", tier="pro", format="text")
+        job = client.outline("report.pdf", tier="pro")
         print(job["result"]["outline"])
 
         PageOutlineClient().outline("report.pdf")   # no key set: Flash, locally
 
-    In the cloud a job makes the outline: the PDF is deleted as the job
-    ends, and the job, with its outline, 24 hours later, or sooner with
+    In the cloud a job makes the outline: the PDF and the job, with its
+    outline, are deleted 48 hours after the job ends, or sooner with
     ``delete_outline()``. Locally Flash reads the PDF on your machine, with
     no model, and nothing is stored.
 
@@ -52,9 +52,10 @@ class PageOutlineClient:
         *,
         tier: Optional[Literal["lite", "standard", "pro"]] = None,
         outline_structure: Optional[Literal["flat", "hierarchical"]] = None,
-        format: Literal["json", "text"] = "json",
+        format: Literal["json", "text"] = "text",
         wait: bool = True,
         timeout: float = 3600.0,
+        cache: bool = True,
     ) -> dict[str, Any]:
         """
         Outline a PDF.
@@ -65,7 +66,7 @@ class PageOutlineClient:
 
         Args:
             document (str): A PDF's path. In the cloud it is sent with the
-                job and kept only while the job runs.
+                job and kept until 48 hours after the job ends.
             tier (str, optional): What finds the headings. "lite", flat
                 only, reads the PDF's text layer with Flash and no model, at
                 $0.50 per 1,000 pages; a PDF it finds no headings in, as a
@@ -78,11 +79,11 @@ class PageOutlineClient:
             outline_structure (str, optional): "flat" (the default) lists
                 the headings at one level; "hierarchical" nests them, each
                 with its level.
-            format (str): "json" (the default) gives the headings as a list;
-                "text" as lines of text, about half the tokens, as
-                ``PageIndexClient.get_outline()`` gives them. With
-                ``wait=False``, pass it to ``wait_outline()`` or
-                ``get_outline()``.
+            format (str): "text" (the default) gives the headings as lines
+                of text, about half the tokens of the list, as
+                ``PageIndexClient.get_outline(format="text")`` gives them;
+                "json" as a list. With ``wait=False``, pass it to
+                ``wait_outline()`` or ``get_outline()``.
             wait (bool): Cloud: return the job once it is completed
                 (default), up to ``timeout`` seconds; raises
                 PageIndexAPIError if it failed or is not done in time (it
@@ -90,14 +91,19 @@ class PageOutlineClient:
                 returns it pending: ``wait_outline()`` waits for it later.
                 Local: the outline is made in this call.
             timeout (float): Cloud: seconds to wait. Defaults to 1 hour.
+            cache (bool): Cloud: the same PDF sent again with the same
+                ``tier`` and ``outline_structure``, within 48 hours of the
+                job that made its outline, gets that outline at once, free
+                (default). False makes the outline again, charged.
 
         Returns:
             dict: The job: {'id', 'status', 'outline_structure', 'tier',
             'created_at', 'updated_at'}. 'status' is "pending", "running",
             "completed" or "failed". Completed, it also has 'result',
-            {'pages', 'outline'}: the page count and the headings, each
-            {'title', 'level', 'page'}, without 'level' when flat, or with
-            format="text" one string; and 'usage', {'pages', 'credits'}.
+            {'pages', 'outline'}: the page count and the headings, one
+            string, or with format="json" a list, each {'title', 'level',
+            'page'}, without 'level' when flat; and 'usage', {'pages',
+            'credits'}.
             Failed, 'error_message'. Locally {'status': "completed",
             'outline_structure': "flat", 'tier': "lite", 'result'}.
         """
@@ -107,9 +113,12 @@ class PageOutlineClient:
             raise FileNotFoundError(document)
         if self._api is None:
             return _local_outline(document, tier, outline_structure, format)
-        job = self._api.create_outline_job(document, outline_structure, tier)
+        job = self._api.create_outline_job(document, outline_structure, tier, cache)
         if not wait:
             return job
+        if job["status"] == "completed" and format == "text":
+            # An outline made before comes back with the job, as JSON
+            job = self._api.get_outline_job(job["id"], format)
         return self._done(job, format, time.monotonic() + timeout, timeout)
 
     def _cloud(self, method: str):
@@ -150,7 +159,7 @@ class PageOutlineClient:
         return job
 
     def wait_outline(self, job_id: str, timeout: float = 3600.0,
-                     format: Literal["json", "text"] = "json") -> dict[str, Any]:
+                     format: Literal["json", "text"] = "text") -> dict[str, Any]:
         """
         Wait for an outline job, and return it once it is completed: the
         dict ``outline()`` returns. Raises PageIndexAPIError if it failed or
@@ -162,18 +171,18 @@ class PageOutlineClient:
                           time.monotonic() + timeout, timeout)
 
     def get_outline(self, job_id: str,
-                    format: Literal["json", "text"] = "json") -> dict[str, Any]:
+                    format: Literal["json", "text"] = "text") -> dict[str, Any]:
         """
         Get an outline job, with its outline once it is completed: the dict
-        ``outline()`` returns. A job is deleted 24 hours after it ends: then
+        ``outline()`` returns. A job is deleted 48 hours after it ends: then
         this raises PageIndexAPIError (HTTP 404). Cloud-only.
         """
         return self._cloud("get_outline").get_outline_job(job_id, _known_format(format))
 
     def delete_outline(self, job_id: str) -> dict[str, Any]:
         """
-        Delete an outline job that has ended, and its outline, before the
-        24 hours are up. One still pending or running raises
+        Delete an outline job that has ended, its outline and its PDF,
+        before the 48 hours are up. One still pending or running raises
         PageIndexAPIError (HTTP 409). Cloud-only.
 
         Returns:
