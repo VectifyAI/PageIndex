@@ -2656,6 +2656,19 @@ def test_an_outline_job_that_fails_raises_its_error(outlining, sample_pdf):
     assert calls[-1]["data"] == {"cache": "false"}
 
 
+def test_an_outline_made_before_is_read_in_the_format_asked_for(outlining, sample_pdf):
+    client, calls, answers = outlining
+    made = {"id": "otl_2", "status": "completed", "usage": {"pages": 2, "credits": 0},
+            "result": {"pages": 2, "outline": [{"title": "Hello", "page": 1}]}}
+    text = {**made, "result": {"pages": 2, "outline": "p.1 Hello"}}
+    answers.to = lambda method, path, kw: (202, made) if method == "POST" else text
+
+    assert client.outline(sample_pdf) == text
+    assert calls[-1]["path"] == "/outline/otl_2/?format=text"
+    assert client.outline(sample_pdf, format="json") == made
+    assert calls[-1]["method"] == "POST"
+
+
 def test_outline_jobs_are_read_waited_for_and_deleted_by_id(outlining):
     client, calls, answers = outlining
     answers.to = lambda method, path, kw: {"id": "otl_1", "status": "completed"}

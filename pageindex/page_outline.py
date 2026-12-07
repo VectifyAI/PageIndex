@@ -116,6 +116,9 @@ class PageOutlineClient:
         job = self._api.create_outline_job(document, outline_structure, tier, cache)
         if not wait:
             return job
+        if job["status"] == "completed" and format == "text":
+            # An outline made before comes back with the job, as JSON
+            job = self._api.get_outline_job(job["id"], format)
         return self._done(job, format, time.monotonic() + timeout, timeout)
 
     def _cloud(self, method: str):
