@@ -3147,7 +3147,7 @@ def test_submit_wait_polls_until_completed(fake_cloud_client):
     cloud = fake_cloud_client(["processing", "processing", "completed"])
     result = cloud.submit_document("whatever.pdf", wait=True)
     assert result == {"doc_id": "pi-fake", "id": "pi-fake", "status": "completed"}
-    assert cloud._api.polls == 4
+    assert cloud._api.polls == 3
 
 
 def test_submit_wait_raises_on_failed(fake_cloud_client):

@@ -963,12 +963,12 @@ class PageIndexClient:
         if not wait:
             return result
         deadline = time.monotonic() + timeout
-        self._wait_until_ready(result["doc_id"], timeout)
+        document = self._wait_until_ready(result["doc_id"], timeout)
         if options.get("outline_structure") or options.get("tier"):
             self._wait_for_outline(
                 result["doc_id"], options.get("outline_structure"), timeout,
                 deadline=deadline, tier=options.get("tier") or "standard")
-        return {**result, **self.get_document(result["doc_id"])}
+        return {**result, **document}
 
     def wait_document(self, doc_id: str, timeout: float = 1800.0) -> dict[str, Any]:
         """
@@ -977,17 +977,17 @@ class PageIndexClient:
         failed, or is not done within ``timeout`` seconds (it goes on in the
         cloud). A local document is ready at once.
         """
-        self._wait_until_ready(doc_id, timeout)
-        return self.get_document(doc_id)
+        return self._wait_until_ready(doc_id, timeout)
 
-    def _wait_until_ready(self, doc_id: str, timeout: float = 1800.0) -> None:
+    def _wait_until_ready(self, doc_id: str, timeout: float = 1800.0) -> dict[str, Any]:
         import requests
         interval = 2.0
         deadline = time.monotonic() + timeout
         poll_failures = 0
         while True:
             try:
-                status = self.get_document(doc_id).get("status")
+                document = self.get_document(doc_id)
+                status = document.get("status")
                 poll_failures = 0
             except (PageIndexAPIError, requests.RequestException) as exc:
                 if getattr(exc, "status_code", None) in (401, 403, 404):
@@ -1004,7 +1004,7 @@ class PageIndexClient:
                     ) from exc
                 status = None
             if status == "completed":
-                return
+                return document
             if status == "failed":
                 raise PageIndexAPIError(
                     f"Document processing failed (doc_id: {doc_id})."
@@ -1262,10 +1262,9 @@ class PageIndexClient:
         built = api.build_outline(doc_id, outline_structure, tier)
         if not wait:
             return built
-        self._wait_for_outline(
+        read = self._wait_for_outline(
             doc_id, outline_structure, timeout, built["index_status"],
             tier=tier or ("standard" if outline_structure else None))
-        read = self.get_outline(doc_id)
         if "usage" in built:
             read["usage"] = built["usage"]
         return read
@@ -1362,20 +1361,19 @@ class PageIndexClient:
         self._require_cloud(
             "wait_outline is cloud-only — a local document's outline is "
             "ready once it is submitted: get_outline() returns it.")
-        self._wait_for_outline(
-            doc_id, outline_structure, timeout,
-            self.get_outline(doc_id)["index_status"],
-            tier=tier or ("standard" if outline_structure else None))
-        return self.get_outline(doc_id)
+        read = self.get_outline(doc_id)
+        return self._wait_for_outline(
+            doc_id, outline_structure, timeout, read["index_status"],
+            tier=tier or ("standard" if outline_structure else None), read=read)
 
     def _wait_for_outline(self, doc_id: str, outline_structure: Optional[str],
                           timeout: float,
                           index_status: Optional[str] = None,
                           deadline: Optional[float] = None,
-                          tier: Optional[str] = None) -> None:
+                          tier: Optional[str] = None,
+                          read: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         import requests
         api = self._require_cloud("An outline is cloud-only.")
-        read = None
         if index_status is None:
             read = api.get_outline(doc_id)
             index_status = read["index_status"]
@@ -1410,8 +1408,8 @@ class PageIndexClient:
             raise PageIndexAPIError(
                 f"The outline could not be built (doc_id: {doc_id}, "
                 f"index_status: {index_status}).")
+        read = read or api.get_outline(doc_id)
         if outline_structure or tier:
-            read = read or api.get_outline(doc_id)
             tiers = ("lite", "standard", "pro")
             built_tier = read.get("tier")
             if (outline_structure and read["outline_structure"]
@@ -1423,6 +1421,7 @@ class PageIndexClient:
                     f"The {named} outline could not be built "
                     f"(doc_id: {doc_id}); the document keeps the outline it "
                     "had.")
+        return read
 
     def is_retrieval_ready(self, doc_id: str) -> bool:
         """
