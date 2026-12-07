@@ -106,10 +106,10 @@ class PageClassifyClient:
                 delete it with ``delete_classify()``, at no charge, and read
                 it any time with ``get_classify(job_id)``. False (default)
                 deletes it 7 days after it ends.
-            collection, folder_id: No longer used, with a DeprecationWarning:
+            collection, folder_id: No longer used, with a FutureWarning:
                 they placed the document a PDF sent was kept as. To keep a
-                PDF, upload it with ``client.documents.submit_document()``
-                and pass its ``doc_id``.
+                PDF, upload it with ``PageSearchClient.upload()`` and pass
+                its ``doc_id``.
 
         Returns:
             dict: The job: {'id', 'status', 'doc_id', 'configuration',

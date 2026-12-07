@@ -2438,10 +2438,11 @@ def test_a_pdf_sent_with_a_job_is_read_for_it_alone(
         job()
         job(persist_results=True)
         # an earlier SDK's place for the document is warned about, and not sent
-        with pytest.warns(DeprecationWarning, match="no longer used") as record:
+        with pytest.warns(FutureWarning,
+                          match=r"no longer used.*PageSearchClient\.upload\(\)") as record:
             job(collection="Mine", folder_id="f-1")
         assert [w.filename for w in record
-                if w.category is DeprecationWarning] == [__file__]
+                if w.category is FutureWarning] == [__file__]
         assert [(c["method"], c["path"], c["files"]["file"][0]) for c in calls] == [
             ("POST", path, "sample.pdf")] * 3
         assert [set(c["data"]) for c in calls] == [
