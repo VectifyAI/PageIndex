@@ -3793,7 +3793,9 @@ def _warn_job_keeps_no_file(method: str, collection: Optional[str],
             f"{method}(collection=, folder_id=) are no longer used: a PDF sent "
             "with a job is read for it alone and not kept as a document. To "
             "keep one, upload it with PageSearchClient.upload() and pass its "
-            "doc_id. collection= and folder_id= will be removed in a future "
+            "doc_id; upload() takes a collection by ID, which "
+            "documents.get_collection_id(name) looks up. collection= and "
+            "folder_id= will be removed in a future "
             "release.", FutureWarning, stacklevel=3)
 
 

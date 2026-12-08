@@ -2439,7 +2439,8 @@ def test_a_pdf_sent_with_a_job_is_read_for_it_alone(
         job(persist_results=True)
         # an earlier SDK's place for the document is warned about, and not sent
         with pytest.warns(FutureWarning,
-                          match=r"no longer used.*PageSearchClient\.upload\(\)") as record:
+                          match=r"no longer used.*PageSearchClient\.upload\(\)"
+                                r".*collection by ID.*get_collection_id\(name\)") as record:
             job(collection="Mine", folder_id="f-1")
         assert [w.filename for w in record
                 if w.category is FutureWarning] == [__file__]

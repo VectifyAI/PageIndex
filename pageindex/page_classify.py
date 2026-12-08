@@ -109,7 +109,8 @@ class PageClassifyClient:
             collection, folder_id: No longer used, with a FutureWarning:
                 they placed the document a PDF sent was kept as. To keep a
                 PDF, upload it with ``PageSearchClient.upload()`` and pass
-                its ``doc_id``.
+                its ``doc_id``; ``upload()`` takes a collection by ID, which
+                ``documents.get_collection_id(name)`` looks up.
 
         Returns:
             dict: The job: {'id', 'status', 'doc_id', 'configuration',
