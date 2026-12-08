@@ -2728,7 +2728,7 @@ def test_a_local_outline_is_lites_made_by_flash(sample_pdf, tmp_path, monkeypatc
     from tests.conftest import build_pdf
     from tests.test_flash_extraction import _layout_pdf
     monkeypatch.delenv("PAGEINDEX_API_KEY", raising=False)
-    client = PageOutlineClient()
+    client = PageOutlineClient(mode="local")
     memo = tmp_path / "memo.pdf"
     memo.write_bytes(_layout_pdf([("Mission", ["The launch is named Skylark."]),
                                   ("Budget", ["The budget is 420 euros."]),
@@ -2768,10 +2768,22 @@ def test_an_outline_client_works_through_one_client_or_key(monkeypatch):
     assert PageOutlineClient("secret")._api is not None
     assert PageOutlineClient(client=PageIndexClient())._api is None
     monkeypatch.delenv("PAGEINDEX_API_KEY", raising=False)
-    assert PageOutlineClient()._api is None
+    for mode in (None, "cloud"):
+        with pytest.raises(PageIndexAPIError, match='requires a PageIndex API key.*mode="local"'):
+            PageOutlineClient(mode=mode)
+    assert PageOutlineClient(mode="local")._api is None
     monkeypatch.setenv("PAGEINDEX_API_KEY", "secret")
     assert PageOutlineClient()._api is not None
+    assert PageOutlineClient(mode="local")._api is None
     assert PageOutlineClient(client=PageIndexClient())._api is None
+    for given in ({"api_key": "secret", "mode": "local"},
+                  {"client": PageIndexClient(api_key="secret"), "mode": "local"},
+                  {"client": PageIndexClient(), "mode": "cloud"}):
+        with pytest.raises(PageIndexAPIError, match="disagrees"):
+            PageOutlineClient(**given)
+    assert PageOutlineClient(mode=" Local")._api is None
+    with pytest.raises(PageIndexAPIError, match='"mode" must be'):
+        PageOutlineClient(mode="Lokal")
 
 
 def test_a_tuple_of_pages_is_a_range_of_two(served):
