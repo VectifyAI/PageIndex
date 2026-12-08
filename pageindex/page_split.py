@@ -2,13 +2,12 @@
 among the types you name."""
 import os
 import time
+from functools import partial
 from typing import Any, Iterable, Mapping, Optional, Union
 
-from .client import PageIndexClient, _cloud_client, _warn_job_file_stored_as
+from .client import (PageIndexClient, _cloud_client, _start_job,
+                     _warn_job_keeps_no_file)
 from .errors import PageIndexAPIError
-from .page_extract import PageExtractClient
-
-COLLECTION = "Page Split"
 
 Types = Union[Mapping[str, Optional[str]], Iterable[Union[str, Mapping[str, Any]]]]
 
@@ -31,7 +30,7 @@ def _types(types: Types) -> list[dict]:
 
 class PageSplitClient:
     """
-    Page Split over your PageIndex cloud documents. Cloud-only.
+    Page Split over your PDFs and PageIndex cloud documents. Cloud-only.
 
         client = PageSplitClient()   # reads PAGEINDEX_API_KEY
         job = client.split("bundle.pdf", {
@@ -40,10 +39,11 @@ class PageSplitClient:
         })
         [(d["start_page"], d["end_page"], d["type"]) for d in job["documents"]]
 
-    A PDF given by its path is uploaded to the "Page Split" collection, with
-    no outline built. The documents are the ones every other client sees
-    with the same key; ``client.documents`` is the ``PageIndexClient`` over
-    them, for listing and deleting them.
+    A PDF given by its path is sent with the job and read for it alone: it is
+    not kept as a document, and is deleted 48 hours after the job ends. The
+    job, with its result, is kept 7 days, or until you delete it with
+    ``persist_results=True``. ``client.documents`` is the ``PageIndexClient``
+    over your documents, the ones every other client sees with the same key.
 
     Args:
         api_key (str, optional): Your PageIndex API key. Defaults to the
@@ -55,10 +55,6 @@ class PageSplitClient:
     def __init__(self, api_key: Optional[str] = None, *,
                  client: Optional[PageIndexClient] = None):
         self.documents = _cloud_client(api_key, client, "PageSplitClient", None)
-        self._collections: dict[str, str] = {}
-
-    # Finds or makes the collection a file is kept in, as Page Extract does.
-    _collection = PageExtractClient._collection
 
     def split(
         self,
@@ -68,7 +64,8 @@ class PageSplitClient:
         rules: Optional[str] = None,
         wait: bool = True,
         timeout: float = 3600.0,
-        collection: Optional[str] = COLLECTION,
+        persist_results: bool = False,
+        collection: Optional[str] = None,
         folder_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """
@@ -82,20 +79,13 @@ class PageSplitClient:
             job["documents"]
 
         Args:
-            document (str): A PDF's path: the file is uploaded to
-                ``collection`` with the job, with no outline built, and kept
-                as a document from then on. Only the split is charged, once
-                the job completes; a job that fails is not charged, and
-                leaves a file it uploaded as a failed document, with its name
-                and file but no pages, until you delete it. Uploading the
-                same file again uses the stored document, unless it failed:
-                then the file is uploaded as a new document, usually under a
-                suffixed name such as ``name_1.pdf``. A stored document still
-                processing is waited for first, with ``wait=False`` too. Or
-                the ``doc_id``
-                of an uploaded document: one still processing is waited for
-                first, and with ``wait=False`` raises PageIndexAPIError
-                (HTTP 409). Every page is read.
+            document (str): A PDF's path: the file is sent with the job,
+                read for it alone and deleted 48 hours after it ends; it is
+                not kept as a document. Or the ``doc_id`` of an uploaded
+                document: one still processing is waited for first, and with
+                ``wait=False`` raises PageIndexAPIError (HTTP 409). Every
+                page is read. Only the split is charged, once the job
+                completes; a job that fails is not charged.
             types (dict | list | str, optional): The types to label the
                 documents with: {name: description} (a description may be
                 None), a list of names, one name, or a list of {"name",
@@ -112,19 +102,22 @@ class PageSplitClient:
                 is not done in time (it goes on running). Read such a job
                 with ``get_split()``. False returns it pending once it
                 starts: ``wait_split()`` waits for it later.
-            timeout (float): Seconds to wait, the document's upload and
-                processing included. Defaults to 1 hour.
-            collection (str, optional): Where a file is uploaded: a
-                collection's name (any case) or ID, "Page Split" by default.
-                A name none of your collections has makes one. None stores
-                the document outside any collection.
-            folder_id (str, optional): The ID of the folder a file is
-                uploaded to, in place of ``collection``: naming a collection
-                too raises PageIndexAPIError.
+            timeout (float): Seconds to wait, a document still processing
+                included. Defaults to 1 hour.
+            persist_results (bool): Keep the job, with its result, until you
+                delete it with ``delete_split()``, at no charge, and read it
+                any time with ``get_split(job_id)``. False (default) deletes
+                it 7 days after it ends.
+            collection, folder_id: No longer used, with a FutureWarning:
+                they placed the document a PDF sent was kept as. To keep a
+                PDF, upload it with ``PageSearchClient.upload()`` and pass
+                its ``doc_id``; ``upload()`` takes a collection by ID, which
+                ``documents.get_collection_id(name)`` looks up.
 
         Returns:
             dict: The job: {'id', 'status', 'doc_id', 'configuration',
-            'created_at', 'updated_at'}. 'status' is "pending", "running",
+            'persist_results', 'created_at', 'updated_at'}; 'doc_id' is None
+            for a PDF sent. 'status' is "pending", "running",
             "completed" or "failed". Completed, it also has 'documents', in
             page order, each {'start_page', 'end_page', 'type'} (a type is
             None for a document none of the types fits) with its
@@ -138,59 +131,12 @@ class PageSplitClient:
             configuration["types"] = _types(types)
         if rules:
             configuration["rules"] = rules
-        if folder_id is not None:
-            if collection not in (None, COLLECTION):
-                raise PageIndexAPIError("Pass collection or folder_id, not both.")
-            collection = None
-        document = os.fspath(document)
+        _warn_job_keeps_no_file("split", collection, folder_id)
         deadline = time.monotonic() + timeout
-        if os.path.exists(document):
-            for last in (False, True):
-                job = self._send(
-                    document, collection, folder_id, configuration)
-                if "id" in job:
-                    _warn_job_file_stored_as(
-                        self.documents, document, job["doc_id"])
-                    return self._done(job, deadline, timeout) if wait else job
-                # The file is stored already, and its document still processing.
-                try:
-                    self.documents._wait_until_ready(
-                        job["doc_id"], deadline - time.monotonic())
-                    break
-                except PageIndexAPIError as exc:
-                    # It failed or was deleted meanwhile: the file is sent again.
-                    if last or not (
-                            exc.status_code == 404
-                            or self.documents.get_document(
-                                job["doc_id"]).get("status") == "failed"):
-                        raise
-            document = job["doc_id"]
-        elif document.lower().endswith(".pdf"):
-            raise FileNotFoundError(document)
-        try:
-            job = api.create_split(configuration, doc_id=document)
-        except PageIndexAPIError as exc:
-            if not wait or exc.status_code != 409:
-                raise
-            self.documents._wait_until_ready(document, deadline - time.monotonic())
-            job = api.create_split(configuration, doc_id=document)
+        create = partial(api.create_split, configuration,
+                         persist_results=persist_results)
+        job = _start_job(create, self.documents, os.fspath(document), wait, deadline)
         return self._done(job, deadline, timeout) if wait else job
-
-    def _send(self, file_path: str, collection: Optional[str],
-              folder_id: Optional[str], configuration: dict) -> dict:
-        def send():
-            return self.documents._api.create_split(
-                configuration, file_path=file_path,
-                collection_id=self._collection(collection),
-                folder_id=folder_id)
-
-        try:
-            return send()
-        except PageIndexAPIError as exc:
-            # The collection found earlier is gone: find or make it again.
-            if exc.status_code != 404 or not self._collections.pop(collection, None):
-                raise
-            return send()
 
     def _done(self, job: dict, deadline: float, timeout: float) -> dict:
         import requests
@@ -237,6 +183,19 @@ class PageSplitClient:
     def get_split(self, job_id: str) -> dict[str, Any]:
         """
         Get a split job, with its result once it is completed: the dict
-        ``split()`` returns.
+        ``split()`` returns. A job is deleted 7 days after it ends, unless it
+        persists its results: then this raises PageIndexAPIError (HTTP 404).
         """
         return self.documents._api.get_split(job_id=job_id)
+
+    def delete_split(self, job_id: str) -> dict[str, Any]:
+        """
+        Delete a split job that has ended, its result and a PDF sent with it,
+        before they are deleted on their own; a job that persists its results
+        goes only this way. One still pending or running raises
+        PageIndexAPIError (HTTP 409). A document it read stays.
+
+        Returns:
+            dict: {'id', 'deleted': True}.
+        """
+        return self.documents._api.delete_split(job_id)

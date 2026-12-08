@@ -60,7 +60,6 @@ class CloudAPI:
         metadata: Optional[Dict[str, Any]] = None,
         collection_id: Optional[str] = None,
         index: bool = True,
-        extract: Optional[Dict[str, Any]] = None,
         outline_structure: Optional[str] = None,
         tier: Optional[str] = None,
     ) -> Dict[str, Any]:
@@ -78,12 +77,6 @@ class CloudAPI:
             metadata (dict, optional): Your own JSON-serializable tags for the document;
                 returned in get_tree/get_ocr responses and list_documents entries. Defaults to None.
             collection_id (str, optional): Collection ID to store the document in, in place of a folder. Defaults to None.
-            extract (dict, optional): With ``index=False``, an extract job's
-                configuration, as ``create_extract()`` takes it: the job
-                starts on the document, and only its extraction is charged,
-                once it completes. A job that does not complete leaves the
-                document this upload made failed, with its name and file but
-                no pages, until you delete it.
             outline_structure (str, optional): The outline the default
                 pipeline builds, "flat" (the default) or "hierarchical".
             tier (str, optional): What finds its headings: "lite",
@@ -92,9 +85,7 @@ class CloudAPI:
         Returns:
             dict: {'doc_id': ...} — plus 'name', the stored document name
                 (a taken name gains a numeric suffix), when the server
-                returns it, and with ``extract`` 'extract_job_id'. A file
-                stored already whose pages are not ready starts no job:
-                {'doc_id', 'duplicate': True}.
+                returns it.
         """
         if mode not in (None, "flash"):
             raise PageIndexAPIError(
@@ -116,8 +107,6 @@ class CloudAPI:
             data['metadata'] = json.dumps(metadata)
         if collection_id is not None:
             data['collection_id'] = collection_id
-        if extract is not None:
-            data['extract'] = json.dumps(extract)
         for name, value in (("outline_structure", outline_structure), ("tier", tier)):
             if value is None:
                 continue
@@ -138,13 +127,6 @@ class CloudAPI:
                 timeout=UPLOAD_TIMEOUT
             )
 
-        if response.status_code == 409 and extract is not None:
-            try:
-                stored = response.json()["detail"]["doc_id"]
-            except (ValueError, KeyError, TypeError):
-                stored = None
-            if stored:
-                return {"doc_id": stored, "duplicate": True}
         if response.status_code != 200:
             raise PageIndexAPIError(
                 f"Failed to submit document: {response.text}",
@@ -995,34 +977,73 @@ class CloudAPI:
 
     # ---------- EXTRACT ----------
 
+    def _start_job(self, kind: str, configuration: Dict[str, Any],
+                   doc_id: Optional[str], file_path: Optional[str],
+                   persist_results: bool) -> Dict[str, Any]:
+        """Starts a job on doc_id, or on the PDF at file_path, sent with it."""
+        data: Dict[str, Any] = {"configuration": json.dumps(configuration)}
+        if persist_results:
+            data["persist_results"] = "true"
+        if file_path is None:
+            data["doc_id"] = doc_id
+            response = self._http.post(
+                f"{self.BASE_URL}/{kind}/",
+                headers=self._headers(),
+                data=data,
+                timeout=60
+            )
+        else:
+            with open(file_path, "rb") as f:
+                response = self._http.post(
+                    f"{self.BASE_URL}/{kind}/",
+                    headers=self._headers(),
+                    files={"file": (sanitize_filename(Path(file_path).name), f)},
+                    data=data,
+                    timeout=UPLOAD_TIMEOUT
+                )
+        if response.status_code != 202:
+            raise PageIndexAPIError(
+                f"Failed to start {kind} job: {response.text}",
+                status_code=response.status_code)
+        return response.json()
+
+    def _delete_job(self, kind: str, job_id: str) -> Dict[str, Any]:
+        response = self._http.delete(
+            f"{self.BASE_URL}/{kind}/{_enc(job_id)}/",
+            headers=self._headers(),
+            timeout=30
+        )
+        if response.status_code != 200:
+            raise PageIndexAPIError(
+                f"Failed to delete {kind} job: {response.text}",
+                status_code=response.status_code)
+        return response.json()
+
     def create_extract(
         self,
         configuration: Dict[str, Any],
-        doc_id: str,
+        doc_id: Optional[str] = None,
+        file_path: Optional[str] = None,
+        persist_results: bool = False,
     ) -> Dict[str, Any]:
         """
-        Start an extract job on an uploaded document.
+        Start an extract job on an uploaded document, or on a PDF sent with
+        it, read for the job only and deleted 48 hours after it ends. The job
+        is kept 7 days, or until deleted with persist_results.
 
         Args:
             configuration (dict): {"data_schema", "tier", "cite_sources",
                 "target_pages", "system_prompt"}.
-            doc_id (str): Document ID.
+            doc_id (str, optional): Document ID.
+            file_path (str, optional): A PDF's path, in place of doc_id.
+            persist_results (bool): Keep the job until it is deleted.
 
         Returns:
             dict: The job, pending: {"id", "status", "doc_id", "configuration",
-                "created_at", "updated_at"}
+                "persist_results", "created_at", "updated_at"}
         """
-        response = self._http.post(
-            f"{self.BASE_URL}/extract/",
-            headers=self._headers(),
-            data={"configuration": json.dumps(configuration), "doc_id": doc_id},
-            timeout=60
-        )
-        if response.status_code != 202:
-            raise PageIndexAPIError(
-                f"Failed to start extract job: {response.text}",
-                status_code=response.status_code)
-        return response.json()
+        return self._start_job("extract", configuration, doc_id, file_path,
+                               persist_results)
 
     def get_extract(self, job_id: str) -> Dict[str, Any]:
         """
@@ -1106,32 +1127,48 @@ class CloudAPI:
 
     def create_outline_job(
         self,
-        file_path: str,
+        file_path: Optional[str] = None,
         outline_structure: Optional[str] = None,
         tier: Optional[str] = None,
         cache: bool = True,
+        persist_results: bool = False,
+        doc_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Start an outline job on a PDF, kept until 48 hours after the job ends.
+        Start an outline job on a PDF, kept until 48 hours after the job ends,
+        or on an uploaded document (doc_id); the job is kept 7 days, or until
+        deleted with persist_results.
 
         Returns:
-            dict: The job: {"id", "status", "outline_structure", "tier",
-                "created_at", "updated_at"}, pending, or completed with the
-                outline of the same PDF made within 48 hours.
+            dict: The job: {"id", "status", "doc_id", "outline_structure",
+                "tier", "persist_results", "created_at", "updated_at"},
+                pending, or completed with the outline of the same PDF or
+                document made within 7 days.
         """
-        data = {name: value for name, value in
-                (("outline_structure", outline_structure), ("tier", tier))
-                if value is not None}
+        data: Dict[str, Any] = {name: value for name, value in
+                                (("outline_structure", outline_structure), ("tier", tier))
+                                if value is not None}
         if not cache:
             data["cache"] = "false"
-        with open(file_path, "rb") as f:
+        if persist_results:
+            data["persist_results"] = "true"
+        if file_path is None:
+            data["doc_id"] = doc_id
             response = self._http.post(
                 f"{self.BASE_URL}/outline/",
                 headers=self._headers(),
-                files={'file': (sanitize_filename(Path(file_path).name), f)},
                 data=data,
-                timeout=UPLOAD_TIMEOUT
+                timeout=60
             )
+        else:
+            with open(file_path, "rb") as f:
+                response = self._http.post(
+                    f"{self.BASE_URL}/outline/",
+                    headers=self._headers(),
+                    files={'file': (sanitize_filename(Path(file_path).name), f)},
+                    data=data,
+                    timeout=UPLOAD_TIMEOUT
+                )
         if response.status_code != 202:
             raise PageIndexAPIError(
                 f"Failed to start outline job: {response.text}",
@@ -1183,61 +1220,27 @@ class CloudAPI:
         configuration: Dict[str, Any],
         doc_id: Optional[str] = None,
         file_path: Optional[str] = None,
-        collection_id: Optional[str] = None,
-        folder_id: Optional[str] = None,
+        persist_results: bool = False,
     ) -> Dict[str, Any]:
         """
         Start a classify job on an uploaded document, or on a PDF sent with
-        it, which is kept as a document.
+        it, read for the job only and deleted 48 hours after it ends. The job
+        is kept 7 days, or until deleted with persist_results.
 
         Args:
             configuration (dict): {"types": [{"name", "description"}],
                 "granularity", "target_pages"}.
             doc_id (str, optional): Document ID.
             file_path (str, optional): A PDF's path, in place of doc_id.
-            collection_id (str, optional): The collection a PDF sent is kept in.
-            folder_id (str, optional): The folder a PDF sent is kept in.
+            persist_results (bool): Keep the job until it is deleted.
 
         Returns:
             dict: The job, pending: {"id", "status", "doc_id", "configuration",
-                "created_at", "updated_at"}. A PDF stored already whose
-                document is still processing: {"doc_id", "duplicate": True},
-                and no job.
+                "persist_results", "created_at", "updated_at"}; "doc_id" is
+                None for a PDF sent.
         """
-        data: Dict[str, Any] = {"configuration": json.dumps(configuration)}
-        if file_path is None:
-            data["doc_id"] = doc_id
-            response = self._http.post(
-                f"{self.BASE_URL}/classify/",
-                headers=self._headers(),
-                data=data,
-                timeout=60
-            )
-        else:
-            if collection_id is not None:
-                data["collection_id"] = collection_id
-            if folder_id is not None:
-                data["folder_id"] = folder_id
-            with open(file_path, "rb") as f:
-                response = self._http.post(
-                    f"{self.BASE_URL}/classify/",
-                    headers=self._headers(),
-                    files={"file": (sanitize_filename(Path(file_path).name), f)},
-                    data=data,
-                    timeout=UPLOAD_TIMEOUT
-                )
-            if response.status_code == 409:
-                try:
-                    stored = response.json()["detail"]["doc_id"]
-                except (ValueError, KeyError, TypeError):
-                    stored = None
-                if stored:
-                    return {"doc_id": stored, "duplicate": True}
-        if response.status_code != 202:
-            raise PageIndexAPIError(
-                f"Failed to start classify job: {response.text}",
-                status_code=response.status_code)
-        return response.json()
+        return self._start_job("classify", configuration, doc_id, file_path,
+                               persist_results)
 
     def get_classify(self, job_id: str) -> Dict[str, Any]:
         """
@@ -1260,6 +1263,16 @@ class CloudAPI:
                 status_code=response.status_code)
         return response.json()
 
+    def delete_classify(self, job_id: str) -> Dict[str, Any]:
+        """
+        Delete a classify job that has ended, its result and a PDF sent with
+        it.
+
+        Returns:
+            dict: {"id": ..., "deleted": True}
+        """
+        return self._delete_job("classify", job_id)
+
     # ---------- SPLIT ----------
 
     def create_split(
@@ -1267,61 +1280,27 @@ class CloudAPI:
         configuration: Dict[str, Any],
         doc_id: Optional[str] = None,
         file_path: Optional[str] = None,
-        collection_id: Optional[str] = None,
-        folder_id: Optional[str] = None,
+        persist_results: bool = False,
     ) -> Dict[str, Any]:
         """
         Start a split job on an uploaded document, or on a PDF sent with it,
-        which is kept as a document.
+        read for the job only and deleted 48 hours after it ends. The job is
+        kept 7 days, or until deleted with persist_results.
 
         Args:
             configuration (dict): {"types": [{"name", "description",
                 "identifier_key"}], "rules"}.
             doc_id (str, optional): Document ID.
             file_path (str, optional): A PDF's path, in place of doc_id.
-            collection_id (str, optional): The collection a PDF sent is kept in.
-            folder_id (str, optional): The folder a PDF sent is kept in.
+            persist_results (bool): Keep the job until it is deleted.
 
         Returns:
             dict: The job, pending: {"id", "status", "doc_id", "configuration",
-                "created_at", "updated_at"}. A PDF stored already whose
-                document is still processing: {"doc_id", "duplicate": True},
-                and no job.
+                "persist_results", "created_at", "updated_at"}; "doc_id" is
+                None for a PDF sent.
         """
-        data: Dict[str, Any] = {"configuration": json.dumps(configuration)}
-        if file_path is None:
-            data["doc_id"] = doc_id
-            response = self._http.post(
-                f"{self.BASE_URL}/split/",
-                headers=self._headers(),
-                data=data,
-                timeout=60
-            )
-        else:
-            if collection_id is not None:
-                data["collection_id"] = collection_id
-            if folder_id is not None:
-                data["folder_id"] = folder_id
-            with open(file_path, "rb") as f:
-                response = self._http.post(
-                    f"{self.BASE_URL}/split/",
-                    headers=self._headers(),
-                    files={"file": (sanitize_filename(Path(file_path).name), f)},
-                    data=data,
-                    timeout=UPLOAD_TIMEOUT
-                )
-            if response.status_code == 409:
-                try:
-                    stored = response.json()["detail"]["doc_id"]
-                except (ValueError, KeyError, TypeError):
-                    stored = None
-                if stored:
-                    return {"doc_id": stored, "duplicate": True}
-        if response.status_code != 202:
-            raise PageIndexAPIError(
-                f"Failed to start split job: {response.text}",
-                status_code=response.status_code)
-        return response.json()
+        return self._start_job("split", configuration, doc_id, file_path,
+                               persist_results)
 
     def get_split(self, job_id: str) -> Dict[str, Any]:
         """
@@ -1342,3 +1321,12 @@ class CloudAPI:
                 f"Failed to get split job: {response.text}",
                 status_code=response.status_code)
         return response.json()
+
+    def delete_split(self, job_id: str) -> Dict[str, Any]:
+        """
+        Delete a split job that has ended, its result and a PDF sent with it.
+
+        Returns:
+            dict: {"id": ..., "deleted": True}
+        """
+        return self._delete_job("split", job_id)

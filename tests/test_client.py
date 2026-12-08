@@ -2420,69 +2420,49 @@ def test_a_folder_or_collection_delete_sent_again_after_a_server_error_adds_up_i
         client.delete_collection("c/1")
 
 
-def test_a_file_stored_under_another_name_warns_at_the_call_that_sent_it(
-        extracting, classifying, splitting, sample_pdf):
-    answers = extracting[2]
-    started = 202, {"id": "job_1", "status": "pending", "doc_id": "pi-1"}
-    def to(method, path, kw):
-        if path == "/doc/":
-            return {"doc_id": "pi-1", "name": "sample_1.pdf",
-                    "extract_job_id": "ext_1"}
-        if path == "/doc/pi-1/metadata/":
-            return {"id": "pi-1", "name": "sample_1.pdf"}
-        return started if method == "POST" else started[1]
-    answers.to = to
-    calls = (
-        lambda: extracting[0].extract(
-            sample_pdf, {"type": "object"}, wait=False, collection=None),
-        lambda: classifying[0].classify(
-            sample_pdf, ["invoice"], wait=False, collection=None),
-        lambda: splitting[0].split(sample_pdf, wait=False, collection=None),
-    )
-
-    for call in calls:
-        with pytest.warns(UserWarning, match='stored as "sample_1.pdf"') as record:
-            call()
-        assert [w.filename for w in record
-                if "stored as" in str(w.message)] == [__file__]
-
-    # The job has started: a name that cannot be read costs the warning alone.
-    answers.to = lambda method, path, kw: (
-        started if method == "POST" else (502, {"detail": "Bad gateway"}))
-    for call in calls[1:]:
-        assert call()["id"] == "job_1"
-
-
-def test_a_job_keeps_its_file_in_the_folder_named(
+def test_a_pdf_sent_with_a_job_is_read_for_it_alone(
         extracting, classifying, splitting, sample_pdf):
     calls, answers = extracting[1], extracting[2]
-    started = 202, {"id": "job_1", "status": "pending", "doc_id": "pi-1"}
-    def to(method, path, kw):
-        if path == "/doc/":
-            return {"doc_id": "pi-1", "name": "sample.pdf",
-                    "extract_job_id": "ext_1"}
-        if path == "/doc/pi-1/metadata/":
-            return {"id": "pi-1", "name": "sample.pdf"}
-        return started if method == "POST" else started[1]
-    answers.to = to
+    answers.to = lambda method, path, kw: (
+        202, {"id": "job_1", "status": "pending", "doc_id": None})
     jobs = (
-        lambda **kw: extracting[0].extract(
-            sample_pdf, {"type": "object"}, wait=False, **kw),
-        lambda **kw: classifying[0].classify(
-            sample_pdf, ["invoice"], wait=False, **kw),
-        lambda **kw: splitting[0].split(sample_pdf, wait=False, **kw),
+        ("/extract/", lambda **kw: extracting[0].extract(
+            sample_pdf, {"type": "object"}, wait=False, **kw)),
+        ("/classify/", lambda **kw: classifying[0].classify(
+            sample_pdf, ["invoice"], wait=False, **kw)),
+        ("/split/", lambda **kw: splitting[0].split(sample_pdf, wait=False, **kw)),
     )
 
-    for job in jobs:
+    for path, job in jobs:
         del calls[:]
-        job(folder_id="f-1")
-        assert calls[0]["method"] == "POST" and "files" in calls[0]
-        assert calls[0]["data"]["folder_id"] == "f-1"
-        assert "collection_id" not in calls[0]["data"]
-        sent = len(calls)
-        with pytest.raises(PageIndexAPIError, match="not both"):
-            job(folder_id="f-1", collection="Mine")
-        assert len(calls) == sent
+        job()
+        job(persist_results=True)
+        # an earlier SDK's place for the document is warned about, and not sent
+        with pytest.warns(FutureWarning,
+                          match=r"no longer used.*PageSearchClient\.upload\(\)"
+                                r".*collection by ID.*get_collection_id\(name\)") as record:
+            job(collection="Mine", folder_id="f-1")
+        assert [w.filename for w in record
+                if w.category is FutureWarning] == [__file__]
+        assert [(c["method"], c["path"], c["files"]["file"][0]) for c in calls] == [
+            ("POST", path, "sample.pdf")] * 3
+        assert [set(c["data"]) for c in calls] == [
+            {"configuration"}, {"configuration", "persist_results"}, {"configuration"}]
+        assert calls[1]["data"]["persist_results"] == "true"
+
+
+def test_classify_and_split_jobs_are_deleted_by_id(classifying, splitting):
+    calls, answers = classifying[1], classifying[2]
+    answers.to = lambda method, path, kw: {"id": "job/1", "deleted": True}
+
+    assert classifying[0].delete_classify("job/1") == {"id": "job/1", "deleted": True}
+    assert splitting[0].delete_split("job/1") == {"id": "job/1", "deleted": True}
+    assert [(c["method"], c["path"]) for c in calls] == [
+        ("DELETE", "/classify/job%2F1/"), ("DELETE", "/split/job%2F1/")]
+    answers.to = lambda method, path, kw: (409, {"detail": "Split job job_1 is running"})
+    with pytest.raises(PageIndexAPIError, match="is running") as raised:
+        splitting[0].delete_split("job_1")
+    assert raised.value.status_code == 409
 
 
 def test_an_upload_that_names_its_outline_waits_for_it_too(serving, sample_pdf):
@@ -2660,6 +2640,37 @@ def test_an_outline_job_that_fails_raises_its_error(outlining, sample_pdf):
     assert calls[-1]["data"] == {}
     client.outline(sample_pdf, wait=False, cache=False)
     assert calls[-1]["data"] == {"cache": "false"}
+    client.outline(sample_pdf, wait=False, persist_results=True)
+    assert calls[-1]["data"] == {"persist_results": "true"}
+
+
+def test_outline_of_an_uploaded_document_waits_for_it_to_be_ready(outlining, monkeypatch):
+    client, calls, answers = outlining
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    not_ready = 409, {"detail": "The document's pages are not ready."}
+    pending = {"id": "otl_1", "status": "pending", "doc_id": "pi-1"}
+    done = {**pending, "status": "completed", "result": {"pages": 2, "outline": "p.1 Hello"}}
+    replies = iter([not_ready, {"status": "processing"}, {"status": "completed"},
+                    (202, pending), done])
+    answers.to = lambda method, path, kw: next(replies)
+
+    assert client.outline("pi-1", tier="pro") == done
+    assert [(c["method"], c["path"]) for c in calls] == [
+        ("POST", "/outline/"), ("GET", "/doc/pi-1/metadata/"),
+        ("GET", "/doc/pi-1/metadata/"), ("POST", "/outline/"),
+        ("GET", "/outline/otl_1/?format=text")]
+    assert "files" not in calls[0]
+    assert calls[0]["data"] == calls[3]["data"] == {"tier": "pro", "doc_id": "pi-1"}
+
+    # without wait the refusal stands; a PDF's path that is not there is no doc_id
+    del calls[:]
+    answers.to = lambda method, path, kw: not_ready
+    with pytest.raises(PageIndexAPIError, match="not ready") as raised:
+        client.outline("pi-1", wait=False)
+    assert raised.value.status_code == 409 and len(calls) == 1
+    with pytest.raises(FileNotFoundError):
+        client.outline("missing.pdf")
+    assert len(calls) == 1
 
 
 def test_an_outline_made_before_is_read_in_the_format_asked_for(outlining, sample_pdf):
@@ -2722,6 +2733,7 @@ def test_a_local_outline_is_lites_made_by_flash(sample_pdf, tmp_path, monkeypatc
         {"title": "Team", "page": 3}]}
     assert client.outline(memo)["result"]["outline"].startswith("p.1 ")
     for asked, said in (({"tier": "pro"}, "cloud-only"),
+                        ({"persist_results": True}, "persist_results is cloud-only"),
                         ({"outline_structure": "hierarchical"}, "flat outlines only"),
                         ({"format": "TEXT"}, 'format must be "json" or "text"')):
         with pytest.raises(PageIndexAPIError, match=said):
@@ -3021,187 +3033,29 @@ def test_the_earlier_parameter_names_still_work_and_warn(searching, sample_pdf):
     assert raised.value.status_code == 400
 
 
-def test_extract_uploads_a_file_with_its_job_and_waits_for_the_result(
+def test_extract_sends_a_file_with_its_job_and_waits_for_the_result(
         extracting, sample_pdf, monkeypatch):
     client, calls, answers = extracting
     monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
     done = {"id": "ext_1", "status": "completed", "extract_result": {"total": 5}}
     later = iter([{"id": "ext_1", "status": "pending"}, done])
-    def to(method, path, kw):
-        if path == "/collections/":
-            return {"collections": [{"id": "c-9", "name": "Page Extract"}], "total": 1}
-        if path == "/doc/":
-            return {"doc_id": "pi-1", "name": "sample.pdf", "extract_job_id": "ext_1"}
-        return next(later)
-    answers.to = to
+    answers.to = lambda method, path, kw: (
+        (202, {"id": "ext_1", "status": "pending", "doc_id": None})
+        if method == "POST" else next(later))
     schema = {"type": "object", "properties": {"total": {"type": "number"}}}
 
     job = client.extract(sample_pdf, schema, pages=(3, 9), cite_sources=True,
                          system_prompt="Totals in USD.")
 
     assert job == done
-    # one upload starts the job: no wait for the document, no second request
     assert [(c["method"], c["path"]) for c in calls] == [
-        ("GET", "/collections/"), ("POST", "/doc/"),
-        ("GET", "/extract/ext_1/"), ("GET", "/extract/ext_1/")]
-    assert calls[1]["files"]["file"][0] == "sample.pdf"
-    sent = calls[1]["data"]
-    assert json.loads(sent.pop("extract")) == {
+        ("POST", "/extract/"), ("GET", "/extract/ext_1/"), ("GET", "/extract/ext_1/")]
+    assert calls[0]["files"]["file"][0] == "sample.pdf"
+    sent = calls[0]["data"]
+    assert json.loads(sent.pop("configuration")) == {
         "data_schema": schema, "tier": "standard", "target_pages": "3-9",
         "cite_sources": True, "system_prompt": "Totals in USD."}
-    assert sent == {"algorithm": "none", "collection_id": "c-9"}
-
-
-@pytest.mark.parametrize("stored", [
-    (409, {"detail": {"message": "not ready", "doc_id": "pi-1"}}),  # stored already
-    {"doc_id": "pi-1", "name": "sample.pdf"},  # a server before extract on upload
-])
-def test_extract_starts_the_job_itself_when_the_upload_does_not(
-        extracting, sample_pdf, monkeypatch, stored):
-    client, calls, answers = extracting
-    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
-    states = iter(["processing", "completed"])
-    def to(method, path, kw):
-        if path == "/collections/":
-            return {"collections": [{"id": "c-9", "name": "Page Extract"}], "total": 1}
-        if path == "/doc/":
-            return stored
-        if path == "/doc/pi-1/metadata/":
-            return {"id": "pi-1", "status": next(states)}
-        return 202, {"id": "ext_1", "status": "pending"}
-    answers.to = to
-
-    assert client.extract(sample_pdf, {"type": "object"}, wait=False) == {
-        "id": "ext_1", "status": "pending"}
-    assert [(c["method"], c["path"]) for c in calls] == [
-        ("GET", "/collections/"), ("POST", "/doc/"), ("GET", "/doc/pi-1/metadata/"),
-        ("GET", "/doc/pi-1/metadata/"), ("POST", "/extract/")]
-    assert calls[-1]["data"]["doc_id"] == "pi-1"
-
-
-@pytest.mark.parametrize("stored, reads", [
-    ({"id": "pi-1", "status": "failed"}, 2),  # its job did not complete
-    ((404, {"detail": "Document not found."}), 1),  # deleted meanwhile
-])
-def test_extract_uploads_again_when_the_document_it_waited_for_fails(
-        extracting, sample_pdf, monkeypatch, stored, reads):
-    client, calls, answers = extracting
-    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
-    # stored by another job, still processing
-    uploads = iter([
-        (409, {"detail": {"message": "still processed", "doc_id": "pi-1"}}),
-        {"doc_id": "pi-2", "name": "sample.pdf", "extract_job_id": "ext_1"}])
-    def to(method, path, kw):
-        if path == "/collections/":
-            return {"collections": [{"id": "c-9", "name": "Page Extract"}], "total": 1}
-        if path == "/doc/":
-            return next(uploads)
-        if path == "/doc/pi-1/metadata/":
-            return stored
-        return {"id": "ext_1", "status": "pending"}
-    answers.to = to
-
-    assert client.extract(sample_pdf, {"type": "object"}, wait=False) == {
-        "id": "ext_1", "status": "pending"}
-    assert [(c["method"], c["path"]) for c in calls] == [
-        ("GET", "/collections/"), ("POST", "/doc/"),
-        *[("GET", "/doc/pi-1/metadata/")] * reads,
-        ("POST", "/doc/"), ("GET", "/extract/ext_1/")]
-
-
-def test_extract_raises_when_the_document_it_waited_for_fails_again(
-        extracting, sample_pdf, monkeypatch):
-    client, calls, answers = extracting
-    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
-    def to(method, path, kw):
-        if path == "/collections/":
-            return {"collections": [{"id": "c-9", "name": "Page Extract"}], "total": 1}
-        if path == "/doc/":
-            return 409, {"detail": {"message": "still processed", "doc_id": "pi-1"}}
-        return {"id": "pi-1", "status": "failed"}
-    answers.to = to
-
-    with pytest.raises(PageIndexAPIError, match="failed"):
-        client.extract(sample_pdf, {"type": "object"})
-    assert [c["path"] for c in calls].count("/doc/") == 2  # one upload again
-
-
-def test_extract_raises_a_conflict_that_names_no_document(extracting, sample_pdf):
-    client, calls, answers = extracting
-    answers.to = lambda method, path, kw: (
-        {"collections": [{"id": "c-9", "name": "Page Extract"}], "total": 1}
-        if path == "/collections/" else (409, {"detail": "Name taken."}))
-
-    with pytest.raises(PageIndexAPIError, match="Name taken") as raised:
-        client.extract(sample_pdf, {"type": "object"})
-    assert raised.value.status_code == 409
-
-
-def test_extract_stores_a_file_in_the_collection_named(extracting, sample_pdf):
-    client, calls, answers = extracting
-    stored = [{"id": "c-1", "name": "Invoices"}]
-    def to(method, path, kw):
-        if path == "/collections/":
-            return {"collections": stored, "total": len(stored)}
-        if path == "/collection/":
-            if kw["json"]["name"] == "Invöices":  # the same name to the cloud's collation
-                return 409, {"detail": "A collection with this name already exists."}
-            stored.append({"id": "c-new", "name": kw["json"]["name"]})
-            return {"collection": stored[-1]}
-        if path == "/doc/":
-            return {"doc_id": "pi-1", "name": "sample.pdf"}
-        if path == "/doc/pi-1/metadata/":
-            return {"id": "pi-1", "status": "completed"}
-        return 202, {"id": "ext_1", "status": "pending"}
-    answers.to = to
-    def stored_in(**where):
-        del calls[:]
-        client.extract(sample_pdf, {"type": "object"}, wait=False, **where)
-        return [c["data"].get("collection_id") for c in calls if c["path"] == "/doc/"]
-
-    # the default collection is made on first use, and found after
-    assert stored_in() == ["c-new"]
-    assert [c["path"] for c in calls].count("/collection/") == 1
-    assert stored_in() == ["c-new"]
-    assert not any(c["path"].startswith("/collection") for c in calls)
-    # a name or an ID of one of yours; None is no collection
-    assert stored_in(collection="Invoices") == ["c-1"]
-    assert stored_in(collection="c-1") == ["c-1"]
-    assert stored_in(collection=None) == [None]
-    # names match in any case, as the cloud keeps them unique
-    assert stored_in(collection=" invoices ") == ["c-1"]
-    # one the cloud says exists but none matches: raise, never upload outside
-    with pytest.raises(PageIndexAPIError, match="exact name") as raised:
-        stored_in(collection="Invöices")
-    assert raised.value.status_code == 409
-    assert not any(c["path"] == "/doc/" for c in calls)
-
-
-def test_extract_finds_its_collection_again_when_the_one_it_knew_is_gone(
-        extracting, sample_pdf):
-    client, calls, answers = extracting
-    stored = [{"id": "c-old", "name": "Page Extract"}]
-    def to(method, path, kw):
-        if path == "/collections/":
-            return {"collections": stored, "total": 1}
-        if path == "/doc/":
-            if kw["data"].get("collection_id") != stored[0]["id"]:
-                return 404, {"detail": "Collection not found."}
-            return {"doc_id": "pi-1", "name": "sample.pdf"}
-        if path == "/doc/pi-1/metadata/":
-            return {"id": "pi-1", "status": "completed"}
-        return 202, {"id": "ext_1", "status": "pending"}
-    answers.to = to
-    client.extract(sample_pdf, {"type": "object"}, wait=False)
-    stored[0] = {"id": "c-new", "name": "Page Extract"}
-
-    client.extract(sample_pdf, {"type": "object"}, wait=False)
-
-    assert [c["data"]["collection_id"] for c in calls if c["path"] == "/doc/"] == [
-        "c-old", "c-old", "c-new"]
-    with pytest.raises(PageIndexAPIError, match="Collection not found") as raised:
-        client.extract(sample_pdf, {"type": "object"}, collection=None)
-    assert raised.value.status_code == 404
+    assert sent == {}
 
 
 def test_extract_from_an_uploaded_document(extracting):
@@ -3339,52 +3193,22 @@ def test_classify_sends_a_file_with_its_job_and_waits_for_the_result(
     done = {"id": "cls_1", "status": "completed", "pages": [
         {"page": 3, "type": "invoice", "confidence": 0.9}]}
     later = iter([{"id": "cls_1", "status": "running"}, done])
-    def to(method, path, kw):
-        if path == "/collections/":
-            return {"collections": [{"id": "c-9", "name": "Page Classify"}], "total": 1}
-        if path == "/classify/":
-            return 202, {"id": "cls_1", "status": "pending", "doc_id": "pi-1"}
-        if path == "/doc/pi-1/metadata/":
-            return {"id": "pi-1", "name": "sample.pdf"}
-        return next(later)
-    answers.to = to
+    answers.to = lambda method, path, kw: (
+        (202, {"id": "cls_1", "status": "pending", "doc_id": None})
+        if method == "POST" else next(later))
 
     job = client.classify(sample_pdf, {"invoice": "A bill", "receipt": None},
                           granularity="page", pages=(3, 9))
 
     assert job == done
     assert [(c["method"], c["path"]) for c in calls] == [
-        ("GET", "/collections/"), ("POST", "/classify/"),
-        ("GET", "/doc/pi-1/metadata/"),
-        ("GET", "/classify/cls_1/"), ("GET", "/classify/cls_1/")]
-    assert calls[1]["files"]["file"][0] == "sample.pdf"
-    sent = calls[1]["data"]
+        ("POST", "/classify/"), ("GET", "/classify/cls_1/"), ("GET", "/classify/cls_1/")]
+    assert calls[0]["files"]["file"][0] == "sample.pdf"
+    sent = calls[0]["data"]
     assert json.loads(sent.pop("configuration")) == {
         "types": [{"name": "invoice", "description": "A bill"}, {"name": "receipt"}],
         "granularity": "page", "target_pages": "3-9"}
-    assert sent == {"collection_id": "c-9"}
-
-
-def test_classify_waits_for_a_file_stored_already_and_classifies_its_document(
-        classifying, sample_pdf):
-    client, calls, answers = classifying
-    states = iter(["processing", "completed"])
-    def to(method, path, kw):
-        if path == "/collections/":
-            return {"collections": [{"id": "c-9", "name": "Page Classify"}], "total": 1}
-        if path == "/classify/" and "files" in kw:
-            return 409, {"detail": {"message": "not ready", "doc_id": "pi-1"}}
-        if path == "/doc/pi-1/metadata/":
-            return {"id": "pi-1", "status": next(states)}
-        return 202, {"id": "cls_1", "status": "pending", "doc_id": "pi-1"}
-    answers.to = to
-
-    assert client.classify(sample_pdf, ["invoice"], wait=False) == {
-        "id": "cls_1", "status": "pending", "doc_id": "pi-1"}
-    assert [(c["method"], c["path"]) for c in calls][-1] == ("POST", "/classify/")
-    assert calls[-1]["data"]["doc_id"] == "pi-1"
-    assert json.loads(calls[-1]["data"]["configuration"]) == {
-        "types": [{"name": "invoice"}], "granularity": "document"}
+    assert sent == {}
 
 
 def test_classify_raises_when_the_job_fails(classifying):
@@ -3480,51 +3304,22 @@ def test_split_sends_a_file_with_its_job_and_waits_for_the_result(
          "identifier": "ABC Partners LP"},
         {"start_page": 2, "end_page": 2, "type": None}]}
     later = iter([{"id": "spl_1", "status": "running"}, done])
-    def to(method, path, kw):
-        if path == "/collections/":
-            return {"collections": [{"id": "c-9", "name": "Page Split"}], "total": 1}
-        if path == "/split/":
-            return 202, {"id": "spl_1", "status": "pending", "doc_id": "pi-1"}
-        if path == "/doc/pi-1/metadata/":
-            return {"id": "pi-1", "name": "sample.pdf"}
-        return next(later)
-    answers.to = to
+    answers.to = lambda method, path, kw: (
+        (202, {"id": "spl_1", "status": "pending", "doc_id": None})
+        if method == "POST" else next(later))
     k1 = {"name": "Schedule K-1", "identifier_key": "the partner the K-1 is for"}
 
     job = client.split(sample_pdf, [k1, "Form 1040"], rules="One return a taxpayer.")
 
     assert job == done
     assert [(c["method"], c["path"]) for c in calls] == [
-        ("GET", "/collections/"), ("POST", "/split/"),
-        ("GET", "/doc/pi-1/metadata/"),
-        ("GET", "/split/spl_1/"), ("GET", "/split/spl_1/")]
-    assert calls[1]["files"]["file"][0] == "sample.pdf"
-    sent = calls[1]["data"]
+        ("POST", "/split/"), ("GET", "/split/spl_1/"), ("GET", "/split/spl_1/")]
+    assert calls[0]["files"]["file"][0] == "sample.pdf"
+    sent = calls[0]["data"]
     configuration = json.loads(sent.pop("configuration"))
     assert configuration == {
         "types": [k1, {"name": "Form 1040"}], "rules": "One return a taxpayer."}
-    assert sent == {"collection_id": "c-9"}
-
-
-def test_split_waits_for_a_file_stored_already_and_splits_its_document(
-        splitting, sample_pdf):
-    client, calls, answers = splitting
-    states = iter(["processing", "completed"])
-    def to(method, path, kw):
-        if path == "/collections/":
-            return {"collections": [{"id": "c-9", "name": "Page Split"}], "total": 1}
-        if path == "/split/" and "files" in kw:
-            return 409, {"detail": {"message": "not ready", "doc_id": "pi-1"}}
-        if path == "/doc/pi-1/metadata/":
-            return {"id": "pi-1", "status": next(states)}
-        return 202, {"id": "spl_1", "status": "pending", "doc_id": "pi-1"}
-    answers.to = to
-
-    assert client.split(sample_pdf, wait=False) == {
-        "id": "spl_1", "status": "pending", "doc_id": "pi-1"}
-    assert [(c["method"], c["path"]) for c in calls][-1] == ("POST", "/split/")
-    assert calls[-1]["data"]["doc_id"] == "pi-1"
-    assert json.loads(calls[-1]["data"]["configuration"]) == {}
+    assert sent == {}
 
 
 def test_split_raises_when_the_job_fails(splitting):
@@ -5230,9 +5025,10 @@ def _uploads_at(monkeypatch, url, connect, read):
 
 @pytest.mark.parametrize("upload", [
     lambda c, pdf: c.submit_document(pdf),
-    lambda c, pdf: PageClassifyClient(client=c).classify(pdf, ["invoice"], wait=False, collection=None),
-    lambda c, pdf: PageSplitClient(client=c).split(pdf, wait=False, collection=None)],
-    ids=["document", "classify", "split"])
+    lambda c, pdf: PageExtractClient(client=c).extract(pdf, {"type": "object"}, wait=False),
+    lambda c, pdf: PageClassifyClient(client=c).classify(pdf, ["invoice"], wait=False),
+    lambda c, pdf: PageSplitClient(client=c).split(pdf, wait=False)],
+    ids=["document", "extract", "classify", "split"])
 def test_an_upload_the_server_does_not_answer_times_out_and_is_sent_once(monkeypatch, sample_pdf, upload):
     """A file upload waits a bounded time for its answer, as every other request does, and the POST is
     not sent again."""
