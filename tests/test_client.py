@@ -2771,8 +2771,9 @@ def test_an_outline_client_works_through_one_client_or_key(monkeypatch):
                   {"client": PageIndexClient(), "mode": "cloud"}):
         with pytest.raises(PageIndexAPIError, match="disagrees"):
             PageOutlineClient(**given)
-    with pytest.raises(PageIndexAPIError, match="mode must be"):
-        PageOutlineClient(mode="Local")
+    assert PageOutlineClient(mode=" Local")._api is None
+    with pytest.raises(PageIndexAPIError, match='"mode" must be'):
+        PageOutlineClient(mode="Lokal")
 
 
 def test_a_tuple_of_pages_is_a_range_of_two(served):

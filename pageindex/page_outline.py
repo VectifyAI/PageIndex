@@ -5,7 +5,7 @@ import time
 from functools import partial
 from typing import Any, Literal, Optional, Union
 
-from .client import _NO_KEY, PageIndexClient, _env_key, _start_job
+from .client import _NO_KEY, PageIndexClient, _declared_mode, _env_key, _start_job
 from .errors import PageIndexAPIError
 
 
@@ -45,8 +45,7 @@ class PageOutlineClient:
         from .cloud_api import CloudAPI
         if client is not None and api_key is not None:
             raise PageIndexAPIError("PageOutlineClient takes api_key or client, not both.")
-        if mode not in (None, "cloud", "local"):
-            raise PageIndexAPIError(f'mode must be "cloud" or "local", not {mode!r}.')
+        mode = _declared_mode(mode, "PageOutlineClient")
         if client is None and (mode != "local" or api_key is not None):
             key = api_key if api_key is not None else _env_key()
             if not key:
