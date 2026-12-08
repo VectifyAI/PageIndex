@@ -5,7 +5,7 @@ import time
 from functools import partial
 from typing import Any, Literal, Optional, Union
 
-from .client import _NO_KEY, PageIndexClient, _declared_mode, _env_key, _start_job
+from .client import _NO_KEY, PageIndexClient, _declared_mode, _env_key, _known_format, _start_job
 from .errors import PageIndexAPIError
 
 
@@ -228,13 +228,6 @@ class PageOutlineClient:
             dict: {'id', 'deleted': True}.
         """
         return self._cloud("delete_outline").delete_outline_job(job_id)
-
-
-def _known_format(format: str) -> str:
-    if format not in ("json", "text"):
-        raise PageIndexAPIError(
-            f'format must be "json" or "text", not {format!r}.')
-    return format
 
 
 def _local_outline(pdf: str, tier: Optional[str],

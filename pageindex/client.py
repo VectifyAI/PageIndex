@@ -1214,6 +1214,7 @@ class PageIndexClient:
         outline_structure: Optional[Literal["flat", "hierarchical"]] = None,
         wait: bool = True, timeout: float = 1800.0,
         tier: Optional[Literal["lite", "standard", "pro"]] = None,
+        format: Literal["json", "text"] = "text",
     ) -> dict[str, Any]:
         """
         Build a cloud document's outline; ``get_outline()`` and ``get_tree()``
@@ -1249,6 +1250,8 @@ class PageIndexClient:
                 per 1,000 pages; "standard", a model reading each page, at $1
                 flat and $2 hierarchical; "pro", our most accurate model, at
                 $3 flat and $5 hierarchical.
+            format (str): With ``wait``, the outline's format, as in
+                ``get_outline()``: "text" (the default) or "json".
 
         Returns:
             dict: With ``wait``, the outline as ``wait_outline()`` gives it;
@@ -1259,12 +1262,13 @@ class PageIndexClient:
         api = self._require_cloud(
             "build_outline is cloud-only — a local document is indexed when "
             "it is submitted.")
+        _known_format(format)
         built = api.build_outline(doc_id, outline_structure, tier)
         if not wait:
             return built
         read = self._wait_for_outline(
             doc_id, outline_structure, timeout, built["index_status"],
-            tier=tier or ("standard" if outline_structure else None))
+            tier=tier or ("standard" if outline_structure else None), format=format)
         if "usage" in built:
             read["usage"] = built["usage"]
         return read
@@ -1279,7 +1283,7 @@ class PageIndexClient:
         return self.build_outline(doc_id, wait=wait, timeout=timeout)
 
     def get_outline(
-        self, doc_id: str, format: Literal["json", "text"] = "json",
+        self, doc_id: str, format: Literal["json", "text"] = "text",
         outline_structure: Optional[Literal["flat", "hierarchical"]] = None,
     ) -> dict[str, Any]:
         """
@@ -1288,12 +1292,12 @@ class PageIndexClient:
 
         Args:
             doc_id (str): Document ID.
-            format (str): "json" (the default) gives the headings as a list.
-                "text" gives them as lines of text, about half the tokens,
-                to give an LLM: a flat outline a line a page, as
-                "p.5 Our Markets|Data Center", any other a line a heading,
-                four spaces of indent a level below 1 and its page after it,
-                as "Our Company p.4". 'outline' is then that text.
+            format (str): "text" (the default) gives the headings as lines
+                of text, about half the tokens of the list, to give an LLM:
+                a flat outline a line a page, as "p.5 Our Markets|Data
+                Center", any other a line a heading, four spaces of indent a
+                level below 1 and its page after it, as "Our Company p.4".
+                "json" gives them as a list.
             outline_structure (str, optional): The outline to give, in place
                 of the document's own: "flat" lists the headings at one
                 level, a hierarchical outline serving as the flat one;
@@ -1304,9 +1308,9 @@ class PageIndexClient:
         Returns:
             dict: {'doc_id', 'status', 'index_status', 'outline_structure',
             'tier', 'result', ...}. 'result' is {'pages', 'outline'}: the
-            page count and the headings, each {'title', 'level', 'page'},
-            without 'level' when 'outline_structure' is "flat", or with
-            format="text" one string. 'outline_structure' is "flat",
+            page count and the headings, one string, or with format="json"
+            a list, each {'title', 'level', 'page'}, without 'level' when
+            'outline_structure' is "flat". 'outline_structure' is "flat",
             "hierarchical", or None for a cloud tree that is no outline;
             a local document's is "hierarchical". 'tier' is "lite",
             "standard" or "pro", or None for a tree that is no outline and
@@ -1315,9 +1319,7 @@ class PageIndexClient:
             "processing". A document that has no outline raises
             PageIndexAPIError: ``build_outline()`` builds it.
         """
-        if format not in ("json", "text"):
-            raise PageIndexAPIError(
-                f'format must be "json" or "text", not {format!r}.')
+        _known_format(format)
         if outline_structure not in (None, "flat", "hierarchical"):
             raise PageIndexAPIError(
                 'outline_structure must be "flat" or "hierarchical", not '
@@ -1347,10 +1349,11 @@ class PageIndexClient:
         self, doc_id: str, timeout: float = 1800.0,
         outline_structure: Optional[Literal["flat", "hierarchical"]] = None,
         tier: Optional[Literal["lite", "standard", "pro"]] = None,
+        format: Literal["json", "text"] = "text",
     ) -> dict[str, Any]:
         """
         Wait until a cloud document's outline is built, and return it as
-        ``get_outline()`` does. Raises PageIndexAPIError if it could not be
+        ``get_outline()`` does, in ``format``. Raises PageIndexAPIError if it could not be
         built, if the document has no outline and none is being built, or if
         it is not done within ``timeout`` seconds (it goes on in the cloud).
         A document whose new outline could not be built keeps the one it had:
@@ -1361,21 +1364,23 @@ class PageIndexClient:
         self._require_cloud(
             "wait_outline is cloud-only — a local document's outline is "
             "ready once it is submitted: get_outline() returns it.")
-        read = self.get_outline(doc_id)
+        read = self.get_outline(doc_id, format)
         return self._wait_for_outline(
             doc_id, outline_structure, timeout, read["index_status"],
-            tier=tier or ("standard" if outline_structure else None), read=read)
+            tier=tier or ("standard" if outline_structure else None), read=read,
+            format=format)
 
     def _wait_for_outline(self, doc_id: str, outline_structure: Optional[str],
                           timeout: float,
                           index_status: Optional[str] = None,
                           deadline: Optional[float] = None,
                           tier: Optional[str] = None,
-                          read: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+                          read: Optional[dict[str, Any]] = None,
+                          format: str = "json") -> dict[str, Any]:
         import requests
         api = self._require_cloud("An outline is cloud-only.")
         if index_status is None:
-            read = api.get_outline(doc_id)
+            read = api.get_outline(doc_id, format)
             index_status = read["index_status"]
         if deadline is None:
             deadline = time.monotonic() + timeout
@@ -1389,7 +1394,7 @@ class PageIndexClient:
                     "get_outline(doc_id)['index_status'].")
             time.sleep(2)
             try:
-                read = api.get_outline(doc_id)
+                read = api.get_outline(doc_id, format)
                 poll_failures = 0
             except (PageIndexAPIError, requests.RequestException) as exc:
                 status = getattr(exc, "status_code", None)
@@ -1408,7 +1413,7 @@ class PageIndexClient:
             raise PageIndexAPIError(
                 f"The outline could not be built (doc_id: {doc_id}, "
                 f"index_status: {index_status}).")
-        read = read or api.get_outline(doc_id)
+        read = read or api.get_outline(doc_id, format)
         if outline_structure or tier:
             tiers = ("lite", "standard", "pro")
             built_tier = read.get("tier")
@@ -3756,6 +3761,13 @@ class _PageEntry(dict):
 
     def __contains__(self, key: Any) -> bool:
         return dict.__contains__(self, key) or self._now(key) is not None
+
+
+def _known_format(format: str) -> str:
+    if format not in ("json", "text"):
+        raise PageIndexAPIError(
+            f'format must be "json" or "text", not {format!r}.')
+    return format
 
 
 def _warn_stored_as(file_path: str, stored: Optional[str], stacklevel: int) -> None:

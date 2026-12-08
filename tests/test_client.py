@@ -2212,7 +2212,14 @@ def test_build_outline_builds_the_outline_of_a_document_stored_without_one(servi
     assert client.build_outline("pi/1") == read
     assert (calls[0]["method"], calls[0]["path"]) == ("POST", "/doc/pi%2F1/index")
     assert calls[0]["json"] is None
-    assert [c["path"] for c in calls[1:]] == ["/doc/pi%2F1/?type=outline"] * 2
+    assert [c["path"] for c in calls[1:]] == ["/doc/pi%2F1/?type=outline&format=text"] * 2
+    serve(dict(queued), dict(read))
+    client.build_outline("pi/1", format="json")
+    assert calls[1]["path"] == "/doc/pi%2F1/?type=outline"
+    serve()
+    with pytest.raises(PageIndexAPIError, match='format must be "json" or "text"'):
+        client.build_outline("pi/1", format="md")
+    assert calls == []
 
     serve(dict(queued))
     assert client.build_outline("pi/1", wait=False)["index_status"] == "queued"
@@ -2273,11 +2280,11 @@ def test_get_outline_returns_the_headings_under_result(serving):
             "result": {"pages": 2, "outline": [{"title": "Intro", "page": 1}]}}
 
     serve(dict(read))
-    assert client.get_outline("pi/1") == read
+    assert client.get_outline("pi/1", format="json") == read
     assert (calls[0]["method"], calls[0]["path"]) == ("GET", "/doc/pi%2F1/?type=outline")
     text = {**read, "result": {"pages": 2, "outline": "p.1 Intro"}}
     serve(dict(text))
-    assert client.get_outline("pi/1", format="text") == text
+    assert client.get_outline("pi/1") == text
     assert calls[0]["path"] == "/doc/pi%2F1/?type=outline&format=text"
 
     serve({"doc_id": "pi/1", "index_status": "processing", "result": None})
@@ -2335,7 +2342,10 @@ def test_wait_outline_waits_for_an_outline_being_built(serving):
     serve({"index_status": "queued"}, {"index_status": "processing"}, dict(built))
     assert client.wait_outline("pi/1") == built
     assert [(c["method"], c["path"]) for c in calls] == [
-        ("GET", "/doc/pi%2F1/?type=outline")] * 3
+        ("GET", "/doc/pi%2F1/?type=outline&format=text")] * 3
+    serve({"index_status": "queued"}, dict(built))
+    client.wait_outline("pi/1", format="json")
+    assert [c["path"] for c in calls] == ["/doc/pi%2F1/?type=outline"] * 2
 
     serve({"index_status": "skipped"})
     with pytest.raises(PageIndexAPIError, match="has no outline"):
@@ -2521,13 +2531,13 @@ def test_outlines_are_built_in_the_cloud(local_client, sample_pdf):
 
 
 def test_a_local_documents_outline_is_its_trees_headings(local_client, indexed_doc):
-    read = local_client.get_outline(indexed_doc)
+    read = local_client.get_outline(indexed_doc, "json")
 
     assert (read["outline_structure"], read["tier"]) == ("hierarchical", None)
     assert read["result"] == {"pages": 2, "outline": [
         {"title": "Root Section", "level": 1, "page": 1},
         {"title": "Child Section", "level": 2, "page": 2}]}
-    assert local_client.get_outline(indexed_doc, "text")["result"]["outline"] == (
+    assert local_client.get_outline(indexed_doc)["result"]["outline"] == (
         "Root Section p.1\n    Child Section p.2")
     flat = local_client.get_outline(indexed_doc, "text", outline_structure="flat")
     assert flat["outline_structure"] == "flat"
@@ -2555,7 +2565,7 @@ def test_a_hierarchical_outline_serves_as_the_flat_one(serving):
     assert flat["outline_structure"] == "flat"
     assert flat["result"]["outline"] == "p.1 Our Company|Data Center"
     serve(json.loads(json.dumps(read)))
-    assert client.get_outline("pi-1", outline_structure="hierarchical") == read
+    assert client.get_outline("pi-1", "json", outline_structure="hierarchical") == read
     serve({**read, "outline_structure": "flat"})
     with pytest.raises(PageIndexAPIError,
                        match=r'build_outline\(doc_id, "hierarchical"\)'):
