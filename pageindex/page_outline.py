@@ -5,7 +5,7 @@ import time
 from functools import partial
 from typing import Any, Literal, Optional, Union
 
-from .client import PageIndexClient, _env_key, _start_job
+from .client import _NO_KEY, PageIndexClient, _env_key, _start_job
 from .errors import PageIndexAPIError
 
 
@@ -18,7 +18,7 @@ class PageOutlineClient:
         job = client.outline("report.pdf", tier="pro")
         print(job["result"]["outline"])
 
-        PageOutlineClient().outline("report.pdf")   # no key set: Flash, locally
+        PageOutlineClient(mode="local").outline("report.pdf")   # Flash, on this machine
 
     In the cloud a job makes the outline: the PDF is deleted 48 hours after
     the job ends, and the job, with its outline, 7 days after, or kept until
@@ -30,23 +30,37 @@ class PageOutlineClient:
         api_key (str, optional): Your PageIndex API key, for the cloud.
             Defaults to the PAGEINDEX_API_KEY environment variable, as Page
             Search's, Page Extract's, Page Classify's and Page Split's
-            clients do; with no key there, the client works locally.
+            clients do; with no key there, raises PageIndexAPIError.
         client (PageIndexClient, optional): A ``PageIndexClient`` to work
             through, in place of ``api_key``: a cloud one for the cloud, a
-            local one (``PageIndexClient()``) for local mode with a key set.
+            local one (``PageIndexClient()``) for local mode.
+        mode (str, optional): "local" makes outlines on this machine and
+            reads no key from the environment; "cloud" needs a key. Must
+            agree with ``api_key`` and ``client``.
     """
 
     def __init__(self, api_key: Optional[str] = None, *,
-                 client: Optional[PageIndexClient] = None):
+                 client: Optional[PageIndexClient] = None,
+                 mode: Optional[Literal["cloud", "local"]] = None):
         from .cloud_api import CloudAPI
         if client is not None and api_key is not None:
             raise PageIndexAPIError("PageOutlineClient takes api_key or client, not both.")
-        if client is None:
+        if mode not in (None, "cloud", "local"):
+            raise PageIndexAPIError(f'mode must be "cloud" or "local", not {mode!r}.')
+        if client is None and (mode != "local" or api_key is not None):
             key = api_key if api_key is not None else _env_key()
-            if key is not None:
-                client = PageIndexClient(key)
+            if not key:
+                raise PageIndexAPIError(
+                    _NO_KEY.format("PageOutlineClient") + ' Or pass mode="local" '
+                    "to outline with Flash on this machine, free.")
+            client = PageIndexClient(key)
         self._api = (client._api if client is not None
                      and isinstance(client._api, CloudAPI) else None)
+        if mode is not None and (mode == "local") != (self._api is None):
+            raise PageIndexAPIError(
+                f'mode="{mode}" disagrees with the '
+                f'{"client" if api_key is None else "api_key"} given, which is '
+                f'{"local" if self._api is None else "cloud"}. Drop one of them.')
         self._documents = client if self._api is not None else None
 
     def outline(
