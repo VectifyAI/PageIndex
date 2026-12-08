@@ -30,9 +30,7 @@
 <details open>
 <summary><h2>Updates</h2></summary>
 
-- [Nov '26] [**Page Split API**](https://pageindex.ai/split): cut a PDF that bundles several documents, such as a scanned stack or a tax return with its schedules, into those documents, each with its pages and type. *#1 on PoliTax-Split*.
-- [Nov '26] [**Page Outline API**](https://pageindex.ai/outline): every heading of a document with the page it starts on, as a flat list or nested by level.
-- [Nov '26] [**Page Classify API**](https://pageindex.ai/classify): the type of a document, or of each of its pages, among the types you name. Scans included.
+- [Dec '26] [**Page Split API**](https://pageindex.ai/split) splits a bundled PDF into separate documents (*#1 on PoliTax-Split*); [**Page Outline API**](https://pageindex.ai/outline) builds a document's outline; and [**Page Classify API**](https://pageindex.ai/classify) classifies a document or each of its pages.
 - [Nov '26] 🔥 [**PageIndex Agent**](https://pageindex.ai/blog/pageindex-agent): vectorless, OCR-free, multimodal RAG for complex documents, with line-level citations for every answer.
 - [Nov '26] 🔥 [**Page Extract API**](https://pageindex.ai/blog/page-extract-api): describe the fields you want in a JSON Schema and get them back from any PDF. *#1 on ExtractBench*, and its standard tier beats every other method at $0.03 a page.
 - [Nov '26] [**Do We Still Need OCR?**](https://pageindex.ai/blog/do-we-need-ocr): we removed OCR from every PageIndex product. Reading the original pages raised accuracy and lowered cost.
