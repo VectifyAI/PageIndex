@@ -187,7 +187,7 @@ class CloudAPI:
                 status_code=response.status_code)
         return response.json()
 
-    def get_page_image(self, doc_id: str, page: int) -> str:
+    def page_image_url(self, doc_id: str, page: int) -> str:
         """Presigned URL for a rendered page image.
 
         Args:
@@ -226,7 +226,7 @@ class CloudAPI:
         """
         if box is None:
             # a presigned URL: the API key stays off it
-            response = self._http.get(self.get_page_image(doc_id, page), timeout=60)
+            response = self._http.get(self.page_image_url(doc_id, page), timeout=60)
         else:
             response = self._http.get(
                 f"{self.BASE_URL}/doc/s3/{_enc(doc_id)}/images/region",

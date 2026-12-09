@@ -818,7 +818,7 @@ def test_local_paths_and_images(local_client, indexed_doc):
     assert local_client.get_document_path(indexed_doc) == "sample.pdf"
     for call in (lambda: local_client.get_folder_path("f-1"),
                  lambda: local_client.get_folder_id("Research"),
-                 lambda: local_client.get_page_image(indexed_doc, 1),
+                 lambda: local_client.page_image_url(indexed_doc, 1),
                  lambda: local_client.get_document_image(indexed_doc, "img-0.jpeg")):
         with pytest.raises(PageIndexAPIError, match="is cloud-only"):
             call()
@@ -3678,7 +3678,7 @@ def test_cloud_errors_carry_status_code(cloud, monkeypatch, sample_pdf):
             messages=[{"role": "user", "content": "q"}]),
         lambda: client.get_document("pi-1"),
         lambda: client.get_block("pi-1", "p1_text_1"),
-        lambda: client.get_page_image("pi-1", 1),
+        lambda: client.page_image_url("pi-1", 1),
         lambda: client.get_document_image("pi-1", "img-0.jpeg"),
         lambda: client.delete_document("pi-1"),
         lambda: client.list_documents(),
@@ -4008,13 +4008,16 @@ def test_image_url_request_wiring(cloud):
     fake.payload = {"doc_id": "pi/1", "images": [
         {"page": 3, "mime_type": "image/jpeg", "object_key": "k3",
          "url": "https://signed/page-3.jpg", "expires_in": 3600}]}
-    assert client.get_page_image("pi/1", 3) == "https://signed/page-3.jpg"
+    assert client.page_image_url("pi/1", 3) == "https://signed/page-3.jpg"
     assert calls[-1]["url"] == "https://api.pageindex.ai/doc/s3/pi%2F1/images"
     assert calls[-1]["params"] == {"start": 3, "end": 3}
     assert calls[-1]["headers"] == {"api_key": "secret"}
+    with pytest.warns(DeprecationWarning, match=r"now page_image_url\(\)") as record:
+        assert client.get_page_image("pi/1", 3) == "https://signed/page-3.jpg"
+    assert record[0].filename == __file__
     fake.payload["images"][0]["url"] = None
     with pytest.raises(PageIndexAPIError, match="No image URL returned for page 3"):
-        client.get_page_image("pi/1", 3)
+        client.page_image_url("pi/1", 3)
 
     fake.payload = {"doc_id": "pi/1", "img_id": "img-7.jpeg",
                     "url": "https://signed/img-7.jpeg", "expires_in": 3600}
