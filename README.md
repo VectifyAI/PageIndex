@@ -132,10 +132,10 @@ print(client.chat("What was the 2023 operating margin?", doc_id=doc_id))
 
 ### Citations you can see
 
-On Cloud, `citations="cite_with_boxes"` cites each claim with its page and a box around the evidence on that page, so you can show the reader exactly where the answer came from. On AMD's 2025 Form 10-K:
+On Cloud, `citations=True` cites each claim with its page and a box around the evidence on that page, so you can show the reader exactly where the answer came from. On AMD's 2025 Form 10-K:
 
 ```python
-answer = client.chat("What was total net revenue in fiscal 2025?", doc_id=doc_id, citations="cite_with_boxes")
+answer = client.chat("What was total net revenue in fiscal 2025?", doc_id=doc_id, citations=True)
 print(answer)
 ```
 
@@ -318,7 +318,7 @@ cited = client.chat("Summarize this document.", doc_id=doc_id, citations=True)
 # Revenue increased during the reporting period. <cite doc="report.pdf" page="12"/>
 ```
 
-`citations="markdown"` writes `[report.pdf, p. 12]` instead. To show the citations, `resolve_citations()` turns the tags into numbered links and lists the sources:
+On Cloud, each tag also names the box around the evidence on the page; `citations="page"` leaves it out. `citations="markdown"` writes `[report.pdf, p. 12]` instead. To show the citations, `resolve_citations()` turns the tags into numbered links and lists the sources:
 
 ```python
 resolved = client.resolve_citations(cited)
@@ -479,7 +479,7 @@ These are plain Python functions for LangChain, PydanticAI, or any other framewo
 <summary>Citations:</summary>
 <br>
 
-Add the citation prompt to the instructions, and the agent cites each claim's page in the same tags as `chat(citations=True)`. Read them with `resolve_citations()`, as in Citations under With your LLM:
+Add the citation prompt to the instructions, and the agent cites each claim's page in the same tags as `chat(citations="page")`. Read them with `resolve_citations()`, as in Citations under With your LLM:
 
 ```python
 instructions = client.agent_instructions() + "\n\n" + client.citation_prompt()

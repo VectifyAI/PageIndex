@@ -1752,23 +1752,32 @@ CITATIONS
 }
 
 
+# The SDK's names for formats the server names otherwise; any other format
+# goes by the server's name.
+_SERVER_CITATION_FORMATS = {"page": "cite", "box": "cite_with_boxes"}
+
+
 def fetch_citation_prompt(client, format: str) -> str:
     """The MCP server's ``cited_answer`` prompt as system-prompt text;
-    ``format`` rides as its one argument: a frozen format, or another the
-    server completes. Local: the frozen copy, page-level."""
+    ``format`` rides as its one argument, by the server's name: a frozen
+    format, or another the server completes. Local: the frozen copy,
+    page-level."""
+    served = _SERVER_CITATION_FORMATS.get(format, format)
     known = list(LOCAL_CITATION_PROMPTS)
     bridge = None
     if getattr(client, "api_key", None):
         bridge = _cloud_bridge(client, gated=True)
-        if format not in known:
+        if served not in known:
             known = (bridge.prompt_argument_values("cited_answer", "format")
                      or known)
-    if format not in known:
+    if served not in known:
+        ours = {v: k for k, v in _SERVER_CITATION_FORMATS.items()}
         raise PageIndexAPIError(
-            f"citations format {format!r} is not one of {', '.join(known)}.")
+            f"citations format {format!r} is not one of "
+            f"{', '.join(ours.get(k, k) for k in known)}.")
     if bridge is None:
-        return LOCAL_CITATION_PROMPTS[format]
-    _, messages = bridge.get_prompt("cited_answer", {"format": format})
+        return LOCAL_CITATION_PROMPTS[served]
+    _, messages = bridge.get_prompt("cited_answer", {"format": served})
     text = render_prompt_text(messages)
     if not text.strip():
         raise PageIndexAPIError(

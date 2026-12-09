@@ -2921,17 +2921,17 @@ def test_citation_prompt_empty_raises(monkeypatch):
 
 
 @pytest.mark.parametrize("served, allowed", [
-    (["markdown", "cite", "cite_with_boxes"],
-     ["markdown", "cite", "cite_with_boxes"]),
-    (["markdown", "cite"], ["markdown", "cite"]),
-    (None, ["markdown", "cite"]),
+    (["markdown", "cite", "cite_with_boxes"], ["markdown", "page", "box"]),
+    (["markdown", "cite"], ["markdown", "page"]),
+    (None, ["markdown", "page"]),
 ])
 def test_citation_prompt_cloud_takes_the_servers_formats(monkeypatch, served,
                                                          allowed):
     """A cloud format beyond the frozen ones is one the server completes for
     cited_answer's format argument; the server serves its default for a
     name it does not know, so another name raises before any prompt is
-    fetched."""
+    fetched. "page" and "box" go by the server's names for them."""
+    by_server = {"page": "cite", "box": "cite_with_boxes"}
     import pageindex.mcp_bridge as mcp_bridge
     fetched = []
 
@@ -2948,29 +2948,34 @@ def test_citation_prompt_cloud_takes_the_servers_formats(monkeypatch, served,
     monkeypatch.setattr(mcp_bridge, "McpBridge", _Bridge)
     cloud = PageIndexCloudClient(api_key="pi-test-key")
     for fmt in allowed:
-        assert cloud.citation_prompt(format=fmt) == f"CITATIONS — {fmt}"
-    for fmt in {"cite_with_boxes", "bogus"} - set(allowed):
+        assert (cloud.citation_prompt(format=fmt)
+                == f"CITATIONS — {by_server.get(fmt, fmt)}")
+    for fmt in {"box", "bogus"} - set(allowed):
         with pytest.raises(PageIndexAPIError,
                            match=f"{fmt}' is not one of {', '.join(allowed)}"):
             cloud.citation_prompt(format=fmt)
-    assert fetched == allowed
+    assert fetched == [by_server.get(fmt, fmt) for fmt in allowed]
 
 
 def test_citation_prompt_local_frozen_copy(client):
     """Local documents get the SDK's frozen copy of the server's prompt:
-    one text per format, PageIndex chat's cite format by default, only
-    local tools named."""
+    one text per format, PageIndex chat's cite tags by page by default,
+    only local tools named. "cite", the earlier name of "page", still
+    works and warns."""
     from pageindex.agent_tools import LOCAL_CITATION_PROMPTS
     assert set(LOCAL_CITATION_PROMPTS) == {"markdown", "cite"}
     assert client.citation_prompt() == LOCAL_CITATION_PROMPTS["cite"]
     assert client.citation_prompt(format="") == LOCAL_CITATION_PROMPTS["cite"]
-    for fmt in ("markdown", "cite"):
+    for fmt, frozen in (("markdown", "markdown"), ("page", "cite")):
         text = client.citation_prompt(format=fmt)
-        assert text == LOCAL_CITATION_PROMPTS[fmt]
+        assert text == LOCAL_CITATION_PROMPTS[frozen]
         assert "CITATIONS" in text and "get_document_image" not in text
         named = set(re.findall(r"\b(\w+)\(", text))
         assert named and named <= set(tool_names(include_management=True))
-    with pytest.raises(PageIndexAPIError, match="markdown, cite"):
+    with pytest.warns(DeprecationWarning, match="'cite' is now 'page'") as record:
+        assert client.citation_prompt(format="cite") == LOCAL_CITATION_PROMPTS["cite"]
+    assert record[0].filename == __file__
+    with pytest.raises(PageIndexAPIError, match="markdown, page"):
         client.citation_prompt(format="bogus")
 
 
@@ -2984,7 +2989,8 @@ def test_live_local_citation_prompts_match_cloud():
         "https://api.pageindex.ai/mcp", {"Authorization": f"Bearer {LIVE_KEY}"}))
     cloud = PageIndexCloudClient(api_key=LIVE_KEY)
     for fmt, frozen in LOCAL_CITATION_PROMPTS.items():
-        live = cloud.citation_prompt(format=fmt).split("\n")
+        live = cloud.citation_prompt(
+            format="page" if fmt == "cite" else fmt).split("\n")
         dropped = [line for line in live if "get_document_image()" in line]
         assert len(dropped) == 1, fmt
         assert "\n".join(line for line in live if line not in dropped) == frozen
@@ -2996,10 +3002,10 @@ def test_live_cloud_citation_prompt_formats():
     distinct rendering of the same rules."""
     cloud = PageIndexCloudClient(api_key=LIVE_KEY)
     texts = {fmt: cloud.citation_prompt(format=fmt)
-             for fmt in ("markdown", "cite")}
+             for fmt in ("markdown", "page")}
     assert all("CITATIONS" in text for text in texts.values())
     assert len(set(texts.values())) == 2
-    assert cloud.citation_prompt() == texts["cite"]
+    assert cloud.citation_prompt() == texts["page"]
 
 
 @pytest.mark.skipif(not LIVE_KEY, reason="PAGEINDEX_API_KEY not set")
