@@ -45,7 +45,7 @@ Configurable via environment variables (all optional):
 | `PAGEINDEX_PORT` | `8083` | Bind port |
 | `PAGEINDEX_STREAM_PATH` | `/mcp` | MCP endpoint path |
 | `PAGEINDEX_FOLDERS` | `C:\PageIndex\folders.json` | Folder catalog |
-| `PAGEINDEX_MCP_TOKEN` | *(unset)* | Shared Bearer token; **required** when `PAGEINDEX_HOST` is not loopback |
+| `PAGEINDEX_MCP_TOKEN` | *(unset)* | Bearer token for clients that are not on this PC. Required to bind a non-loopback host. Loopback stays open. |
 
 The server prints its endpoint, e.g. `http://127.0.0.1:8083/mcp`.
 
@@ -78,8 +78,10 @@ Cloud) or conversion first.
 ## Notes
 
 - The server binds to `127.0.0.1` by default. Open WebUI on the same machine
-  reaches it directly. For another machine, set `PAGEINDEX_HOST=0.0.0.0` **and**
-  `PAGEINDEX_MCP_TOKEN` to a shared secret; configure Open WebUI to send
+  reaches it directly, with no token. For another machine, set
+  `PAGEINDEX_HOST=0.0.0.0` **and** `PAGEINDEX_MCP_TOKEN` to a shared secret.
+  Connections from this PC (`127.0.0.1`) stay open. Every other client,
+  including Open WebUI at `http://192.168.1.114:8083/mcp`, must send
   `Authorization: Bearer <token>`. Without a token, a non-loopback bind refuses
   to start. Allow the port through the firewall only after the token is set.
 - `get_page_content` never returns full-document OCR. Pass a tight `pages`

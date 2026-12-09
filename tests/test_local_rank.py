@@ -319,6 +319,54 @@ def test_mcp_get_page_content_requires_pages(client, store_path, monkeypatch):
     assert ok[0]["page_index"] == 1
 
 
+def test_lan_token_gate_allows_loopback_and_checks_bearer():
+    import asyncio
+    import mcp_server
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    gate = mcp_server._LanTokenGate(app, "secret")
+
+    async def call(peer, headers):
+        messages = []
+
+        async def send(msg):
+            messages.append(msg)
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        await gate(
+            {"type": "http", "client": (peer, 1234), "headers": headers, "path": "/mcp"},
+            receive,
+            send,
+        )
+        return messages[0]["status"]
+
+    async def run():
+        assert await call("127.0.0.1", []) == 200
+        assert await call("::1", []) == 200
+        assert await call("::ffff:127.0.0.1", []) == 200
+        assert await call("192.168.1.140", []) == 401
+        assert await call("192.168.1.114", []) == 401
+        ok = [(b"authorization", b"Bearer secret")]
+        assert await call("192.168.1.140", ok) == 200
+        assert await call("192.168.1.140", [(b"authorization", b"Bearer wrong")]) == 401
+        assert await call("192.168.1.140", [(b"authorization", b"Bearer Bearer secret")]) == 200
+        assert await call("192.168.1.140", [(b"authorization", b"secret")]) == 200
+
+    asyncio.run(run())
+    assert mcp_server._bearer_matches([(b"authorization", b"Bearer secret")], "secret")
+    assert not mcp_server._bearer_matches([], "secret")
+    assert mcp_server._auth_reject_reason([], "secret") == "no Authorization header"
+    assert mcp_server._auth_reject_reason(
+        [(b"authorization", b"Bearer ")], "secret") == "Authorization header is empty"
+    assert "expected" in mcp_server._auth_reject_reason(
+        [(b"authorization", b"Bearer no")], "secret")
+
+
 def test_mcp_host_loopback_helper_and_default():
     import mcp_server
     assert mcp_server._is_loopback("127.0.0.1")

@@ -30,7 +30,9 @@ PAGEINDEX_HOST          bind host               (default 127.0.0.1)
 PAGEINDEX_PORT          bind port               (default 8083)
 PAGEINDEX_STREAM_PATH   MCP endpoint path       (default /mcp)
 PAGEINDEX_FOLDERS       folder catalog json     (default C:\\PageIndex\\folders.json)
-PAGEINDEX_MCP_TOKEN     Bearer token; required when PAGEINDEX_HOST is not loopback
+PAGEINDEX_MCP_TOKEN     Bearer token for non-loopback clients; required to bind
+                        a non-loopback host. Loopback clients are accepted
+                        without it.
 
 Inner-agent and indexing LLM calls send no per-request thinking
 override: they follow the llama-server --reasoning default, same as
@@ -38,6 +40,7 @@ Open WebUI.
 """
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
@@ -49,8 +52,6 @@ import litellm
 # instead of failing the call.
 litellm.drop_params = True
 
-from mcp.server.auth.provider import AccessToken
-from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
 
 from pageindex import PageIndexClient
@@ -332,41 +333,107 @@ def _is_loopback(host: str) -> bool:
     return (host or "").strip().lower() in {"127.0.0.1", "::1", "localhost"}
 
 
-class _StaticTokenVerifier:
-    """Accept a single shared Bearer token (LAN bind only)."""
+def _peer_is_loopback(host: str | None) -> bool:
+    """True for the TCP peer of a connection made to this machine itself."""
+    if not host:
+        return False
+    peer = host.strip().lower()
+    if peer.startswith("::ffff:"):
+        peer = peer.removeprefix("::ffff:")
+    return peer in {"127.0.0.1", "::1"}
 
-    def __init__(self, expected: str) -> None:
-        self._expected = expected
 
-    async def verify_token(self, token: str) -> AccessToken | None:
-        if not token or token != self._expected:
-            return None
-        return AccessToken(
-            token=token,
-            client_id="pageindex-local",
-            scopes=["pageindex"],
-            expires_at=None,
+def _presented_token(headers) -> str | None:
+    """Credential from Authorization.
+
+    None means the header is absent. A string, possibly empty, means it was
+    sent. A leading ``Bearer`` is stripped, including a second one when the
+    key field already contained that word.
+    """
+    for key, value in headers or []:
+        if key.lower() != b"authorization":
+            continue
+        raw = value.decode("latin1").strip().strip('"').strip("'")
+        if raw.lower() == "bearer":
+            return ""
+        for _ in range(2):
+            if len(raw) < 7 or raw[:7].lower() != "bearer ":
+                break
+            raw = raw[7:].strip()
+        return raw.strip().strip('"').strip("'")
+    return None
+
+
+def _bearer_matches(headers, token: str) -> bool:
+    """True when Authorization carries this exact token, with or without Bearer."""
+    if not token:
+        return False
+    presented = _presented_token(headers)
+    if not presented or len(presented) != len(token):
+        return False
+    return hmac.compare_digest(presented, token)
+
+
+def _auth_reject_reason(headers, token: str) -> str:
+    """Why a LAN request was refused, without the secret itself."""
+    presented = _presented_token(headers)
+    if presented is None:
+        return "no Authorization header"
+    if not presented:
+        return "Authorization header is empty"
+    if len(presented) != len(token):
+        return f"Bearer token length {len(presented)}, expected {len(token)}"
+    return "Bearer token length matches but the value does not"
+
+
+class _LanTokenGate:
+    """Accept loopback with no token. Every other peer must send the Bearer token.
+
+    The MCP SDK's token verifier applies to every request and advertises OAuth.
+    Grok on this PC connects to 127.0.0.1 with no header. Open WebUI on another
+    machine connects to the LAN address and sends the shared token.
+    """
+
+    def __init__(self, app, token: str) -> None:
+        self.app = app
+        self.token = token
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        client = scope.get("client") or (None,)
+        peer = client[0] if client else None
+        headers = scope.get("headers")
+        if _peer_is_loopback(peer) or _bearer_matches(headers, self.token):
+            await self.app(scope, receive, send)
+            return
+        print(f"auth reject {peer}: {_auth_reject_reason(headers, self.token)}", flush=True)
+        body = (
+            b'{"error":"invalid_token",'
+            b'"error_description":"Authentication required"}'
         )
+        await send({
+            "type": "http.response.start",
+            "status": 401,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode()),
+                (b"www-authenticate",
+                 b'Bearer error="invalid_token", error_description="Authentication required"'),
+            ],
+        })
+        await send({"type": "http.response.body", "body": body})
 
 
 def _mcp_server_kwargs() -> dict:
-    """Auth only when PAGEINDEX_MCP_TOKEN is set (required for non-loopback)."""
-    kwargs: dict = {
+    """The HTTP app stays unauthenticated. LAN requests are gated in main()."""
+    return {
         "name": "pageindex",
         "description": (
             "Vectorless, reasoning-based document retrieval over a local "
             "PageIndex store, with folder-scoped chat."),
     }
-    if not MCP_TOKEN:
-        return kwargs
-    resource = f"http://{HOST}:{PORT}{STREAM_PATH}"
-    kwargs["auth"] = AuthSettings(
-        issuer_url=resource,
-        resource_server_url=resource,
-        validate_token_resource=False,
-    )
-    kwargs["token_verifier"] = _StaticTokenVerifier(MCP_TOKEN)
-    return kwargs
 
 
 server = MCPServer(**_mcp_server_kwargs())
@@ -588,21 +655,39 @@ async def alist() -> None:
     print(json.dumps([t.get("name") for t in tools], indent=2))
 
 
+def _auth_banner() -> str:
+    if MCP_TOKEN:
+        return "loopback open; other clients need Bearer"
+    return "loopback only (no token)"
+
+
 def main() -> None:
     if not _is_loopback(HOST) and not MCP_TOKEN:
         raise SystemExit(
             f"PAGEINDEX_HOST={HOST!r} is not loopback. Set PAGEINDEX_MCP_TOKEN "
             "to a shared Bearer secret (Open WebUI must send it), or bind "
             "PAGEINDEX_HOST=127.0.0.1.")
-    print(f"PageIndex MCP server")
+    print("PageIndex MCP server")
     print(f"  storage : {STORAGE_PATH}")
     print(f"  model   : openai/{LLM_MODEL} via {LLM_BASE}")
-    print(f"  thinking: server default")
+    print("  thinking: server default")
     print(f"  endpoint: http://{HOST}:{PORT}{STREAM_PATH}")
-    print(f"  auth    : {'Bearer token required' if MCP_TOKEN else 'loopback only (no token)'}")
+    print(f"  auth    : {_auth_banner()}")
     import anyio
-    anyio.run(lambda: server.run_streamable_http_async(
-        host=HOST, port=PORT, streamable_http_path=STREAM_PATH))
+    import uvicorn
+
+    app = server.streamable_http_app(streamable_http_path=STREAM_PATH, host=HOST)
+    if MCP_TOKEN:
+        app = _LanTokenGate(app, MCP_TOKEN)
+
+    async def serve() -> None:
+        config = uvicorn.Config(app, host=HOST, port=PORT, log_level="info")
+        await uvicorn.Server(config).serve()
+
+    try:
+        anyio.run(serve)
+    except KeyboardInterrupt:
+        print("Stopped.")
 
 
 if __name__ == "__main__":
