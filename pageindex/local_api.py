@@ -13,7 +13,8 @@ from typing import Any
 from .errors import PageIndexAPIError
 from .local_store import DocStore
 from .naming import sanitize_filename, truncate_filename
-from .utils import LLMRetriesExhausted, count_tokens, run_off_loop
+from .utils import (LLMRetriesExhausted, count_tokens, outline_headings,
+                    outline_text, run_off_loop)
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +91,9 @@ class LocalAPI:
         beta_headers: list[str] | None = None,
         folder_id: str | None = None,
         metadata: dict | None = None,
+        collection_id: str | None = None,
+        outline_structure: str | None = None,
+        tier: str | None = None,
     ) -> dict[str, Any]:
         if getattr(multiprocessing.current_process(), "_inheriting", False):
             raise PageIndexAPIError(
@@ -105,6 +109,15 @@ class LocalAPI:
             raise PageIndexAPIError(
                 "Failed to submit document: folders are not supported in local mode."
             )
+        if collection_id is not None:
+            raise PageIndexAPIError(
+                "Failed to submit document: collections are not supported in local mode."
+            )
+        for name, value in (("outline_structure", outline_structure), ("tier", tier)):
+            if value is not None:
+                raise PageIndexAPIError(
+                    f"Failed to submit document: {name} is not supported in local mode."
+                )
         if metadata is not None:
             if not isinstance(metadata, dict):
                 raise PageIndexAPIError(
@@ -308,6 +321,24 @@ class LocalAPI:
         result = [_format_tree_node(node, node_summary) for node in structure]
         return self._completed_envelope(doc_id, result, meta)
 
+    def get_outline(self, doc_id: str, format: str = "json") -> dict[str, Any]:
+        """The document's tree as a hierarchical outline, in the cloud's shape."""
+        meta = self._require_doc(doc_id, "Failed to get outline")
+        outline = list(outline_headings(self._require_data(
+            self._store.get_tree(doc_id), "Failed to get outline")))
+        return {
+            "doc_id": doc_id,
+            "status": "completed",
+            "index_status": "completed",
+            "outline_structure": "hierarchical",
+            "tier": None,
+            "result": {
+                "pages": meta.get("pageNum"),
+                "outline": (outline_text(outline, flat=False)
+                            if format == "text" else outline),
+            },
+        }
+
     def get_ocr(self, doc_id: str, format: str = "page") -> dict[str, Any]:
         if format not in ["page", "node", "raw"]:
             raise ValueError("Format parameter must be 'page', 'node', or 'raw'")
@@ -361,20 +392,24 @@ class LocalAPI:
     def _require_doc(self, doc_id: str, error_prefix: str) -> dict:
         meta = self._store.get_meta(doc_id)
         if meta is None:
-            raise PageIndexAPIError(f"{error_prefix}: Document not found.")
+            raise PageIndexAPIError(
+                f"{error_prefix}: Document not found.", status_code=404)
         return meta
 
     def get_document(self, doc_id: str) -> dict[str, Any]:
         meta = self._store.get_meta(doc_id)
         if meta is None:
-            raise PageIndexAPIError("Failed to get document metadata: Document not found")
+            raise PageIndexAPIError(
+                "Failed to get document metadata: Document not found",
+                status_code=404)
         return {key: meta.get(key) for key in
                 ("id", "name", "description", "status", "createdAt", "pageNum",
                  "folderId", "metadata")}
 
     def delete_document(self, doc_id: str) -> dict[str, Any]:
         if not self._store.delete_document(doc_id):
-            raise PageIndexAPIError("Failed to delete document: Document not found.")
+            raise PageIndexAPIError(
+                "Failed to delete document: Document not found.", status_code=404)
         return {"message": "Document deleted successfully."}
 
     def list_documents(
@@ -384,6 +419,7 @@ class LocalAPI:
         folder_id: str | None = None,
         name: str | None = None,
         recursive: bool = False,
+        collection_id: str | None = None,
     ) -> dict[str, Any]:
         if limit < 1 or limit > 10000:
             raise ValueError("limit must be between 1 and 10000")
@@ -392,6 +428,10 @@ class LocalAPI:
         if folder_id is not None and folder_id not in ("", "root"):
             raise PageIndexAPIError(
                 "Failed to list documents: folders are not supported in local mode."
+            )
+        if collection_id is not None:
+            raise PageIndexAPIError(
+                "Failed to list documents: collections are not supported in local mode."
             )
         metas = sorted(self._store.list_metas(), key=lambda m: m.get("id") or "")
         metas.sort(key=lambda m: m.get("createdAt") or "", reverse=True)

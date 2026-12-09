@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import copy
 import difflib
+import html
 import inspect
 import json
 import re
@@ -1049,9 +1050,9 @@ def _get_page_content(client, doc_name: str, pages: str,
             "INTERNAL_ERROR",
         )
 
-    by_index = {item["page_index"]: item for item in page_data
+    by_index = {item["page"]: item for item in page_data
                 if isinstance(item, dict)
-                and isinstance(item.get("page_index"), int)}
+                and isinstance(item.get("page"), int)}
     max_page = max(by_index, default=0)
 
     out_of_range = [page for page in requested if page > max_page]
@@ -1081,9 +1082,9 @@ def _get_page_content(client, doc_name: str, pages: str,
     budget = _CHAR_BUDGET
     for page in valid_pages:
         item = by_index.get(page)
-        markdown = item.get("markdown") if item else None
-        text = (markdown if isinstance(markdown, str)
-                else f"Page {page} content not available")
+        text = item.get("text") if item else None
+        if not isinstance(text, str):
+            text = f"Page {page} content not available"
         entry = {"page": page, "text": text}
         size = _serialized_size(entry) + 2  # +2: json ", " item separator
         if not included or budget - size >= 0:
@@ -1381,11 +1382,89 @@ def _raise_account_limit(blocks: list) -> None:
     raise PageIndexAPIError(message, status_code=status)
 
 
+# The tools whose results attach page pictures, by the field naming those pages.
+_PICTURE_PAGES = {"view_pages": "returned_pages",
+                  "get_page_content": "picture_pages", "zoom_page": "page"}
+_CITE_OPEN_RE = re.compile(r"<cite\s[^<>]*>")
+_TAG_ATTR_RE = re.compile(r"""\b(\w+)\s*=\s*(["'])(.*?)\2""", re.S)
+_BOX_ATTR_RE = re.compile(r"""\s+box\s*=\s*("[^"]*"|'[^']*')""")
+
+
+class _SeenPages:
+    """The pages one chat call's tools pictured; strip() drops boxes elsewhere."""
+
+    def __init__(self):
+        self.pages: set = set()
+
+    def record(self, name: str, blocks: list) -> None:
+        field = _PICTURE_PAGES.get(name)
+        if field is None or not any(isinstance(block, dict)
+                                    and block.get("type") == "image"
+                                    for block in blocks):
+            return
+        try:
+            result = json.loads(blocks[0]["text"])
+            pictured = result[field]
+            pages = ([pictured] if isinstance(pictured, int)
+                     else _expand_pages(pictured))
+        except (LookupError, TypeError, ValueError):
+            return
+        for ref in (result.get("path"), result.get("doc_name")):
+            if isinstance(ref, str) and ref:
+                for doc in (ref, ref.rsplit("/", 1)[-1]):
+                    self.pages.update((doc, page) for page in pages)
+
+    def strip(self, text: str) -> str:
+        return _CITE_OPEN_RE.sub(self._tag, text) if "box" in text else text
+
+    def _tag(self, match: re.Match) -> str:
+        tag = match.group(0)
+        attrs = {name: value for name, _, value in _TAG_ATTR_RE.findall(tag)}
+        try:
+            page = int(attrs.get("page", "").split("-")[0])
+        except ValueError:
+            return tag
+        doc = attrs.get("doc", "").strip()
+        if "box" not in attrs or (doc, page) in self.pages \
+                or (html.unescape(doc), page) in self.pages:
+            return tag
+        return _BOX_ATTR_RE.sub("", tag, count=1)
+
+    def stream(self) -> "_HeldTags":
+        return _HeldTags(self)
+
+
+class _HeldTags:
+    """strip() over a text's pieces: a tag open at a piece's end waits."""
+
+    def __init__(self, seen: _SeenPages):
+        self.seen, self.held = seen, ""
+
+    def feed(self, piece: str) -> str:
+        text = self.held + piece
+        start = text.rfind("<")
+        tail = text[start:] if start >= 0 else ""
+        opening = ">" not in tail and (
+            "<cite".startswith(tail) if len(tail) <= 5
+            else tail.startswith("<cite") and tail[5].isspace())
+        cut = start if start >= 0 and opening else len(text)
+        self.held = text[cut:]
+        return self.seen.strip(text[:cut])
+
+    def flush(self) -> str:
+        """The text's end: a tag never closed goes out as written."""
+        rest, self.held = self.held, ""
+        return rest
+
+
 def _bridge_invoker(bridge, name: str, schema: dict,
+                    collection: Optional[str] = None,
+                    seen: Optional[_SeenPages] = None,
                     ) -> "Callable[[dict], tuple[list, bool]]":
     """One cloud tool call proxied over MCP: string booleans are coerced
     (same as call_tool), None-valued arguments are dropped (None ≡ omitted,
-    matching the contract's "omit if ..." semantics) and failures are
+    matching the contract's "omit if ..." semantics), a tool that takes a
+    ``collection`` is held to the given one, and failures are
     contained in the error envelope — except auth failures, what
     survived the bridge's own retries (401/403/429/5xx), an unreachable
     server and the cloud's RATE_LIMITED / USAGE_LIMIT_REACHED tool errors
@@ -1395,6 +1474,9 @@ def _bridge_invoker(bridge, name: str, schema: dict,
         try:
             arguments = {key: value for key, value in arguments.items()
                          if value is not None}
+            if collection is not None and "collection" in (
+                    schema.get("properties") or {}):
+                arguments["collection"] = collection
             _coerce_bool_args(schema, arguments)
             blocks, is_error = bridge.call_tool(name, arguments)
         except Exception as exc:
@@ -1415,6 +1497,8 @@ def _bridge_invoker(bridge, name: str, schema: dict,
             return [{"type": "text", "text": _dumps(payload)}], True
         if is_error:
             _raise_account_limit(blocks)
+        elif seen is not None:
+            seen.record(name, blocks)
         return blocks, is_error
     return _invoke
 
@@ -1523,6 +1607,8 @@ def _require_doc_selection(doc_ids) -> None:
 
 def _tool_specs(client, include_management: bool = False, doc_ids=None,
                 annotations: Optional[dict] = None,
+                collection: Optional[str] = None,
+                seen: Optional[_SeenPages] = None,
                 ) -> "list[tuple[str, str, dict, Callable[[dict], tuple[list, bool]]]]":
     """(name, description, schema, invoke) per tool, for adapters that take
     the wire schema verbatim. ``invoke`` returns (content blocks, is_error):
@@ -1531,10 +1617,16 @@ def _tool_specs(client, include_management: bool = False, doc_ids=None,
     ``doc_ids`` is the local chat scope, already validated and dropped on
     cloud by ``_local_doc_scope``. A dict passed as ``annotations``
     receives each annotated tool's MCP annotations by name: the server's
-    on cloud, the contract's locally."""
+    on cloud, the contract's locally. ``collection`` is the cloud chat's
+    collection, by name: every tool that takes one is held to it, and the
+    folder-tree tools are left out. ``seen`` records the pages the cloud
+    tools picture."""
     if getattr(client, "api_key", None):
         bridge = _cloud_bridge(client, gated=not include_management)
         tools_meta = bridge.list_tools()
+        if collection is not None:
+            tools_meta = [meta for meta in tools_meta if meta.get("name") not in
+                          ("browse_documents", "get_folder_structure")]
         if not tools_meta:
             raise PageIndexAPIError(
                 "The MCP server returned no tools — a zero-tool agent would "
@@ -1549,7 +1641,8 @@ def _tool_specs(client, include_management: bool = False, doc_ids=None,
                  copy.deepcopy(meta.get("inputSchema"))
                  or {"type": "object", "properties": {}},
                  _bridge_invoker(bridge, str(meta.get("name") or "tool"),
-                                 meta.get("inputSchema") or {}))
+                                 meta.get("inputSchema") or {}, collection,
+                                 seen))
                 for meta in tools_meta]
 
     def local_invoke(name: str) -> "Callable[[dict], tuple[list, bool]]":
@@ -1659,18 +1752,32 @@ CITATIONS
 }
 
 
+# The SDK's names for formats the server names otherwise; any other format
+# goes by the server's name.
+_SERVER_CITATION_FORMATS = {"page": "cite", "box": "cite_with_boxes"}
+
+
 def fetch_citation_prompt(client, format: str) -> str:
     """The MCP server's ``cited_answer`` prompt as system-prompt text;
-    ``format`` rides as its one argument. Local: the frozen copy,
+    ``format`` rides as its one argument, by the server's name: a frozen
+    format, or another the server completes. Local: the frozen copy,
     page-level."""
-    if format not in LOCAL_CITATION_PROMPTS:
+    served = _SERVER_CITATION_FORMATS.get(format, format)
+    known = list(LOCAL_CITATION_PROMPTS)
+    bridge = None
+    if getattr(client, "api_key", None):
+        bridge = _cloud_bridge(client, gated=True)
+        if served not in known:
+            known = (bridge.prompt_argument_values("cited_answer", "format")
+                     or known)
+    if served not in known:
+        ours = {v: k for k, v in _SERVER_CITATION_FORMATS.items()}
         raise PageIndexAPIError(
             f"citations format {format!r} is not one of "
-            f"{', '.join(LOCAL_CITATION_PROMPTS)}.")
-    if not getattr(client, "api_key", None):
-        return LOCAL_CITATION_PROMPTS[format]
-    _, messages = _cloud_bridge(client, gated=True).get_prompt(
-        "cited_answer", {"format": format})
+            f"{', '.join(ours.get(k, k) for k in known)}.")
+    if bridge is None:
+        return LOCAL_CITATION_PROMPTS[served]
+    _, messages = bridge.get_prompt("cited_answer", {"format": served})
     text = render_prompt_text(messages)
     if not text.strip():
         raise PageIndexAPIError(
@@ -1715,8 +1822,8 @@ def doc_targeting_block(client, doc_id) -> Optional[str]:
         try:
             details.append(client.get_document(one_id))
         except PageIndexAPIError as exc:
-            # Batch only a definite not-found/denied (local raises carry no
-            # status); a cloud transport failure (429/5xx) propagates raw.
+            # Batch only a definite not-found/denied, or a raise that carries
+            # no status; a cloud transport failure (429/5xx) propagates raw.
             if exc.status_code not in (None, 403, 404):
                 raise
             missing.append(str(one_id))
@@ -1739,12 +1846,13 @@ def doc_targeting_block(client, doc_id) -> Optional[str]:
     )
 
 
-def folder_targeting_block(client, folder_id) -> Optional[str]:
+def folder_targeting_block(client, folder_id, caller="folder_id") -> Optional[str]:
     """The folder_id targeting text, rendered as the cloud's managed chat
     renders its own: the folder's name and metadata and the directive to
     discover its documents there. None for no folder — None, "", and
     "root", the library itself, which the managed chat leaves untargeted.
-    A folder proper is cloud-only: local libraries have none."""
+    A folder proper is cloud-only: local libraries have none, and the
+    error names ``caller``."""
     if folder_id is None:
         return None
     if not isinstance(folder_id, str):
@@ -1753,7 +1861,7 @@ def folder_targeting_block(client, folder_id) -> Optional[str]:
         return None
     if not getattr(client, "api_key", None):
         raise PageIndexAPIError(
-            "folder_id is cloud-only — folders are not supported in local "
+            f"{caller} is cloud-only — folders are not supported in local "
             "mode. Create the client with an api_key to use folders.")
     folders = client.list_folders().get("folders") or []
     folder = next((f for f in folders if f.get("id") == folder_id), None)
@@ -1772,10 +1880,49 @@ def folder_targeting_block(client, folder_id) -> Optional[str]:
     )
 
 
-def targeting_block(client, doc_id, folder_id=None) -> Optional[str]:
-    """The chat lanes' leading user message: the folder block, then the
-    document block, joined as the managed chat joins them; None when
-    there is nothing to place."""
-    blocks = [folder_targeting_block(client, folder_id),
+def collection_targeting_block(client, collection_id, caller="collection_id",
+                               ) -> tuple[Optional[str], Optional[str]]:
+    """The collection_id targeting text, in the folder block's shape, and
+    the collection's name, which the tools address it by. Cloud-only: the
+    error names ``caller``."""
+    if collection_id is None:
+        return None, None
+    if not isinstance(collection_id, str) or not collection_id:
+        raise PageIndexAPIError("collection_id must be a non-empty string.")
+    if not getattr(client, "api_key", None):
+        raise PageIndexAPIError(
+            f"{caller} is cloud-only — collections are not supported in "
+            "local mode. Create the client with an api_key to use them.")
+    collections = client.list_collections().get("collections") or []
+    collection = next(
+        (c for c in collections if c.get("id") == collection_id), None)
+    if collection is None:
+        raise PageIndexAPIError(
+            f"Collection not found or access denied: {collection_id}")
+    metadata = {key: collection[key] for key in ("id", "name", "description")
+                if collection.get(key)}
+    name = json.dumps(collection.get("name"), ensure_ascii=False)
+    return (
+        f"The user has specified collection: {collection.get('name')}\n"
+        f"Collection metadata: {json.dumps(metadata, ensure_ascii=False)}\n"
+        f"Discover its documents with list_documents(collection={name}) "
+        f"or search_documents(questions, collection={name})."
+    ), collection.get("name")
+
+
+def targeting_block(client, doc_id, folder_id=None, collection_id=None,
+                    ) -> tuple[Optional[str], Optional[str]]:
+    """The chat lanes' leading user message: the folder or collection
+    block, then the document block, joined as the managed chat joins them,
+    None when there is nothing to place; and the collection's name, for
+    the tools to be held to."""
+    if collection_id is not None and (
+            doc_id is not None or folder_id not in (None, "", "root")):
+        raise PageIndexAPIError(
+            "collection_id scopes the chat to one collection — pass it "
+            "without doc_id and folder_id.")
+    collection_block, collection = collection_targeting_block(
+        client, collection_id)
+    blocks = [folder_targeting_block(client, folder_id), collection_block,
               doc_targeting_block(client, doc_id)]
-    return "\n\n".join(block for block in blocks if block) or None
+    return "\n\n".join(block for block in blocks if block) or None, collection

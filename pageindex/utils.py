@@ -457,8 +457,8 @@ def _is_unrecoverable(exc: BaseException) -> bool:
 
 
 # Claude's own ways to turn thinking off, then its lowest effort: the ladder
-# down a Claude model's thinking, as LiteLLM sends no thinking field for
-# reasoning_effort "none" (BerriAI/litellm#47924, #44298).
+# down a Claude model's thinking, as LiteLLM below 1.110 sends no thinking
+# field for reasoning_effort "none" (BerriAI/litellm#47924, #44298).
 _CLAUDE_LADDER = ({"thinking": {"type": "disabled"}}, {"thinking": {"type": "between_tools"}},
                   {"reasoning_effort": "low"})
 _CLAUDE_ROUTES = ("anthropic", "bedrock", "vertex_ai", "azure_ai", "databricks")
@@ -1380,7 +1380,11 @@ def summary_effort_ladder(model):
         rungs = _claude_ladder(model)
     else:
         flags, rungs = _effort_flags(model), []
-        for level in SUMMARY_EFFORT_LADDER:
+        # M4 accepts low as its lightest effort. Neither none nor minimal is valid.
+        levels = SUMMARY_EFFORT_LADDER
+        if model in {"minimax/MiniMax-M4", "openai/MiniMax-M4", "anthropic/MiniMax-M4"}:
+            levels = ("low",)
+        for level in levels:
             if flags[level] is False or (level == "minimal" and flags[level] is not True):
                 continue
             rung: dict = {"reasoning_effort": level}
@@ -2171,4 +2175,28 @@ def print_tree(tree, exclude_fields=None, indent=0):
 def print_wrapped(text, width=100):
     for line in text.splitlines():
         print(textwrap.fill(line, width=width))
+
+def outline_headings(tree, level=1):
+    """A tree's headings in reading order, each {'title', 'level', 'page'}:
+    its depth and its first page."""
+    for node in tree:
+        yield {"title": node["title"], "level": level, "page": node.get("start_index")}
+        yield from outline_headings(node.get("nodes") or [], level + 1)
+
+def outline_text(outline, flat):
+    """An outline as lines of text, as the cloud gives it with format="text":
+    flat, a line a page, as "p.5 Our Markets|Data Center"; otherwise a line a
+    heading, four spaces of indent a level below 1 and its page after it, as
+    "Our Company p.4"."""
+    from itertools import groupby
+
+    def title(heading):
+        return " ".join(heading["title"].split())
+
+    if flat:
+        return "\n".join(
+            f"p.{page} " + "|".join(map(title, group))
+            for page, group in groupby(outline, key=lambda h: h["page"]))
+    return "\n".join(
+        "    " * (h["level"] - 1) + f"{title(h)} p.{h['page']}" for h in outline)
 

@@ -6,7 +6,7 @@
 # providers, use "provider/model" (e.g. "anthropic/claude-sonnet-5-5").
 # MiniMax OpenAI-compatible examples (global/cn_zh):
 # index_model: "minimax/MiniMax-M3.1-Flash"
-# chat_model: "minimax/MiniMax-M3"
+# chat_model: "minimax/MiniMax-M4"
 # index_backend: {api_base: "https://api.minimax.io/v1", api_key: "your_minimax_key"}
 # MiniMax Anthropic-compatible example:
 # chat_model: "anthropic/MiniMax-M3.1-Flash"

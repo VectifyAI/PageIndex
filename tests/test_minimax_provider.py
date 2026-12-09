@@ -3,13 +3,19 @@ import json
 import pytest
 
 from pageindex.client import PageIndexClient
-from pageindex.utils import default_summary_reasoning_effort, llm_completion
+from pageindex.utils import default_summary_reasoning_effort, llm_completion, summary_effort_ladder
 
 
 def test_flash_uses_server_default_thinking(monkeypatch):
     monkeypatch.setattr("litellm.get_model_info", lambda model: {})
     assert default_summary_reasoning_effort("minimax/MiniMax-M3.1-Flash") is None
     assert default_summary_reasoning_effort("litellm/minimax/MiniMax-M3.1-Flash") is None
+
+
+@pytest.mark.parametrize("model", ["MiniMax-M4", "minimax/MiniMax-M4", "litellm/openai/MiniMax-M4"])
+def test_m4_summary_starts_at_low_without_probing_invalid_levels(model):
+    assert default_summary_reasoning_effort(model) == "low"
+    assert [rung["reasoning_effort"] for rung in summary_effort_ladder(model)] == ["low"]
 
 
 def test_m3_omits_ignored_effort_field(monkeypatch):
@@ -75,10 +81,14 @@ def test_client_preserves_model_and_backend_configuration(tmp_path):
     [
         ("minimax/MiniMax-M3.1-Flash", "https://api.minimax.io/v1"),
         ("minimax/MiniMax-M3", "https://api.minimaxi.com/v1"),
+        ("minimax/MiniMax-M4", "https://api.minimax.io/v1"),
+        ("openai/MiniMax-M4", "https://api.minimax.cn/v1"),
     ],
 )
 def test_litellm_endpoint_urls_offline(monkeypatch, model, base_url):
-    litellm = pytest.importorskip("litellm")
+    from pageindex.utils import _llm_backend
+
+    pytest.importorskip("litellm")
     httpx = pytest.importorskip("httpx")
     captured = []
 
@@ -99,12 +109,17 @@ def test_litellm_endpoint_urls_offline(monkeypatch, model, base_url):
         return httpx.Response(200, json=payload, request=request)
 
     monkeypatch.setattr(httpx.Client, "send", fake_send)
-    response = litellm.completion(
-        model=model,
-        api_base=base_url,
-        api_key="test-key",
-        messages=[{"role": "user", "content": "hello"}],
-    )
-    assert response.choices[0].message.content == "ok"
+    backend = {"api_base": base_url, "api_key": "test-key"}
+    if model.endswith("/MiniMax-M4"):
+        backend.update(summary_effort_ladder(model)[0])
+    token = _llm_backend.set(backend)
+    try:
+        assert llm_completion(model, "hello") == "ok"
+    finally:
+        _llm_backend.reset(token)
     assert captured[0]["url"] == base_url + "/chat/completions"
-    assert "reasoning_effort" not in captured[0]["body"]
+    assert captured[0]["body"]["model"] == model.rsplit("/", 1)[-1]
+    if model.endswith("/MiniMax-M4"):
+        assert captured[0]["body"]["reasoning_effort"] == "low"
+    else:
+        assert "reasoning_effort" not in captured[0]["body"]

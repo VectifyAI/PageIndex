@@ -11,13 +11,16 @@ import subprocess
 import sys
 import types
 from pathlib import Path
+from unittest import mock
 
 import httpx
 import pytest
 
 import pageindex.flash
 import pageindex.utils
-from pageindex import PageIndexClient, PageIndexAPIError
+from pageindex import (PageClassifyClient, PageExtractClient, PageIndexAPIError,
+                       PageIndexClient, PageOutlineClient, PageSearchClient,
+                       PageSplitClient)
 
 page_index_module = importlib.import_module("pageindex.page_index_classic")
 
@@ -223,6 +226,45 @@ def test_pinned_class_errors_name_a_reachable_exit():
     with pytest.raises(PageIndexAPIError) as err:
         PageIndexClient(chat="cloud")
     assert "mode=" not in str(err.value)
+
+
+def test_a_page_search_or_page_extract_key_in_the_environment_is_read_last(monkeypatch):
+    from pageindex import PageIndexCloudClient
+    monkeypatch.delenv("PAGEINDEX_API_KEY", raising=False)
+    monkeypatch.setenv("PAGEINDEX_EXTRACT_API_KEY", "pie_live_x")
+    assert PageIndexClient(index="cloud").api_key == "pie_live_x"
+    monkeypatch.setenv("PAGEINDEX_SEARCH_API_KEY", "pis_live_x")
+    assert PageIndexCloudClient().api_key == "pis_live_x"
+    monkeypatch.setenv("PAGEINDEX_API_KEY", "pi-env")
+    assert PageIndexClient(mode="cloud").api_key == "pi-env"
+    # Still never a reason to leave local mode on its own.
+    assert not hasattr(PageIndexClient(), "api_key")
+
+
+def test_a_client_without_a_key_names_itself(monkeypatch):
+    for name in ("PAGEINDEX_API_KEY", "PAGEINDEX_SEARCH_API_KEY",
+                 "PAGEINDEX_EXTRACT_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    for product in (PageSearchClient, PageExtractClient, PageClassifyClient,
+                    PageSplitClient):
+        for key in (None, ""):
+            with pytest.raises(PageIndexAPIError, match=(
+                    f"^{product.__name__} requires a PageIndex API key")):
+                product(key)
+
+
+def test_a_product_s_client_reads_its_own_older_key_before_the_other_s(monkeypatch):
+    # A person's two keys may belong to two accounts.
+    monkeypatch.delenv("PAGEINDEX_API_KEY", raising=False)
+    monkeypatch.setenv("PAGEINDEX_SEARCH_API_KEY", "pis_live_x")
+    assert PageExtractClient().documents.api_key == "pis_live_x"  # the only one set
+    monkeypatch.setenv("PAGEINDEX_EXTRACT_API_KEY", "pie_live_x")
+    assert PageSearchClient().documents.api_key == "pis_live_x"
+    assert PageExtractClient().documents.api_key == "pie_live_x"
+    monkeypatch.setenv("PAGEINDEX_API_KEY", "pi-env")
+    assert PageSearchClient().documents.api_key == "pi-env"
+    assert PageExtractClient().documents.api_key == "pi-env"
+    assert PageExtractClient("pi-given").documents.api_key == "pi-given"
 
 
 def test_mode_words_normalize_like_the_label(monkeypatch):
@@ -709,15 +751,18 @@ def test_create_node_mapping_reads_get_tree_ranges():
 
 def test_get_page_content(local_client, indexed_doc):
     pages = local_client.get_page_content(indexed_doc, "1")
-    assert len(pages) == 1
-    assert pages[0]["page_index"] == 1
-    assert "Hello page one" in pages[0]["markdown"]
+    assert pages == [{"page": 1, "text": "Hello page one about apples"}]
 
     pages = local_client.get_page_content(indexed_doc, "1-2")
     assert len(pages) == 2
 
     pages = local_client.get_page_content(indexed_doc, "2,1")
-    assert [p["page_index"] for p in pages] == [1, 2]
+    assert [p["page"] for p in pages] == [1, 2]
+
+    pages = local_client.get_page_content(indexed_doc, (1, 2))
+    assert [p["page"] for p in pages] == [1, 2]
+    pages = local_client.get_page_content(indexed_doc, 2)
+    assert [p["page"] for p in pages] == [2]
 
     assert local_client.get_page_content(indexed_doc, "99") == []
 
@@ -773,7 +818,7 @@ def test_local_paths_and_images(local_client, indexed_doc):
     assert local_client.get_document_path(indexed_doc) == "sample.pdf"
     for call in (lambda: local_client.get_folder_path("f-1"),
                  lambda: local_client.get_folder_id("Research"),
-                 lambda: local_client.get_page_image(indexed_doc, 1),
+                 lambda: local_client.page_image_url(indexed_doc, 1),
                  lambda: local_client.get_document_image(indexed_doc, "img-0.jpeg")):
         with pytest.raises(PageIndexAPIError, match="is cloud-only"):
             call()
@@ -899,9 +944,9 @@ def test_submit_survives_pypdf2_lone_surrogates(local_client, sample_pdf,
     monkeypatch.setattr(pageindex.utils, "llm_completion",
                         lambda model, prompt, **kw: "d.")
     doc_id = local_client.submit_document(sample_pdf)["doc_id"]
-    markdown = local_client.get_ocr(doc_id)["result"][0]["markdown"]
-    assert "\ud83d" not in markdown
-    assert markdown.startswith("�ello")
+    text = local_client.get_ocr(doc_id)["result"][0]["text"]
+    assert "\ud83d" not in text
+    assert text.startswith("�ello")
 
 
 def test_page_index_flash_rejects_unknown_optimize():
@@ -1071,18 +1116,20 @@ def test_blank_pdf_rejected(local_client, tmp_path):
 
 def test_get_ocr(local_client, indexed_doc):
     page = local_client.get_ocr(indexed_doc)
-    assert page["result"][0] == {"page_index": 1,
-                                 "markdown": "Hello page one about apples"}
+    assert page["result"][0] == {"page": 1,
+                                 "text": "Hello page one about apples"}
     raw = local_client.get_ocr(indexed_doc, format="raw")
     assert raw["result"] == ("Hello page one about apples\n\n"
                              "Second page about bananas")
     node = local_client.get_ocr(indexed_doc, format="node")
     assert node["result"] == [
-        {"title": "Root Section", "level": 1, "page_index": 1,
+        {"title": "Root Section", "level": 1, "page": 1,
          "text": "Hello page one about applesSecond page about bananas"},
-        {"title": "Child Section", "level": 2, "page_index": 2,
+        {"title": "Child Section", "level": 2, "page": 2,
          "text": "Second page about bananas"},
     ]
+    assert [list(entry) for entry in node["result"]] == [
+        ["title", "level", "page", "text"]] * 2
     with pytest.raises(ValueError):
         local_client.get_ocr(indexed_doc, format="bogus")
 
@@ -1878,14 +1925,37 @@ def test_folders_are_cloud_only(local_client):
     with pytest.raises(PageIndexAPIError, match="cloud-only"):
         local_client.list_folders()
     with pytest.raises(PageIndexAPIError, match="cloud-only"):
+        local_client.delete_folder("f")
+    with pytest.raises(PageIndexAPIError, match="cloud-only"):
         local_client.create_metadata_schema("f", {"year": {"type": "number"}})
     with pytest.raises(PageIndexAPIError, match="cloud-only"):
         local_client.get_metadata_schema("f")
     with pytest.raises(PageIndexAPIError, match="cloud-only"):
         local_client.delete_metadata_schema("f")
-    with pytest.raises(PageIndexAPIError, match="cloud-only"):
+    with pytest.raises(PageIndexAPIError, match="folder_context is cloud-only"):
         local_client.folder_context("f")
     assert local_client.folder_context("root") == ""  # the library itself
+    from pageindex.agent_tools import targeting_block
+    with pytest.raises(PageIndexAPIError, match="folder_id is cloud-only"):
+        targeting_block(local_client, None, folder_id="f")  # chat(folder_id=)
+
+
+def test_collections_are_cloud_only(local_client, sample_pdf):
+    for call in (lambda: local_client.create_collection("papers"),
+                 local_client.list_collections,
+                 lambda: local_client.delete_collection("c"),
+                 lambda: local_client.get_metadata_schema(collection_id="c")):
+        with pytest.raises(PageIndexAPIError, match="cloud-only"):
+            call()
+    with pytest.raises(PageIndexAPIError, match="collection_context is cloud-only"):
+        local_client.collection_context("c")
+    from pageindex.agent_tools import targeting_block
+    with pytest.raises(PageIndexAPIError, match="collection_id is cloud-only"):
+        targeting_block(local_client, None, collection_id="c")  # chat(collection_id=)
+    for call in (lambda: local_client.submit_document(sample_pdf, collection_id="c"),
+                 lambda: local_client.list_documents(collection_id="c")):
+        with pytest.raises(PageIndexAPIError, match="collections are not supported"):
+            call()
 
 
 # ── local: retrieval endpoints are cloud-only ──
@@ -1947,7 +2017,6 @@ def test_cloud_request_wiring(cloud, sample_pdf):
     assert calls[-1]["url"] == "https://api.pageindex.ai/doc/"
     assert calls[-1]["headers"] == {"api_key": "secret"}
     assert calls[-1]["data"] == {"if_retrieval": True}
-    assert "timeout" not in calls[-1]
 
     client.submit_document(sample_pdf, metadata={"project": "alpha"})
     assert calls[-1]["data"]["metadata"] == json.dumps({"project": "alpha"})
@@ -1993,6 +2062,1529 @@ def test_cloud_request_wiring(cloud, sample_pdf):
     client.get_document("pi-1")
     assert calls[-1]["url"] == "https://staging.example/doc/pi-1/metadata/"
     assert calls[-1]["headers"] == {"api_key": "other"}
+
+
+def test_cloud_collection_wiring(cloud, sample_pdf):
+    client, calls, fake = cloud
+
+    fake.payload = {"collection": {"id": "c/1", "name": "papers"}}
+    assert client.create_collection("papers") == fake.payload
+    assert calls[-1]["method"] == "POST"
+    assert calls[-1]["url"] == "https://api.pageindex.ai/collection/"
+    assert calls[-1]["json"] == {"name": "papers"}
+    client.create_collection("papers", description="2024")
+    assert calls[-1]["json"] == {"name": "papers", "description": "2024"}
+
+    fake.payload = {"collections": [], "total": 0}
+    assert client.list_collections() == fake.payload
+    assert calls[-1]["method"] == "GET"
+    assert calls[-1]["url"] == "https://api.pageindex.ai/collections/"
+
+    fake.payload = {"collection_id": "c/1", "deleted": True, "deleted_documents": 2}
+    assert client.delete_collection("c/1") == fake.payload
+    assert calls[-1]["method"] == "DELETE"
+    assert calls[-1]["url"] == "https://api.pageindex.ai/collection/c%2F1/"
+
+    fake.payload = {"doc_id": "pi-1"}
+    client.submit_document(sample_pdf, collection_id="c/1")
+    assert calls[-1]["data"] == {"if_retrieval": True, "collection_id": "c/1"}
+
+    client.list_documents(collection_id="c/1")
+    assert calls[-1]["params"] == {"limit": 50, "offset": 0, "collection_id": "c/1"}
+
+
+@pytest.mark.parametrize("cls", [PageSearchClient, PageExtractClient])
+def test_page_search_and_extract_clients_are_cloud_only(cls, local_client, monkeypatch):
+    with pytest.raises(PageIndexAPIError, match="cloud-only"):
+        cls(client=local_client)
+    with pytest.raises(PageIndexAPIError, match="not both"):
+        cls("secret", client=PageIndexClient(api_key="secret"))
+
+    monkeypatch.setenv("PAGEINDEX_API_KEY", "from-env")
+    assert cls().documents._api.api_key == "from-env"
+    client = cls("given")
+    assert client.documents._api.api_key == "given"
+    documents, other = client.documents, PageIndexClient(api_key="other")
+    with pytest.warns(DeprecationWarning, match=r"\.documents") as record:
+        assert client.pageindex is documents
+        with mock.patch.object(client, "pageindex", other):
+            assert client.documents is other
+    assert client.documents is documents
+    assert record[0].filename == __file__
+    monkeypatch.setenv("PAGEINDEX_API_KEY", "")
+    with pytest.raises(PageIndexAPIError, match="API key"):
+        cls()
+
+
+@pytest.fixture
+def served(monkeypatch):
+    """A cloud client whose requests answers.to(method, path, kw) answers,
+    with a payload, a (status, payload) pair or a FakeResponse."""
+    client = PageIndexClient(api_key="secret")
+    calls = []
+    class Answers:
+        to = staticmethod(lambda method, path, kw: {})
+    def handler(method, url, kw):
+        path = url.replace("https://api.pageindex.ai", "", 1)
+        calls.append({"method": method, "path": path, **kw})
+        answer = Answers.to(method, path, kw)
+        if isinstance(answer, FakeResponse):
+            return answer
+        status, payload = answer if isinstance(answer, tuple) else (200, answer)
+        return FakeResponse(payload, status_code=status, text=json.dumps(payload))
+    _patch_requests(monkeypatch, handler)
+    return client, calls, Answers
+
+
+@pytest.fixture
+def searching(served):
+    client, calls, answers = served
+    return PageSearchClient(client=client), calls, answers
+
+
+@pytest.fixture
+def extracting(served):
+    client, calls, answers = served
+    return PageExtractClient(client=client), calls, answers
+
+
+@pytest.fixture
+def classifying(served, monkeypatch):
+    client, calls, answers = served
+    monkeypatch.setattr("pageindex.page_classify.time.sleep", lambda s: None)
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    return PageClassifyClient(client=client), calls, answers
+
+
+@pytest.fixture
+def splitting(served, monkeypatch):
+    client, calls, answers = served
+    monkeypatch.setattr("pageindex.page_split.time.sleep", lambda s: None)
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    return PageSplitClient(client=client), calls, answers
+
+
+def test_an_upload_to_search_builds_no_index(searching, sample_pdf, monkeypatch):
+    client, calls, answers = searching
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    answers.to = lambda method, path, kw: (
+        {"doc_id": "pi-1", "name": "sample.pdf"} if method == "POST"
+        else {"id": "pi-1", "status": "completed"})
+
+    stored = client.upload(sample_pdf, collection_id="c-1", metadata={"year": 2025})
+
+    posted = {"doc_id": "pi-1", "name": "sample.pdf"}
+    assert stored == {**posted, "id": "pi-1", "status": "completed"}
+    assert (calls[0]["method"], calls[0]["path"]) == ("POST", "/doc/")
+    assert calls[0]["data"] == {"algorithm": "none", "collection_id": "c-1",
+                                "metadata": '{"year": 2025}'}
+    assert [(c["method"], c["path"]) for c in calls[1:]] == [
+        ("GET", "/doc/pi-1/metadata/")]
+
+    del calls[:]
+    client.upload(sample_pdf, wait=False)
+    assert len(calls) == 1 and calls[0]["data"] == {"algorithm": "none"}
+    client.upload(sample_pdf, folder_id="f-1", wait=False)
+    assert calls[-1]["data"] == {"algorithm": "none", "folder_id": "f-1"}
+    assert client.upload(Path(sample_pdf), wait=False) == posted
+    assert client.documents.submit_document(Path(sample_pdf)) == posted
+
+
+@pytest.fixture
+def serving(served, monkeypatch):
+    """served, whose serve(*replies) answers the next requests in turn."""
+    client, calls, answers = served
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    def serve(*replies):
+        del calls[:]
+        replies = iter(replies)
+        answers.to = lambda method, path, kw: next(replies)
+    return client, calls, serve
+
+
+def test_build_outline_builds_the_outline_of_a_document_stored_without_one(serving):
+    client, calls, serve = serving
+    queued = {"doc_id": "pi/1", "index_status": "queued"}
+    read = {"doc_id": "pi/1", "index_status": "completed", "outline_structure": "flat",
+            "tier": "standard", "result": {"pages": 2, "outline": []}}
+
+    serve(dict(queued), {"index_status": "processing"}, dict(read))
+    assert client.build_outline("pi/1") == read
+    assert (calls[0]["method"], calls[0]["path"]) == ("POST", "/doc/pi%2F1/index")
+    assert calls[0]["json"] is None
+    assert [c["path"] for c in calls[1:]] == ["/doc/pi%2F1/?type=outline&format=text"] * 2
+    serve(dict(queued), dict(read))
+    client.build_outline("pi/1", format="json")
+    assert calls[1]["path"] == "/doc/pi%2F1/?type=outline"
+    serve()
+    with pytest.raises(PageIndexAPIError, match='format must be "json" or "text"'):
+        client.build_outline("pi/1", format="md")
+    assert calls == []
+
+    serve(dict(queued))
+    assert client.build_outline("pi/1", wait=False)["index_status"] == "queued"
+    serve(dict(queued), {"index_status": "failed"})
+    with pytest.raises(PageIndexAPIError, match="could not be built"):
+        client.build_outline("pi/1")
+    serve(dict(queued))
+    with pytest.raises(PageIndexAPIError, match="Timed out"):
+        client.build_outline("pi/1", timeout=-1)
+    serve((402, {"detail": "Insufficient credits."}))
+    with pytest.raises(PageIndexAPIError, match="Insufficient credits") as raised:
+        client.build_outline("pi/1")
+    assert raised.value.status_code == 402
+
+
+def test_build_outline_makes_the_outline_the_one_named_or_raises(serving):
+    client, calls, serve = serving
+    queued = {"doc_id": "pi/1", "index_status": "queued", "usage": {"credits": 0.4}}
+    built = {"index_status": "completed", "outline_structure": "hierarchical",
+             "tier": "standard"}
+    kept = {"index_status": "completed", "outline_structure": "flat",
+            "tier": "standard"}
+
+    serve(dict(queued), {"index_status": "processing"}, dict(built))
+    assert client.build_outline("pi/1", "hierarchical") == {
+        **built, "usage": {"credits": 0.4}}
+    assert calls[0]["json"] == {"outline_structure": "hierarchical"}
+    assert len(calls) == 3
+
+    serve({"doc_id": "pi/1", "index_status": "completed"}, dict(built))
+    assert client.build_outline("pi/1", "flat") == built
+    serve(dict(queued), kept)
+    with pytest.raises(PageIndexAPIError, match="keeps the outline it had"):
+        client.build_outline("pi/1", "hierarchical")
+    serve(dict(queued))
+    assert client.build_outline("pi/1", "hierarchical", wait=False) == queued
+
+
+def test_build_outline_index_is_the_deprecated_name_of_build_outline(serving):
+    client, calls, serve = serving
+    serve({"doc_id": "pi-1", "index_status": "queued"})
+
+    with pytest.warns(DeprecationWarning, match=r"now build_outline\(\)") as record:
+        assert client.build_outline_index("pi-1", False)["index_status"] == "queued"
+
+    assert record[0].filename == __file__
+    assert (calls[0]["path"], calls[0]["json"]) == ("/doc/pi-1/index", None)
+    serve((422, {"detail": "Input should be 'flat' or 'hierarchical'"}))
+    with pytest.raises(PageIndexAPIError):
+        client.build_outline("pi-1", False)
+    assert calls[0]["json"] == {"outline_structure": False}
+
+
+def test_get_outline_returns_the_headings_under_result(serving):
+    client, calls, serve = serving
+    read = {"doc_id": "pi/1", "status": "completed", "index_status": "completed",
+            "outline_structure": "flat",
+            "result": {"pages": 2, "outline": [{"title": "Intro", "page": 1}]}}
+
+    serve(dict(read))
+    assert client.get_outline("pi/1", format="json") == read
+    assert (calls[0]["method"], calls[0]["path"]) == ("GET", "/doc/pi%2F1/?type=outline")
+    text = {**read, "result": {"pages": 2, "outline": "p.1 Intro"}}
+    serve(dict(text))
+    assert client.get_outline("pi/1") == text
+    assert calls[0]["path"] == "/doc/pi%2F1/?type=outline&format=text"
+
+    serve({"doc_id": "pi/1", "index_status": "processing", "result": None})
+    assert client.get_outline("pi/1")["index_status"] == "processing"
+    serve({"doc_id": "pi/1", "index_status": "skipped", "result": None})
+    with pytest.raises(PageIndexAPIError, match=r"no outline.*build_outline\(doc_id\)"):
+        client.get_outline("pi/1")
+
+
+def test_build_outline_reads_the_outline_again_after_a_failed_read(serving):
+    client, calls, serve = serving
+    queued = {"doc_id": "pi/1", "index_status": "queued"}
+    bad = (502, {"detail": "Bad gateway"})
+
+    serve(dict(queued), bad, bad, {"index_status": "completed"})
+    assert client.build_outline("pi/1")["index_status"] == "completed"
+    serve(dict(queued), bad, bad, bad)
+    with pytest.raises(PageIndexAPIError,
+                       match=r"read the outline \(doc_id: pi/1\).*Bad gateway") as raised:
+        client.build_outline("pi/1")
+    assert raised.value.status_code == 502
+    serve(dict(queued), (404, {"detail": "Document not found."}))
+    with pytest.raises(PageIndexAPIError, match="Document not found") as raised:
+        client.build_outline("pi/1")
+    assert len(calls) == 2
+    assert "read the outline" not in str(raised.value)
+
+
+def test_a_wait_names_what_it_waited_for_when_reading_it_fails(served, monkeypatch):
+    import requests
+    client, _, answers = served
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    def dropped(method, path, kw):
+        if method == "POST":
+            return {"doc_id": "pi-1", "index_status": "queued"}
+        raise requests.ConnectionError("reset")
+
+    answers.to = dropped
+    for wait, named in ((lambda: client.build_outline("pi-1"), "read the outline"),
+                        (lambda: client.wait_document("pi-1"), "poll document status")):
+        with pytest.raises(PageIndexAPIError, match=rf"{named}.*pi-1.*reset") as raised:
+            wait()
+        assert raised.value.status_code is None
+    answers.to = lambda method, path, kw: (502, {"detail": "Bad gateway"})
+    with pytest.raises(PageIndexAPIError, match="poll document status") as raised:
+        client.wait_document("pi-1")
+    assert raised.value.status_code == 502
+
+
+def test_wait_outline_waits_for_an_outline_being_built(serving):
+    client, calls, serve = serving
+    built = {"index_status": "completed", "outline_structure": "flat",
+             "tier": "standard", "result": {"pages": 2, "outline": []}}
+
+    serve({"index_status": "queued"}, {"index_status": "processing"}, dict(built))
+    assert client.wait_outline("pi/1") == built
+    assert [(c["method"], c["path"]) for c in calls] == [
+        ("GET", "/doc/pi%2F1/?type=outline&format=text")] * 3
+    serve({"index_status": "queued"}, dict(built))
+    client.wait_outline("pi/1", format="json")
+    assert [c["path"] for c in calls] == ["/doc/pi%2F1/?type=outline"] * 2
+
+    serve({"index_status": "skipped"})
+    with pytest.raises(PageIndexAPIError, match="has no outline"):
+        client.wait_outline("pi/1")
+    serve({"index_status": "queued"}, {"index_status": "failed"})
+    with pytest.raises(PageIndexAPIError, match="could not be built"):
+        client.wait_outline("pi/1")
+    serve({"index_status": "queued"})
+    with pytest.raises(PageIndexAPIError, match="Timed out"):
+        client.wait_outline("pi/1", timeout=-1)
+
+    # the hierarchical outline asked for could not be built: the flat one is kept
+    serve({"index_status": "queued"}, dict(built))
+    with pytest.raises(PageIndexAPIError, match="keeps the outline it had"):
+        client.wait_outline("pi/1", outline_structure="hierarchical")
+    serve(dict(built))
+    assert client.wait_outline("pi/1", outline_structure="flat") == built
+    assert len(calls) == 1
+    serve({"index_status": "queued"}, {**built, "tier": "lite"})
+    with pytest.raises(PageIndexAPIError, match="The standard flat outline could not be built"):
+        client.wait_outline("pi/1", outline_structure="flat")
+
+
+def test_delete_folder(served):
+    client, calls, answers = served
+    gone = {"folder_id": "f/1", "deleted": True, "deleted_documents": 2,
+            "deleted_folders": 1, "surviving_folders": 0}
+
+    answers.to = lambda method, path, kw: gone
+    assert client.delete_folder("f/1") == gone
+    assert (calls[-1]["method"], calls[-1]["path"]) == ("DELETE", "/folder/f%2F1/")
+
+    answers.to = lambda method, path, kw: (
+        409, {"detail": {"message": "documents are still processing"}})
+    with pytest.raises(PageIndexAPIError, match="still processing") as raised:
+        client.delete_folder("f/1")
+    assert raised.value.status_code == 409
+
+
+def test_a_folder_or_collection_delete_sent_again_after_a_server_error_adds_up_its_counts(
+        served, monkeypatch):
+    client, calls, answers = served
+    monkeypatch.setattr("pageindex.cloud_api.time.sleep", lambda s: None)
+
+    def tries(*replies):
+        replies = iter(replies)
+        def answer(method, path, kw):
+            status, payload = next(replies)
+            reply = FakeResponse(payload, status_code=status, text=json.dumps(payload))
+            if isinstance(payload, str):
+                reply.json = lambda: json.loads(payload)
+            reply.headers = {}
+            return reply
+        answers.to = answer
+        calls.clear()
+
+    part = (500, {"detail": {"code": "folder_delete_incomplete", "deleted_documents": 6,
+                             "deleted_folders": 0, "surviving_folders": 2}})
+    tries(part, (200, {"folder_id": "f/1", "deleted": True, "deleted_documents": 4,
+                       "deleted_folders": 2, "surviving_folders": 0}))
+    assert client.delete_folder("f/1") == {"folder_id": "f/1", "deleted": True,
+                                           "deleted_documents": 10, "deleted_folders": 2,
+                                           "surviving_folders": 0}
+    assert len(calls) == 2
+
+    tries(part, part, part)
+    with pytest.raises(PageIndexAPIError, match=re.escape(
+            "Over 3 tries: {'deleted_documents': 18, 'deleted_folders': 0}.")) as raised:
+        client.delete_folder("f/1")
+    assert (raised.value.status_code, len(calls)) == (500, 3)
+
+    tries((409, {"detail": {"deleted_documents": 1, "deleted_folders": 0}}))
+    with pytest.raises(PageIndexAPIError) as raised:
+        client.delete_folder("f/1")
+    assert (raised.value.status_code, len(calls), "tries" in str(raised.value)) == (409, 1, False)
+
+    tries((502, "<html>Bad gateway</html>"),
+          (200, {"collection_id": "c/1", "deleted": True, "deleted_documents": 3}))
+    assert client.delete_collection("c/1")["deleted_documents"] == 3
+    tries((500, {"detail": {"deleted_documents": 2}}), (409, {"detail": {"deleted_documents": 1}}))
+    with pytest.raises(PageIndexAPIError, match=re.escape("Over 2 tries: {'deleted_documents': 3}.")):
+        client.delete_collection("c/1")
+
+
+def test_a_pdf_sent_with_a_job_is_read_for_it_alone(
+        extracting, classifying, splitting, sample_pdf):
+    calls, answers = extracting[1], extracting[2]
+    answers.to = lambda method, path, kw: (
+        202, {"id": "job_1", "status": "pending", "doc_id": None})
+    jobs = (
+        ("/extract/", lambda **kw: extracting[0].extract(
+            sample_pdf, {"type": "object"}, wait=False, **kw)),
+        ("/classify/", lambda **kw: classifying[0].classify(
+            sample_pdf, ["invoice"], wait=False, **kw)),
+        ("/split/", lambda **kw: splitting[0].split(sample_pdf, wait=False, **kw)),
+    )
+
+    for path, job in jobs:
+        del calls[:]
+        job()
+        job(persist_results=True)
+        # an earlier SDK's place for the document is warned about, and not sent
+        with pytest.warns(FutureWarning,
+                          match=r"no longer used.*PageSearchClient\.upload\(\)"
+                                r".*collection by ID.*get_collection_id\(name\)") as record:
+            job(collection="Mine", folder_id="f-1")
+        assert [w.filename for w in record
+                if w.category is FutureWarning] == [__file__]
+        assert [(c["method"], c["path"], c["files"]["file"][0]) for c in calls] == [
+            ("POST", path, "sample.pdf")] * 3
+        assert [set(c["data"]) for c in calls] == [
+            {"configuration"}, {"configuration", "persist_results"}, {"configuration"}]
+        assert calls[1]["data"]["persist_results"] == "true"
+
+
+def test_classify_and_split_jobs_are_deleted_by_id(classifying, splitting):
+    calls, answers = classifying[1], classifying[2]
+    answers.to = lambda method, path, kw: {"id": "job/1", "deleted": True}
+
+    assert classifying[0].delete_classify("job/1") == {"id": "job/1", "deleted": True}
+    assert splitting[0].delete_split("job/1") == {"id": "job/1", "deleted": True}
+    assert [(c["method"], c["path"]) for c in calls] == [
+        ("DELETE", "/classify/job%2F1/"), ("DELETE", "/split/job%2F1/")]
+    answers.to = lambda method, path, kw: (409, {"detail": "Split job job_1 is running"})
+    with pytest.raises(PageIndexAPIError, match="is running") as raised:
+        splitting[0].delete_split("job_1")
+    assert raised.value.status_code == 409
+
+
+def test_an_upload_that_names_its_outline_waits_for_it_too(serving, sample_pdf):
+    client, calls, serve = serving
+    stored = {"doc_id": "pi-1", "name": "sample.pdf"}
+    ready = {"id": "pi-1", "status": "completed"}
+
+    serve(dict(stored), dict(ready), {"index_status": "processing"},
+          {"index_status": "completed", "outline_structure": "hierarchical",
+           "tier": "standard"})
+    assert client.submit_document(
+        sample_pdf, outline_structure="hierarchical", wait=True) == {**stored, **ready}
+    assert calls[0]["data"] == {"if_retrieval": True,
+                                "outline_structure": "hierarchical"}
+    assert [c["path"] for c in calls[2:]] == ["/doc/pi-1/?type=outline"] * 2
+
+    serve(dict(stored), dict(ready), {"index_status": "failed"})
+    with pytest.raises(PageIndexAPIError, match="could not be built"):
+        client.submit_document(sample_pdf, outline_structure="flat", wait=True)
+    serve(dict(stored))
+    client.submit_document(sample_pdf, outline_structure="flat")
+    assert len(calls) == 1
+    serve(dict(stored), dict(ready))
+    client.submit_document(sample_pdf, wait=True)
+    assert len(calls) == 2
+
+    serve()
+    with pytest.raises(PageIndexAPIError, match="mode='flash'"):
+        client.submit_document(sample_pdf, mode="flash", outline_structure="flat")
+    assert calls == []
+
+
+def test_get_tree_of_a_document_without_an_outline_says_how_to_build_it(served):
+    client, _, answers = served
+    answers.to = lambda method, path, kw: {
+        "doc_id": "pi-1", "status": "completed", "index_status": "skipped"}
+    with pytest.raises(PageIndexAPIError,
+                       match=r"no outline.*build_outline\(doc_id\)"):
+        client.get_tree("pi-1")
+    with pytest.raises(PageIndexAPIError, match="no outline"):
+        client.get_document_structure("pi-1")
+
+    answers.to = lambda method, path, kw: {
+        "doc_id": "pi-1", "status": "completed", "index_status": "processing"}
+    assert client.get_tree("pi-1")["index_status"] == "processing"
+
+
+def test_outlines_are_built_in_the_cloud(local_client, sample_pdf):
+    with pytest.raises(PageIndexAPIError, match="build_outline is cloud-only"):
+        local_client.build_outline("d")
+    with pytest.raises(PageIndexAPIError, match="wait_outline is cloud-only"):
+        local_client.wait_outline("d")
+    for name, value in (("outline_structure", "flat"), ("tier", "lite")):
+        with pytest.raises(PageIndexAPIError, match=f"{name} is not supported"):
+            local_client.submit_document(sample_pdf, **{name: value})
+
+
+def test_a_local_documents_outline_is_its_trees_headings(local_client, indexed_doc):
+    read = local_client.get_outline(indexed_doc, "json")
+
+    assert (read["outline_structure"], read["tier"]) == ("hierarchical", None)
+    assert read["result"] == {"pages": 2, "outline": [
+        {"title": "Root Section", "level": 1, "page": 1},
+        {"title": "Child Section", "level": 2, "page": 2}]}
+    assert local_client.get_outline(indexed_doc)["result"]["outline"] == (
+        "Root Section p.1\n    Child Section p.2")
+    flat = local_client.get_outline(indexed_doc, "text", outline_structure="flat")
+    assert flat["outline_structure"] == "flat"
+    assert flat["result"]["outline"] == "p.1 Root Section\np.2 Child Section"
+    with pytest.raises(PageIndexAPIError, match='format must be "json" or "text"'):
+        local_client.get_outline(indexed_doc, "flat")
+    with pytest.raises(PageIndexAPIError, match='outline_structure must be "flat"'):
+        local_client.get_outline(indexed_doc, outline_structure="Flat")
+    with pytest.raises(PageIndexAPIError, match="Document not found") as raised:
+        local_client.get_outline("pi-missing")
+    assert raised.value.status_code == 404
+
+
+def test_a_hierarchical_outline_serves_as_the_flat_one(serving):
+    client, calls, serve = serving
+    read = {"doc_id": "pi-1", "status": "completed", "index_status": "completed",
+            "outline_structure": "hierarchical", "tier": "pro",
+            "result": {"pages": 3, "outline": [
+                {"title": "Our Company", "level": 1, "page": 1},
+                {"title": "Data  Center", "level": 2, "page": 1}]}}
+
+    serve(json.loads(json.dumps(read)))
+    flat = client.get_outline("pi-1", "text", outline_structure="flat")
+    assert calls[0]["path"] == "/doc/pi-1/?type=outline"
+    assert flat["outline_structure"] == "flat"
+    assert flat["result"]["outline"] == "p.1 Our Company|Data Center"
+    serve(json.loads(json.dumps(read)))
+    assert client.get_outline("pi-1", "json", outline_structure="hierarchical") == read
+    serve({**read, "outline_structure": "flat"})
+    with pytest.raises(PageIndexAPIError,
+                       match=r'build_outline\(doc_id, "hierarchical"\)'):
+        client.get_outline("pi-1", outline_structure="hierarchical")
+
+
+def test_build_outline_builds_the_tier_named_or_raises(serving):
+    client, calls, serve = serving
+    queued = {"doc_id": "pi-1", "index_status": "queued"}
+
+    pro = {"index_status": "completed", "outline_structure": "flat", "tier": "pro"}
+    serve(dict(queued), dict(pro))
+    assert client.build_outline("pi-1", tier="pro") == pro
+    assert calls[0]["json"] == {"tier": "pro"}
+    serve(dict(queued), {"index_status": "completed",
+                         "outline_structure": "hierarchical", "tier": "standard"})
+    with pytest.raises(PageIndexAPIError, match="The pro flat outline could not be built"):
+        client.build_outline("pi-1", "flat", tier="pro")
+    assert calls[0]["json"] == {"outline_structure": "flat", "tier": "pro"}
+    # A higher tier serves a lower one.
+    hierarchical = {**pro, "outline_structure": "hierarchical"}
+    serve({"doc_id": "pi-1", "index_status": "completed"}, dict(hierarchical))
+    assert client.build_outline("pi-1", "flat", tier="lite") == hierarchical
+    serve(dict(queued), {"index_status": "completed",
+                         "outline_structure": "flat", "tier": "lite"})
+    with pytest.raises(PageIndexAPIError, match="The standard flat outline could not be built"):
+        client.build_outline("pi-1", "flat")
+
+
+def test_an_upload_that_names_its_tier_waits_for_that_outline(serving, sample_pdf):
+    client, calls, serve = serving
+    stored = {"doc_id": "pi-1", "name": "sample.pdf"}
+    ready = {"id": "pi-1", "status": "completed"}
+
+    serve(dict(stored), dict(ready),
+          {"index_status": "completed", "outline_structure": "flat", "tier": "lite"})
+    assert client.submit_document(sample_pdf, tier="lite", wait=True) == {**stored, **ready}
+    assert calls[0]["data"] == {"if_retrieval": True, "tier": "lite"}
+    serve(dict(stored), dict(ready),
+          {"index_status": "completed", "outline_structure": "flat", "tier": "lite"})
+    with pytest.raises(PageIndexAPIError, match="The standard flat outline could not be built"):
+        client.submit_document(sample_pdf, outline_structure="flat", wait=True)
+    serve()
+    with pytest.raises(PageIndexAPIError, match="tier names the outline"):
+        client.submit_document(sample_pdf, mode="flash", tier="lite")
+
+
+@pytest.fixture
+def outlining(served, monkeypatch):
+    client, calls, answers = served
+    monkeypatch.setattr("pageindex.page_outline.time.sleep", lambda s: None)
+    return PageOutlineClient(client=client), calls, answers
+
+
+def test_outline_sends_the_pdf_and_waits_for_its_job(outlining, sample_pdf):
+    client, calls, answers = outlining
+    pending = {"id": "otl_1", "status": "pending",
+               "outline_structure": "hierarchical", "tier": "pro"}
+    done = {**pending, "status": "completed", "usage": {"pages": 2, "credits": 1.0},
+            "result": {"pages": 2, "outline": "Hello p.1"}}
+    replies = iter([(202, pending), {**pending, "status": "running"}, done])
+    answers.to = lambda method, path, kw: next(replies)
+
+    job = client.outline(sample_pdf, tier="pro", outline_structure="hierarchical")
+
+    assert job == done
+    assert (calls[0]["method"], calls[0]["path"]) == ("POST", "/outline/")
+    assert calls[0]["data"] == {"outline_structure": "hierarchical", "tier": "pro"}
+    assert [c["path"] for c in calls[1:]] == ["/outline/otl_1/?format=text"] * 2
+
+
+def test_an_outline_job_that_fails_raises_its_error(outlining, sample_pdf):
+    client, calls, answers = outlining
+    answers.to = lambda method, path, kw: (
+        (202, {"id": "otl_1", "status": "pending"}) if method == "POST" else
+        {"id": "otl_1", "status": "failed",
+         "error_message": "Lite found no text layer in the PDF."})
+
+    with pytest.raises(PageIndexAPIError, match="otl_1 failed: Lite found no text"):
+        client.outline(sample_pdf, tier="lite")
+    assert client.outline(sample_pdf, wait=False)["status"] == "pending"
+    assert calls[-1]["data"] == {}
+    client.outline(sample_pdf, wait=False, cache=False)
+    assert calls[-1]["data"] == {"cache": "false"}
+    client.outline(sample_pdf, wait=False, persist_results=True)
+    assert calls[-1]["data"] == {"persist_results": "true"}
+
+
+def test_outline_of_an_uploaded_document_waits_for_it_to_be_ready(outlining, monkeypatch):
+    client, calls, answers = outlining
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    not_ready = 409, {"detail": "The document's pages are not ready."}
+    pending = {"id": "otl_1", "status": "pending", "doc_id": "pi-1"}
+    done = {**pending, "status": "completed", "result": {"pages": 2, "outline": "p.1 Hello"}}
+    replies = iter([not_ready, {"status": "processing"}, {"status": "completed"},
+                    (202, pending), done])
+    answers.to = lambda method, path, kw: next(replies)
+
+    assert client.outline("pi-1", tier="pro") == done
+    assert [(c["method"], c["path"]) for c in calls] == [
+        ("POST", "/outline/"), ("GET", "/doc/pi-1/metadata/"),
+        ("GET", "/doc/pi-1/metadata/"), ("POST", "/outline/"),
+        ("GET", "/outline/otl_1/?format=text")]
+    assert "files" not in calls[0]
+    assert calls[0]["data"] == calls[3]["data"] == {"tier": "pro", "doc_id": "pi-1"}
+
+    # without wait the refusal stands; a PDF's path that is not there is no doc_id
+    del calls[:]
+    answers.to = lambda method, path, kw: not_ready
+    with pytest.raises(PageIndexAPIError, match="not ready") as raised:
+        client.outline("pi-1", wait=False)
+    assert raised.value.status_code == 409 and len(calls) == 1
+    with pytest.raises(FileNotFoundError):
+        client.outline("missing.pdf")
+    assert len(calls) == 1
+
+
+def test_an_outline_made_before_is_read_in_the_format_asked_for(outlining, sample_pdf):
+    client, calls, answers = outlining
+    made = {"id": "otl_2", "status": "completed", "usage": {"pages": 2, "credits": 0},
+            "result": {"pages": 2, "outline": [{"title": "Hello", "page": 1}]}}
+    text = {**made, "result": {"pages": 2, "outline": "p.1 Hello"}}
+    answers.to = lambda method, path, kw: (202, made) if method == "POST" else text
+
+    assert client.outline(sample_pdf) == text
+    assert calls[-1]["path"] == "/outline/otl_2/?format=text"
+    assert client.outline(sample_pdf, format="json") == made
+    assert calls[-1]["method"] == "POST"
+
+
+def test_outline_jobs_are_read_waited_for_and_deleted_by_id(outlining):
+    client, calls, answers = outlining
+    answers.to = lambda method, path, kw: {"id": "otl_1", "status": "completed"}
+
+    client.get_outline("otl_1")
+    client.wait_outline("otl_1", format="json")
+    answers.to = lambda method, path, kw: {"id": "otl_1", "deleted": True}
+    assert client.delete_outline("otl_1") == {"id": "otl_1", "deleted": True}
+    assert [(c["method"], c["path"]) for c in calls] == [
+        ("GET", "/outline/otl_1/?format=text"), ("GET", "/outline/otl_1/"),
+        ("DELETE", "/outline/otl_1/")]
+    answers.to = lambda method, path, kw: (409, {"detail": "Outline job otl_1 is running"})
+    with pytest.raises(PageIndexAPIError) as raised:
+        client.delete_outline("otl_1")
+    assert raised.value.status_code == 409
+
+
+def test_an_outline_format_it_does_not_know_is_refused_before_a_job(outlining, sample_pdf):
+    client, calls, _ = outlining
+    for ask in (lambda: client.outline(sample_pdf, format="md"),
+                lambda: client.outline(sample_pdf, format="md", wait=False),
+                lambda: client.wait_outline("otl_1", format="md"),
+                lambda: client.get_outline("otl_1", format="md")):
+        with pytest.raises(PageIndexAPIError, match='format must be "json" or "text"'):
+            ask()
+    assert calls == []
+
+
+def test_a_local_outline_is_lites_made_by_flash(sample_pdf, tmp_path, monkeypatch):
+    from tests.conftest import build_pdf
+    from tests.test_flash_extraction import _layout_pdf
+    monkeypatch.delenv("PAGEINDEX_API_KEY", raising=False)
+    client = PageOutlineClient(mode="local")
+    memo = tmp_path / "memo.pdf"
+    memo.write_bytes(_layout_pdf([("Mission", ["The launch is named Skylark."]),
+                                  ("Budget", ["The budget is 420 euros."]),
+                                  ("Team", ["The lead is Ada."])]))
+
+    job = client.outline(memo, format="json")
+
+    assert (job["status"], job["outline_structure"], job["tier"]) == (
+        "completed", "flat", "lite")
+    assert job["result"] == {"pages": 3, "outline": [
+        {"title": "Preface", "page": 1}, {"title": "Budget", "page": 2},
+        {"title": "Team", "page": 3}]}
+    assert client.outline(memo)["result"]["outline"].startswith("p.1 ")
+    for asked, said in (({"tier": "pro"}, "cloud-only"),
+                        ({"persist_results": True}, "persist_results is cloud-only"),
+                        ({"outline_structure": "hierarchical"}, "flat outlines only"),
+                        ({"format": "TEXT"}, 'format must be "json" or "text"')):
+        with pytest.raises(PageIndexAPIError, match=said):
+            client.outline(memo, **asked)
+    scan = tmp_path / "scan.pdf"
+    scan.write_bytes(build_pdf(["", ""]))
+    # The scan has no text; sample.pdf's text has no structure, so Flash
+    # titles its pages "Page 1" and "Page 2", which are no headings
+    for pdf in (scan, sample_pdf):
+        with pytest.raises(PageIndexAPIError, match="Lite found no headings"):
+            client.outline(pdf)
+    for method in (client.get_outline, client.wait_outline, client.delete_outline):
+        with pytest.raises(PageIndexAPIError, match="cloud-only"):
+            method("otl_1")
+    with pytest.raises(FileNotFoundError):
+        client.outline(tmp_path / "missing.pdf")
+
+
+def test_an_outline_client_works_through_one_client_or_key(monkeypatch):
+    with pytest.raises(PageIndexAPIError, match="not both"):
+        PageOutlineClient("secret", client=PageIndexClient(api_key="secret"))
+    assert PageOutlineClient("secret")._api is not None
+    assert PageOutlineClient(client=PageIndexClient())._api is None
+    monkeypatch.delenv("PAGEINDEX_API_KEY", raising=False)
+    for mode in (None, "cloud"):
+        with pytest.raises(PageIndexAPIError, match='requires a PageIndex API key.*mode="local"'):
+            PageOutlineClient(mode=mode)
+    assert PageOutlineClient(mode="local")._api is None
+    monkeypatch.setenv("PAGEINDEX_API_KEY", "secret")
+    assert PageOutlineClient()._api is not None
+    assert PageOutlineClient(mode="local")._api is None
+    assert PageOutlineClient(client=PageIndexClient())._api is None
+    for given in ({"api_key": "secret", "mode": "local"},
+                  {"client": PageIndexClient(api_key="secret"), "mode": "local"},
+                  {"client": PageIndexClient(), "mode": "cloud"}):
+        with pytest.raises(PageIndexAPIError, match="disagrees"):
+            PageOutlineClient(**given)
+    assert PageOutlineClient(mode=" Local")._api is None
+    with pytest.raises(PageIndexAPIError, match='"mode" must be'):
+        PageOutlineClient(mode="Lokal")
+
+
+def test_a_tuple_of_pages_is_a_range_of_two(served):
+    client, calls, _ = served
+    for read in (
+        lambda pages: client.get_page_content("pi-1", pages),
+        lambda pages: PageSearchClient(client=client).search(
+            "revenue?", doc_id="pi-1", pages=pages),
+        lambda pages: PageExtractClient(client=client).extract(
+            "pi-1", {"type": "object"}, pages=pages),
+        lambda pages: PageClassifyClient(client=client).classify(
+            "pi-1", ["invoice"], pages=pages),
+    ):
+        for pages in ((5, 7, 9), (5,), ()):
+            with pytest.raises(PageIndexAPIError, match=r"range, \(first, last\)"):
+                read(pages)
+    assert calls == []
+
+
+def test_page_text_comes_as_page_and_text(served):
+    client, calls, answers = served
+    wire = [{"page_index": 1, "markdown": "Revenue", "images": []},
+            {"page_index": 2, "markdown": "Costs", "images": []}]
+    answers.to = lambda method, path, kw: {
+        "doc_id": "pi-1", "status": "completed", "retrieval_ready": True,
+        "result": [dict(entry) for entry in wire]}
+
+    assert client.get_ocr("pi-1")["result"] == [
+        {"page": 1, "text": "Revenue", "images": []},
+        {"page": 2, "text": "Costs", "images": []}]
+    [page] = client.get_page_content("pi-1", 2)
+    assert json.loads(json.dumps(page)) == {"page": 2, "text": "Costs", "images": []}
+
+    with pytest.warns(DeprecationWarning) as record:
+        assert page["markdown"] == "Costs"
+        assert page.get("page_index") == 2
+        assert "markdown" in page
+    assert [str(w.message) for w in record] == [
+        "'markdown' is now 'text'; 'markdown' will be removed in a future release.",
+        "'page_index' is now 'page'; 'page_index' will be removed in a future release.",
+        "'markdown' is now 'text'; 'markdown' will be removed in a future release."]
+    assert {w.filename for w in record} == {__file__}
+    with pytest.raises(KeyError):
+        page["bogus"]
+    assert page.get("bogus", "-") == "-" and "bogus" not in page
+
+
+def test_search_one_document(searching):
+    client, calls, answers = searching
+    info = {"id": "pi/1", "name": "q1.pdf", "pageNum": 20, "folderId": "f-1",
+            "collectionId": None, "metadata": {"year": 2025}, "status": "completed"}
+    pages = [{"page": 4, "relevance": 0.9, "read": "text"}]
+    more = [{"page": 7, "relevance": 0.2, "read": "image"}]
+    usage = {"pages": 20, "questions": 1, "billable_pages": 19, "credits": 0.19,
+             "balance": 99.81}
+    answers.to = lambda method, path, kw: info if method == "GET" else {
+        "id": "srch_1", "doc_id": "pi/1",
+        "results": [{"question": "revenue?", "pages": pages, "more_pages": more}],
+        "failed_pages": [9], "usage": usage, "seconds": 1.2}
+
+    for pages, sent in (("5", (5, 5)), (5, (5, 5)), ("2-21", (2, 21)),
+                        ((30, None), (30, None)), ((None, 9), (None, 9))):
+        client.search("revenue?", doc_id="pi/1", pages=pages)
+        assert (calls[-1]["json"].get("start_page"),
+                calls[-1]["json"].get("end_page")) == sent
+
+    found = client.search("revenue?", doc_id="pi/1", pages=(2, 21))
+
+    assert (calls[-1]["method"], calls[-1]["path"]) == ("POST", "/doc/pi%2F1/page-search/")
+    assert calls[-1]["json"] == {"questions": ["revenue?"], "include_text": False,
+                                 "start_page": 2, "end_page": 21}
+    assert found == {
+        "id": "srch_1",
+        "results": [{"question": "revenue?", "documents": [{
+            "id": "pi/1", "name": "q1.pdf", "pageNum": 20, "folderId": "f-1",
+            "collectionId": None, "metadata": {"year": 2025}, "relevance": None,
+            "pages": pages, "more_pages": more, "failed_pages": [9]}]}],
+        "failed_documents": [],
+        "processing_documents": [],
+        "usage": {"documents": 0, "billable_documents": 0, **usage},
+        "seconds": 1.2,
+    }
+
+
+def _found_document(doc_id, relevance):
+    return {"id": doc_id, "name": f"{doc_id}.pdf", "pageNum": 10, "folderId": None,
+            "collectionId": "c-1", "metadata": None, "relevance": relevance}
+
+
+def _documents_found(first, second):
+    return {"id": "srch_d",
+            "results": [{"question": "q1", "documents": first, "more_documents": []},
+                        {"question": "q2", "documents": second, "more_documents": []}],
+            "failed_documents": ["x"], "processing_documents": ["y"],
+            "usage": {"documents": 4, "questions": 2, "billable_documents": 3,
+                      "credits": 0.12, "balance": 50.0},
+            "seconds": 0.5}
+
+
+def _pages_found(path, kw):
+    doc_id = path.split("/")[2]
+    return {"id": f"srch_{doc_id}", "doc_id": doc_id,
+            "results": [{"question": q, "pages": [{"page": int(q[1]), "relevance": 0.9,
+                                                   "read": "text"}]}
+                        for q in kw["json"]["questions"]],
+            "failed_pages": [], "seconds": 1.0,
+            "usage": {"pages": 10, "questions": len(kw["json"]["questions"]),
+                      "billable_pages": 10, "credits": 0.11, "balance": 49.89}}
+
+
+def test_search_across_documents(searching):
+    client, calls, answers = searching
+    a, b, c = (_found_document(doc_id, r) for doc_id, r in (("a", 0.9), ("b", 0.8), ("c", 0.7)))
+    judged = _documents_found([a, b, c], [b])
+    def to(method, path, kw):
+        if path == "/docs/search/":
+            return judged
+        if path.startswith("/doc/a/"):
+            return 409, {"detail": "The document's pages are not ready."}
+        return _pages_found(path, kw)
+    answers.to = to
+
+    found = client.search(["q1", "q2"], collection_id="c-1", filter={"year": 2025},
+                          max_documents=2, top_k=5, include_text=True)
+
+    assert calls[0]["json"] == {"questions": ["q1", "q2"], "collection_id": "c-1",
+                                "recursive": False, "metadata_filter": {"year": 2025}}
+    # each question opens its two most relevant; one both chose is searched once
+    opened = {call["path"]: call["json"] for call in calls[1:]}
+    assert opened == {
+        "/doc/a/page-search/": {"questions": ["q1"], "top_k": 5, "include_text": True},
+        "/doc/b/page-search/": {"questions": ["q1", "q2"], "top_k": 5, "include_text": True},
+    }
+    page = lambda n: [{"page": n, "relevance": 0.9, "read": "text"}]
+    assert found["results"] == [
+        {"question": "q1", "documents": [{**b, "pages": page(1), "failed_pages": []}]},
+        {"question": "q2", "documents": [{**b, "pages": page(2), "failed_pages": []}]},
+    ]
+    assert found["id"] == "srch_d"
+    assert found["failed_documents"] == ["x", "a"]
+    assert found["processing_documents"] == ["y"]
+    assert found["usage"] == {"documents": 4, "billable_documents": 3, "pages": 10,
+                              "billable_pages": 10, "questions": 2, "credits": 0.23,
+                              "balance": 49.89}
+
+    del calls[:]
+    found = client.search(["q1", "q2"], doc_id=["a", "b"], document_top_k=1)
+    assert calls[0]["json"] == {"questions": ["q1", "q2"], "document_ids": ["a", "b"],
+                                "recursive": False, "top_k": 1}
+    # exactly one a question: q1's is the one that cannot be searched
+    assert [len(item["documents"]) for item in found["results"]] == [0, 1]
+
+
+def test_search_across_documents_raises_what_it_cannot_answer(searching):
+    client, _, answers = searching
+    judged = _documents_found([_found_document("a", 0.9), _found_document("b", 0.8)], [])
+
+    # out of credits part-way: never an answer with documents missing
+    answers.to = lambda method, path, kw: (
+        judged if path == "/docs/search/"
+        else (402, {"detail": "Insufficient credits."}) if path.startswith("/doc/b/")
+        else _pages_found(path, kw))
+    with pytest.raises(PageIndexAPIError, match="Insufficient credits") as raised:
+        client.search(["q1", "q2"])
+    assert raised.value.status_code == 402
+
+    # no document's pages could be searched
+    answers.to = lambda method, path, kw: (
+        judged if path == "/docs/search/" else (503, {"detail": "try again"}))
+    with pytest.raises(PageIndexAPIError, match="try again") as raised:
+        client.search(["q1", "q2"])
+    assert raised.value.status_code == 503
+
+    # no document likely to answer: nothing to search, and nothing failed
+    answers.to = lambda method, path, kw: _documents_found([], [])
+    assert client.search(["q1", "q2"])["results"] == [
+        {"question": "q1", "documents": []}, {"question": "q2", "documents": []}]
+
+
+def test_search_refuses_arguments_that_do_not_go_together(searching):
+    client, calls, _ = searching
+    for kwargs in ({"doc_id": "d", "collection_id": "c"},
+                   {"doc_id": "d", "max_documents": 2},
+                   {"doc_id": "d", "recursive": True},
+                   {"pages": 2},
+                   {"doc_id": ["d"], "pages": "2-5"},
+                   {"collection_id": "c", "pages": (1, 2)},
+                   {"doc_id": "d", "pages": "two"},
+                   {"doc_id": "d", "pages": "3-"},
+                   {"doc_id": "d", "pages": 2, "start_page": 2},
+                   {"max_documents": 2, "document_top_k": 2},
+                   {"max_documents": 11},
+                   {"document_top_k": 0}):
+        with pytest.raises(PageIndexAPIError):
+            client.search("q", **kwargs)
+    assert calls == []
+
+
+def test_search_documents_wiring(searching):
+    client, calls, answers = searching
+    answers.to = lambda method, path, kw: {"id": "srch_1", "results": []}
+
+    assert client.search_documents(
+        "q", collection_id="c-1", filter={"year": 2025}, top_k=5,
+    ) == {"id": "srch_1", "results": []}
+    assert (calls[-1]["method"], calls[-1]["path"]) == ("POST", "/docs/search/")
+    assert calls[-1]["json"] == {"questions": ["q"], "collection_id": "c-1",
+                                 "recursive": False, "metadata_filter": {"year": 2025},
+                                 "top_k": 5}
+
+    client.search_documents(["a", "b"], doc_id=["d1"], folder_id="f-1", recursive=True)
+    assert calls[-1]["json"] == {"questions": ["a", "b"], "document_ids": ["d1"],
+                                 "folder_id": "f-1", "recursive": True}
+    client.search_documents("q", doc_id="d1")
+    assert calls[-1]["json"]["document_ids"] == ["d1"]
+
+
+def test_the_earlier_parameter_names_still_work_and_warn(searching, sample_pdf):
+    client, calls, answers = searching
+    answers.to = lambda method, path, kw: (
+        {"doc_id": "pi-1", "name": "sample.pdf"} if path == "/doc/"
+        else {"id": "d1", "name": "d1.pdf", "status": "completed"} if method == "GET"
+        else _documents_found([], []) if path == "/docs/search/"
+        else _pages_found(path, kw))
+
+    def warned(call, *renames):
+        with pytest.warns(DeprecationWarning) as record:
+            call()
+        told = [w for w in record if w.category is DeprecationWarning]
+        assert [str(w.message).split(";")[0] for w in told] == list(renames)
+        assert {w.filename for w in told} == {__file__}
+
+    warned(lambda: client.upload(sample_pdf, collection="c-1", wait=False),
+           "upload(collection=) is now upload(collection_id=)")
+    assert calls[-1]["data"] == {"algorithm": "none", "collection_id": "c-1"}
+
+    warned(lambda: client.search("q1", document="d1"),
+           "search(document=) is now search(doc_id=)")
+    assert calls[-1]["path"] == "/doc/d1/page-search/"
+
+    warned(lambda: client.search("q1", doc_id="d1", start_page=2, end_page=3),
+           "search(start_page=, end_page=) is now search(pages=)")
+    assert (calls[-1]["json"]["start_page"], calls[-1]["json"]["end_page"]) == (2, 3)
+
+    warned(lambda: client.search(["q1", "q2"], documents=["d1"],
+                                 collection="c-1", folder="f-1"),
+           "search(documents=) is now search(doc_id=)",
+           "search(collection=) is now search(collection_id=)",
+           "search(folder=) is now search(folder_id=)")
+    scope = {"document_ids": ["d1"], "collection_id": "c-1", "folder_id": "f-1",
+             "recursive": False}
+    assert calls[-1]["json"] == {"questions": ["q1", "q2"], **scope}
+
+    warned(lambda: client.search_documents("q", document_ids=["d1"],
+                                           collection="c-1", folder="f-1"),
+           "search_documents(document_ids=) is now search_documents(doc_id=)",
+           "search_documents(collection=) is now search_documents(collection_id=)",
+           "search_documents(folder=) is now search_documents(folder_id=)")
+    assert calls[-1]["json"] == {"questions": ["q"], **scope}
+
+    del calls[:]
+    with pytest.raises(PageIndexAPIError, match="takes doc_id once: document is"):
+        client.search("q", doc_id="d1", document="d2")
+    assert calls == []
+
+    answers.to = lambda method, path, kw: (400, {"detail": "there are more"})
+    with pytest.raises(PageIndexAPIError, match="there are more") as raised:
+        client.search_documents("q")
+    assert raised.value.status_code == 400
+
+
+def test_extract_sends_a_file_with_its_job_and_waits_for_the_result(
+        extracting, sample_pdf, monkeypatch):
+    client, calls, answers = extracting
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    done = {"id": "ext_1", "status": "completed", "extract_result": {"total": 5}}
+    later = iter([{"id": "ext_1", "status": "pending"}, done])
+    answers.to = lambda method, path, kw: (
+        (202, {"id": "ext_1", "status": "pending", "doc_id": None})
+        if method == "POST" else next(later))
+    schema = {"type": "object", "properties": {"total": {"type": "number"}}}
+
+    job = client.extract(sample_pdf, schema, pages=(3, 9), cite_sources=True,
+                         system_prompt="Totals in USD.")
+
+    assert job == done
+    assert [(c["method"], c["path"]) for c in calls] == [
+        ("POST", "/extract/"), ("GET", "/extract/ext_1/"), ("GET", "/extract/ext_1/")]
+    assert calls[0]["files"]["file"][0] == "sample.pdf"
+    sent = calls[0]["data"]
+    assert json.loads(sent.pop("configuration")) == {
+        "data_schema": schema, "tier": "standard", "target_pages": "3-9",
+        "cite_sources": True, "system_prompt": "Totals in USD."}
+    assert sent == {}
+
+
+def test_extract_from_an_uploaded_document(extracting):
+    client, calls, answers = extracting
+    answers.to = lambda method, path, kw: (202, {"id": "ext_1", "status": "pending"})
+    class Invoice:
+        @staticmethod
+        def model_json_schema():
+            return {"type": "object", "properties": {"total": {"type": "number"}}}
+
+    job = client.extract("pi-1", Invoice, tier="pro", pages=3, wait=False)
+
+    assert job == {"id": "ext_1", "status": "pending"}
+    assert len(calls) == 1 and "files" not in calls[0]
+    assert calls[0]["data"]["doc_id"] == "pi-1"
+    assert json.loads(calls[0]["data"]["configuration"]) == {
+        "data_schema": Invoice.model_json_schema(), "tier": "pro", "target_pages": "3"}
+
+    with pytest.raises(FileNotFoundError):
+        client.extract("missing.pdf", {"type": "object"})
+    with pytest.raises(PageIndexAPIError, match="JSON Schema"):
+        client.extract("pi-1", "an invoice's total")
+    assert len(calls) == 1
+
+
+def test_extract_waits_for_a_document_still_processing(extracting, monkeypatch):
+    client, calls, answers = extracting
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    not_ready = 409, {"detail": "The document's pages are not ready."}
+    done = {"id": "ext_1", "status": "completed", "extract_result": {}}
+    def serve(*replies):
+        del calls[:]
+        replies = iter(replies)
+        answers.to = lambda method, path, kw: next(replies)
+
+    serve(not_ready, {"status": "processing"}, {"status": "completed"}, (202, done))
+    assert client.extract("pi-1", {"type": "object"}) == done
+    assert [(c["method"], c["path"]) for c in calls] == [
+        ("POST", "/extract/"), ("GET", "/doc/pi-1/metadata/"),
+        ("GET", "/doc/pi-1/metadata/"), ("POST", "/extract/")]
+
+    # without wait, and for a ready document with no pages, the refusal stands
+    serve(not_ready)
+    with pytest.raises(PageIndexAPIError, match="not ready"):
+        client.extract("pi-1", {"type": "object"}, wait=False)
+    serve(not_ready, {"status": "completed"}, not_ready)
+    with pytest.raises(PageIndexAPIError, match="not ready") as raised:
+        client.extract("pi-1", {"type": "object"})
+    assert raised.value.status_code == 409 and len(calls) == 3
+
+
+def test_extract_raises_when_the_job_does_not_complete(extracting, monkeypatch):
+    client, _, answers = extracting
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    def ends(job):
+        answers.to = lambda method, path, kw: (
+            (202, {"id": "ext_1", "status": "pending"}) if method == "POST"
+            else {"id": "ext_1", **job})
+
+    ends({"status": "failed", "error_message": "The PDF has no text."})
+    with pytest.raises(PageIndexAPIError, match="ext_1 failed: The PDF has no text."):
+        client.extract("pi-1", {"type": "object"})
+    ends({"status": "cancelled"})
+    with pytest.raises(PageIndexAPIError, match="ext_1 cancelled"):
+        client.extract("pi-1", {"type": "object"})
+    ends({"status": "running"})
+    with pytest.raises(PageIndexAPIError, match="still pending after"):
+        client.extract("pi-1", {"type": "object"}, timeout=-1)
+
+    answers.to = lambda method, path, kw: (402, {"detail": "Insufficient credits."})
+    with pytest.raises(PageIndexAPIError, match="Insufficient credits") as raised:
+        client.extract("pi-1", {"type": "object"})
+    assert raised.value.status_code == 402
+
+
+def test_extract_names_the_job_when_reading_it_fails(extracting, monkeypatch):
+    import requests
+    client, _, answers = extracting
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    def reads(fail):
+        answers.to = lambda method, path, kw: (
+            (202, {"id": "ext_1", "status": "pending"}) if method == "POST"
+            else fail())
+
+    reads(lambda: (502, {"detail": "Bad gateway"}))
+    with pytest.raises(PageIndexAPIError, match="read extract job ext_1") as raised:
+        client.extract("pi-1", {"type": "object"})
+    assert raised.value.status_code == 502
+    def dropped():
+        raise requests.ConnectionError("reset")
+    reads(dropped)
+    with pytest.raises(PageIndexAPIError, match="read extract job ext_1"):
+        client.extract("pi-1", {"type": "object"})
+
+
+def test_extract_job_wiring(extracting):
+    client, calls, answers = extracting
+    sent = lambda: (calls[-1]["method"], calls[-1]["path"])
+
+    answers.to = lambda method, path, kw: {"jobs": [], "next": None}
+    assert client.list_extracts(limit=5, after="ext_0") == {"jobs": [], "next": None}
+    assert sent() == ("GET", "/extracts/")
+    assert calls[-1]["params"] == {"limit": 5, "after": "ext_0"}
+    client.list_extracts()
+    assert calls[-1]["params"] == {"limit": 20}
+
+    answers.to = lambda method, path, kw: {"id": "ext/1", "status": "cancelled"}
+    assert client.get_extract("ext/1") == {"id": "ext/1", "status": "cancelled"}
+    assert sent() == ("GET", "/extract/ext%2F1/")
+    assert client.cancel_extract("ext/1") == {"id": "ext/1", "status": "cancelled"}
+    assert sent() == ("POST", "/extract/ext%2F1/cancel/")
+
+    answers.to = lambda method, path, kw: {"id": "ext/1", "deleted": True}
+    assert client.delete_extract("ext/1") == {"id": "ext/1", "deleted": True}
+    assert sent() == ("DELETE", "/extract/ext%2F1/")
+
+    answers.to = lambda method, path, kw: (409, {"detail": "already completed"})
+    with pytest.raises(PageIndexAPIError, match="already completed") as raised:
+        client.cancel_extract("ext/1")
+    assert raised.value.status_code == 409
+
+
+def test_page_classify_client_is_cloud_only(local_client, monkeypatch):
+    with pytest.raises(PageIndexAPIError, match="cloud-only"):
+        PageClassifyClient(client=local_client)
+    with pytest.raises(PageIndexAPIError, match="not both"):
+        PageClassifyClient("secret", client=PageIndexClient(api_key="secret"))
+    monkeypatch.setenv("PAGEINDEX_API_KEY", "from-env")
+    assert PageClassifyClient().documents._api.api_key == "from-env"
+
+
+def test_classify_sends_a_file_with_its_job_and_waits_for_the_result(
+        classifying, sample_pdf):
+    client, calls, answers = classifying
+    done = {"id": "cls_1", "status": "completed", "pages": [
+        {"page": 3, "type": "invoice", "confidence": 0.9}]}
+    later = iter([{"id": "cls_1", "status": "running"}, done])
+    answers.to = lambda method, path, kw: (
+        (202, {"id": "cls_1", "status": "pending", "doc_id": None})
+        if method == "POST" else next(later))
+
+    job = client.classify(sample_pdf, {"invoice": "A bill", "receipt": None},
+                          granularity="page", pages=(3, 9))
+
+    assert job == done
+    assert [(c["method"], c["path"]) for c in calls] == [
+        ("POST", "/classify/"), ("GET", "/classify/cls_1/"), ("GET", "/classify/cls_1/")]
+    assert calls[0]["files"]["file"][0] == "sample.pdf"
+    sent = calls[0]["data"]
+    assert json.loads(sent.pop("configuration")) == {
+        "types": [{"name": "invoice", "description": "A bill"}, {"name": "receipt"}],
+        "granularity": "page", "target_pages": "3-9"}
+    assert sent == {}
+
+
+def test_classify_raises_when_the_job_fails(classifying):
+    client, calls, answers = classifying
+    answers.to = lambda method, path, kw: (
+        (202, {"id": "cls_1", "status": "pending", "doc_id": "pi-1"})
+        if method == "POST" else
+        {"id": "cls_1", "status": "failed", "error_message": "try again"})
+
+    with pytest.raises(PageIndexAPIError, match="cls_1 failed: try again"):
+        client.classify("pi-1", ["invoice"])
+    assert calls[0]["data"]["doc_id"] == "pi-1"
+
+
+def test_classify_takes_one_name_as_one_type(classifying):
+    client, calls, answers = classifying
+    answers.to = lambda method, path, kw: (
+        202, {"id": "cls_1", "status": "pending", "doc_id": "pi-1"})
+
+    client.classify("pi-1", "email", wait=False)
+    assert json.loads(calls[0]["data"]["configuration"])["types"] == [
+        {"name": "email"}]
+    named_name = [{"name": "name", "description": "A legal-name record"}]
+    client.classify("pi-1", named_name, wait=False)
+    assert json.loads(calls[-1]["data"]["configuration"])["types"] == named_name
+
+
+@pytest.mark.parametrize("types", [
+    {"name": "invoice", "description": "A bill asking for payment"},
+    {"name": "A legal-name record"},
+    {"description": "A summary page", "invoice": None},
+])
+def test_classify_refuses_types_that_read_as_one_type_or_as_names(classifying, types):
+    client, calls, _ = classifying
+
+    with pytest.raises(PageIndexAPIError, match="pass one type in a list"):
+        client.classify("pi-1", types, wait=False)
+    assert calls == []
+
+
+@pytest.mark.parametrize("run, job_id", [
+    (lambda c: PageExtractClient(client=c).extract("pi-1", {"type": "object"}), "ext_1"),
+    (lambda c: PageClassifyClient(client=c).classify("pi-1", ["invoice"]), "cls_1"),
+])
+def test_extract_and_classify_read_a_job_again_after_a_failed_read(
+        served, monkeypatch, run, job_id):
+    client, _, answers = served
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    done = {"id": job_id, "status": "completed"}
+    bad = (502, {"detail": "Bad gateway"})
+    reads = iter([bad, bad, done])
+    answers.to = lambda method, path, kw: (
+        (202, {"id": job_id, "status": "pending", "doc_id": "pi-1"})
+        if method == "POST" else next(reads))
+
+    assert run(client) == done
+    reads = iter([bad, bad, bad])
+    with pytest.raises(PageIndexAPIError, match=f"job {job_id}") as raised:
+        run(client)
+    assert raised.value.status_code == 502
+    reads = iter([(404, {"detail": "No such job."})])
+    with pytest.raises(PageIndexAPIError, match=f"job {job_id}"):
+        run(client)
+
+
+def test_classify_raises_when_pages_could_not_be_read(classifying):
+    client, calls, answers = classifying
+    answers.to = lambda method, path, kw: (
+        (202, {"id": "cls_1", "status": "pending", "doc_id": "pi-1"})
+        if method == "POST" else
+        {"id": "cls_1", "status": "completed", "type": "invoice",
+         "confidence": 0.95, "failed_pages": [1, 2]})
+
+    with pytest.raises(PageIndexAPIError, match="cls_1 has pages it could not "
+                       "read: 1, 2. Its result leaves them out"):
+        client.classify("pi-1", ["invoice", "receipt"])
+
+
+def test_page_split_client_is_cloud_only(local_client, monkeypatch):
+    with pytest.raises(PageIndexAPIError, match="cloud-only"):
+        PageSplitClient(client=local_client)
+    with pytest.raises(PageIndexAPIError, match="not both"):
+        PageSplitClient("secret", client=PageIndexClient(api_key="secret"))
+    monkeypatch.setenv("PAGEINDEX_API_KEY", "from-env")
+    assert PageSplitClient().documents._api.api_key == "from-env"
+
+
+def test_split_sends_a_file_with_its_job_and_waits_for_the_result(
+        splitting, sample_pdf):
+    client, calls, answers = splitting
+    done = {"id": "spl_1", "status": "completed", "documents": [
+        {"start_page": 1, "end_page": 1, "type": "Schedule K-1",
+         "identifier": "ABC Partners LP"},
+        {"start_page": 2, "end_page": 2, "type": None}]}
+    later = iter([{"id": "spl_1", "status": "running"}, done])
+    answers.to = lambda method, path, kw: (
+        (202, {"id": "spl_1", "status": "pending", "doc_id": None})
+        if method == "POST" else next(later))
+    k1 = {"name": "Schedule K-1", "identifier_key": "the partner the K-1 is for"}
+
+    job = client.split(sample_pdf, [k1, "Form 1040"], rules="One return a taxpayer.")
+
+    assert job == done
+    assert [(c["method"], c["path"]) for c in calls] == [
+        ("POST", "/split/"), ("GET", "/split/spl_1/"), ("GET", "/split/spl_1/")]
+    assert calls[0]["files"]["file"][0] == "sample.pdf"
+    sent = calls[0]["data"]
+    configuration = json.loads(sent.pop("configuration"))
+    assert configuration == {
+        "types": [k1, {"name": "Form 1040"}], "rules": "One return a taxpayer."}
+    assert sent == {}
+
+
+def test_split_raises_when_the_job_fails(splitting):
+    client, calls, answers = splitting
+    answers.to = lambda method, path, kw: (
+        (202, {"id": "spl_1", "status": "pending", "doc_id": "pi-1"})
+        if method == "POST" else
+        {"id": "spl_1", "status": "failed", "error_message": "try again"})
+
+    with pytest.raises(PageIndexAPIError, match="spl_1 failed: try again"):
+        client.split("pi-1")
+    assert calls[0]["data"]["doc_id"] == "pi-1"
+
+
+@pytest.mark.parametrize("types, sent", [
+    ("invoice", [{"name": "invoice"}]),
+    ({"invoice": "A bill", "receipt": None},
+     [{"name": "invoice", "description": "A bill"}, {"name": "receipt"}]),
+])
+def test_split_takes_types_by_name(splitting, types, sent):
+    client, calls, answers = splitting
+    answers.to = lambda method, path, kw: (
+        202, {"id": "spl_1", "status": "pending", "doc_id": "pi-1"})
+
+    client.split("pi-1", types, wait=False)
+    assert json.loads(calls[0]["data"]["configuration"]) == {"types": sent}
+
+
+@pytest.mark.parametrize("types", [
+    {"name": "Schedule K-1", "identifier_key": "the partner"},
+    {"name": "Schedule K-1", "identifier": "the partner"},
+    {"Schedule K-1": "A partner's share", "identifier_key": "the partner"},
+    {"name": "A legal-name record"},
+    {"name": "A legal-name record", "invoice": None},
+])
+def test_split_refuses_types_that_read_as_one_type_or_as_names(splitting, types):
+    client, calls, answers = splitting
+
+    with pytest.raises(PageIndexAPIError, match="pass one type in a list"):
+        client.split("pi-1", types, wait=False)
+    assert calls == []
+
+
+def test_split_reads_its_job_again_after_a_failed_read_and_gives_up_on_the_third(
+        splitting, monkeypatch):
+    client, calls, answers = splitting
+    slept = []
+    monkeypatch.setattr("pageindex.page_split.time.sleep", slept.append)
+    done = {"id": "spl_1", "status": "completed", "documents": []}
+    bad = (502, {"detail": "Bad gateway"})
+    reads = iter([bad, bad, done])
+    answers.to = lambda method, path, kw: (
+        (202, {"id": "spl_1", "status": "pending", "doc_id": "pi-1"})
+        if method == "POST" else next(reads))
+
+    assert client.split("pi-1") == done
+    assert slept == [2.0, 3.0, 4.5]
+    reads = iter([bad, bad, bad])
+    with pytest.raises(PageIndexAPIError, match="read split job spl_1") as raised:
+        client.split("pi-1")
+    assert raised.value.status_code == 502
+    reads = iter([(404, {"detail": "No split job spl_1."})])
+    with pytest.raises(PageIndexAPIError, match="read split job spl_1"):
+        client.split("pi-1")
+
+
+def test_page_image_gives_the_picture(served):
+    client, calls, answers = served
+    link = "https://files.example/p12.jpg?sig=1"
+    answers.to = lambda method, path, kw: (
+        {"images": [{"page": 12, "url": link}]} if path.startswith("/doc/")
+        else FakeResponse(content=b"PAGE"))
+    assert client.page_image("pi/1", 12) == b"PAGE"
+    assert calls[-1]["path"] == link
+    assert "headers" not in calls[-1]  # the API key stays off the storage link
+
+    answers.to = lambda method, path, kw: FakeResponse(content=b"PART")
+    assert client.page_image("pi/1", 12, box=(0.1, 0.4, 0.9, 0.7)) == b"PART"
+    assert (calls[-1]["method"], calls[-1]["path"]) == ("GET", "/doc/s3/pi%2F1/images/region")
+    assert calls[-1]["params"] == {"page": 12, "box": "0.1,0.4,0.9,0.7"}
+    assert calls[-1]["headers"] == {"api_key": "secret"}
+
+    answers.to = lambda method, path, kw: (422, {"detail": "box fractions are from 0 to 1"})
+    with pytest.raises(PageIndexAPIError, match="box fractions") as raised:
+        client.page_image("pi/1", 12, box=(0.9, 0.4, 0.1, 0.7))
+    assert raised.value.status_code == 422
+
+
+def test_update_document_changes_only_the_keys_named(served):
+    client, calls, answers = served
+    def stored(metadata):
+        answers.to = lambda method, path, kw: (
+            {"id": "pi/1", "metadata": metadata} if method == "GET"
+            else {"doc_id": "pi/1", "metadata": kw["json"]})
+
+    stored({"year": 2024, "draft": True, "team": "a"})
+    assert client.update_document("pi/1", metadata={"year": 2025, "draft": None}) == {
+        "doc_id": "pi/1", "metadata": {"year": 2025, "team": "a"}}
+    assert (calls[-1]["method"], calls[-1]["path"]) == ("PUT", "/doc/pi%2F1/metadata/")
+    assert calls[-1]["json"] == {"year": 2025, "team": "a"}
+
+    stored(None)
+    client.update_document("pi/1", metadata={"year": 2025, "draft": None})
+    assert calls[-1]["json"] == {"year": 2025}
+
+
+def test_list_documents_by_metadata(served, local_client):
+    client, calls, answers = served
+    answers.to = lambda method, path, kw: {"documents": [], "total": 0}
+    wanted = {"year": {"$gte": 2023}}
+    client.list_documents(collection_id="c-1", filter=wanted)
+    assert calls[-1]["params"] == {"limit": 50, "offset": 0, "collection_id": "c-1",
+                                   "metadata_filter": json.dumps(wanted)}
+    with pytest.raises(PageIndexAPIError, match="cloud-only"):
+        local_client.list_documents(filter=wanted)
+
+
+def test_wait_document(served, monkeypatch):
+    client, _, answers = served
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    states = iter(["processing", "completed"])
+    answers.to = lambda method, path, kw: {"id": "pi-1", "status": next(states)}
+    assert client.wait_document("pi-1") == {"id": "pi-1", "status": "completed"}
+
+    answers.to = lambda method, path, kw: {"id": "pi-1", "status": "failed"}
+    with pytest.raises(PageIndexAPIError, match="processing failed"):
+        client.wait_document("pi-1")
+
+
+def test_submit_document_waits_no_longer_than_its_timeout(served, sample_pdf, monkeypatch):
+    client, calls, answers = served
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    answers.to = lambda method, path, kw: (
+        {"doc_id": "pi-1", "name": "sample.pdf"} if method == "POST"
+        else {"id": "pi-1", "status": "processing"})
+    with pytest.raises(PageIndexAPIError, match="Timed out after 0s"):
+        client.submit_document(sample_pdf, wait=True, timeout=0)
+
+    # the outline is waited for within what is left of the same timeout, and
+    # its time-out names that timeout: here the pages are done past it
+    answers.to = lambda method, path, kw: (
+        {"doc_id": "pi-1", "name": "sample.pdf"} if method == "POST"
+        else {"index_status": "queued"} if "type=outline" in path
+        else {"id": "pi-1", "status": "completed"})
+    seconds = iter(range(0, 10000, 50))
+    monkeypatch.setattr("pageindex.client.time.monotonic", lambda: next(seconds))
+    with pytest.raises(PageIndexAPIError, match="Timed out after 60s waiting for the outline"):
+        client.submit_document(sample_pdf, outline_structure="flat", wait=True, timeout=60)
+    assert [c["path"] for c in calls if "type=outline" in c["path"]] == [
+        "/doc/pi-1/?type=outline"]
+
+
+def test_an_upload_that_waited_says_the_document_is_completed(
+        served, sample_pdf, monkeypatch):
+    client, _, answers = served
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    sent = {"doc_id": "pi-1", "name": "sample.pdf", "status": "queued"}
+    answers.to = lambda method, path, kw: (
+        dict(sent) if method == "POST" else {"id": "pi-1", "status": "completed"})
+
+    assert client.submit_document(sample_pdf)["status"] == "queued"
+    assert client.submit_document(sample_pdf, wait=True)["status"] == "completed"
+    search = PageSearchClient(client=client)
+    assert search.upload(sample_pdf)["status"] == "completed"
+    assert search.upload(sample_pdf, wait=False)["status"] == "queued"
+    assert client.submit_document(sample_pdf, wait=True) == {
+        **sent, "id": "pi-1", "status": "completed"}
+
+
+def test_wait_document_local_is_ready_at_once(local_client, indexed_doc, monkeypatch):
+    assert local_client.wait_document(indexed_doc)["status"] == "completed"
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: pytest.fail("slept"))
+    with pytest.raises(PageIndexAPIError, match="Document not found$") as raised:
+        local_client.wait_document("missing")
+    assert raised.value.status_code == 404  # as the cloud answers
+
+
+def test_wait_extract(extracting, monkeypatch):
+    client, calls, answers = extracting
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    done = {"id": "ext_1", "status": "completed", "extract_result": {"total": 5}}
+    later = iter([{"id": "ext_1", "status": "running"}, done])
+    answers.to = lambda method, path, kw: next(later)
+    assert client.wait_extract("ext_1") == done
+    assert [(c["method"], c["path"]) for c in calls] == [("GET", "/extract/ext_1/")] * 2
+
+    answers.to = lambda method, path, kw: {"id": "ext_1", "status": "cancelled"}
+    with pytest.raises(PageIndexAPIError, match="ext_1 cancelled"):
+        client.wait_extract("ext_1")
+    answers.to = lambda method, path, kw: {"id": "ext_1", "status": "running"}
+    with pytest.raises(PageIndexAPIError, match="still running after"):
+        client.wait_extract("ext_1", timeout=-1)
+
+
+def test_get_collection(served):
+    client, _, answers = served
+    answers.to = lambda method, path, kw: {
+        "collections": [{"id": "c-1", "name": "a"}, {"id": "c-2", "name": "b"}], "total": 2}
+    assert client.get_collection("c-2") == {"id": "c-2", "name": "b"}
+    with pytest.raises(PageIndexAPIError, match="Collection not found: c-3") as raised:
+        client.get_collection("c-3")
+    assert raised.value.status_code == 404  # as a document that is not found
+
+    assert client.get_collection_id(" B ") == "c-2"
+    with pytest.raises(PageIndexAPIError, match="No collection named 'c' found") as raised:
+        client.get_collection_id("c")
+    assert raised.value.status_code == 404
+
+
+def test_page_image_and_metadata_are_cloud_only(local_client):
+    for call in (lambda: local_client.page_image("d", 1),
+                 lambda: local_client.update_document("d", metadata={"year": 2025}),
+                 lambda: local_client.get_collection("c"),
+                 lambda: local_client.get_collection_id("c")):
+        with pytest.raises(PageIndexAPIError, match="cloud-only"):
+            call()
+
+
+def test_cloud_collection_metadata_schema(cloud):
+    client, calls, _ = cloud
+    fields = {"year": {"type": "number"}}
+    url = "https://api.pageindex.ai/collection/c%2F1/metadata/schema/"
+
+    client.create_metadata_schema(fields=fields, collection_id="c/1")
+    assert (calls[-1]["method"], calls[-1]["url"]) == ("PUT", url)
+    assert calls[-1]["json"] == {"fields": fields}
+    client.get_metadata_schema(collection_id="c/1")
+    assert (calls[-1]["method"], calls[-1]["url"]) == ("GET", url)
+    client.delete_metadata_schema(collection_id="c/1")
+    assert (calls[-1]["method"], calls[-1]["url"]) == ("DELETE", url)
+
+    sent = len(calls)
+    for call in (lambda: client.create_metadata_schema(fields=fields),
+                 lambda: client.create_metadata_schema("f", fields, collection_id="c"),
+                 lambda: client.get_metadata_schema(),
+                 lambda: client.get_metadata_schema("f", collection_id="c"),
+                 lambda: client.delete_metadata_schema(),
+                 lambda: client.delete_metadata_schema("f", collection_id="c")):
+        with pytest.raises(PageIndexAPIError, match="exactly one"):
+            call()
+    with pytest.raises(PageIndexAPIError, match="fields is required"):
+        client.create_metadata_schema(collection_id="c")
+    assert len(calls) == sent
 
 
 def test_cloud_get_tree_unified_shape(monkeypatch):
@@ -2086,7 +3678,7 @@ def test_cloud_errors_carry_status_code(cloud, monkeypatch, sample_pdf):
             messages=[{"role": "user", "content": "q"}]),
         lambda: client.get_document("pi-1"),
         lambda: client.get_block("pi-1", "p1_text_1"),
-        lambda: client.get_page_image("pi-1", 1),
+        lambda: client.page_image_url("pi-1", 1),
         lambda: client.get_document_image("pi-1", "img-0.jpeg"),
         lambda: client.delete_document("pi-1"),
         lambda: client.list_documents(),
@@ -2096,6 +3688,7 @@ def test_cloud_errors_carry_status_code(cloud, monkeypatch, sample_pdf):
         lambda: client.get_metadata_schema("f"),
         lambda: client.delete_metadata_schema("f"),
         lambda: client.folder_context("f"),
+        lambda: client.collection_context("c"),
     ]
     for attempt in attempts:
         with pytest.raises(PageIndexAPIError) as err:
@@ -2131,6 +3724,43 @@ def test_parse_citations_mirrors_the_cloud_parser():
     assert _parse_citations("no tags, just [a.pdf, p. 3] prose") == []
 
 
+def test_parse_citations_keep_a_box():
+    """box="x0,y0,x1,y1" rides as PageIndex chat's renderer takes it: four
+    fractions from 0 to 1, each start before its end; a box that is not
+    leaves the page citation, and each distinct box is its own citation."""
+    from pageindex.client import _parse_citations
+    text = ('<cite doc="a.pdf" page="2" box="0.1,0.2,0.5,0.4"/> '
+            '<cite doc="a.pdf" page="2" box="0.1, 0.2, 0.5, 0.4"/> '
+            '<cite doc="a.pdf" page="2" box="0.1,0.6,0.5,0.8"/> '
+            '<cite doc="b.pdf" page="1" box="0.5,0.2,0.1,0.4"/> '
+            '<cite doc="b.pdf" page="3" box="0,0,1,1.5"/> '
+            '<cite doc="b.pdf" page="4" box="0.1,0.2,0.3"/> '
+            '<cite doc="b.pdf" page="5" box="nan,0,1,1"/>')
+    assert _parse_citations(text) == [
+        {"document": "a.pdf", "page": 2, "box": [0.1, 0.2, 0.5, 0.4]},
+        {"document": "a.pdf", "page": 2, "box": [0.1, 0.6, 0.5, 0.8]},
+        {"document": "b.pdf", "page": 1},
+        {"document": "b.pdf", "page": 3},
+        {"document": "b.pdf", "page": 4},
+        {"document": "b.pdf", "page": 5},
+    ]
+
+
+def test_resolve_citations_number_each_box(monkeypatch):
+    from pageindex import PageIndexClient
+    client = PageIndexClient(api_key="pi-k")
+    monkeypatch.setattr(client, "get_document",
+                        lambda doc_id: {"name": "a.pdf"})
+    answer = ('X <cite doc="a.pdf" page="2" box="0.1,0.2,0.5,0.4"/> '
+              'Y <cite doc="a.pdf" page="2" box="0.1,0.6,0.5,0.8"/>')
+    resolved = client.resolve_citations(answer, doc_id="d-1")
+    assert resolved["answer"] == ("X [[1]](#pageindex-citation-01) "
+                                  "Y [[2]](#pageindex-citation-02)")
+    assert [(c["doc_id"], c["page"], c["box"])
+            for c in resolved["citations"]] == [
+        ("d-1", 2, [0.1, 0.2, 0.5, 0.4]), ("d-1", 2, [0.1, 0.6, 0.5, 0.8])]
+
+
 def test_parse_citations_scans_in_linear_time():
     """An unterminated '<cite ' followed by whitespace, or a tag whose body
     is one long word, is caller-supplied text; the scan must stay linear,
@@ -2146,12 +3776,13 @@ def test_parse_citations_scans_in_linear_time():
 
 def _library(docs):
     """A cloud handler serving /docs/ (100 per page) and /doc/<id>/block/
-    lookups from {doc_id: (name, {block_id: block})}."""
+    lookups from {doc_id: (name, {block_id: block}[, path])}."""
     def handler(method, url, kw):
         if url.endswith("/docs/"):
             offset = kw["params"]["offset"]
-            entries = [{"id": doc_id, "name": name}
-                       for doc_id, (name, _) in docs.items()]
+            entries = [{"id": doc_id, "name": doc[0],
+                        **({"path": doc[2]} if len(doc) > 2 else {})}
+                       for doc_id, doc in docs.items()]
             return FakeResponse({"documents": entries[offset:offset + 100],
                                  "total": len(entries), "limit": 100,
                                  "offset": offset})
@@ -2275,6 +3906,34 @@ def test_get_citations_refuses_a_shared_name(cloud, monkeypatch):
         {"document": "a.pdf", "doc_id": "pi-2", "page": 1}]
 
 
+def test_get_citations_resolves_library_paths(cloud, monkeypatch):
+    """The MCP server cites by library path: a nested path picks its own
+    document over a same-name one at the root, a bare name keeps the
+    shared-name refusal, and a path outside the listing (a shared mount)
+    stays unresolved rather than borrowing a same-name own document."""
+    client, calls, fake = cloud
+    block = {"doc_id": "pi-n", "page": 4, "block_id": "p4_text_1",
+             "bbox": [1, 2, 3, 4], "block_type": "text", "text": "Revenue."}
+    _patch_requests(monkeypatch, _library({
+        "pi-r": ("Q3 Report.pdf", {}, "Q3 Report.pdf"),
+        "pi-n": ("Q3 Report.pdf", {"p4_text_1": block},
+                 "Research/2024/Q3 Report.pdf"),
+    }))
+    nested = 'See <cite doc="Research/2024/Q3 Report.pdf" page="4" block="p4_text_1"/>.'
+    assert client.get_citations(nested) == [
+        {"document": "Research/2024/Q3 Report.pdf", **block}]
+    with pytest.raises(PageIndexAPIError, match=r"pi-r, pi-n.*doc_id="):
+        client.get_citations('<cite doc="Q3 Report.pdf" page="1"/>')
+    assert client.get_citations(
+        '<cite doc="Shared with me/Deals/Q3 Report.pdf" page="2"/>') == [
+        {"document": "Shared with me/Deals/Q3 Report.pdf", "doc_id": None,
+         "page": 2}]
+    # doc_id= reads metadata, which carries no path: the file name decides.
+    assert client.get_citations('<cite doc="Research/2024/Q3 Report.pdf" page="4"/>',
+                                doc_id="pi-n") == [
+        {"document": "Research/2024/Q3 Report.pdf", "doc_id": "pi-n", "page": 4}]
+
+
 def test_get_citations_keeps_blocks_it_cannot_read(cloud, monkeypatch):
     """A denied block (403) keeps its bbox-less entry like a missing one;
     a transport failure still propagates with its status."""
@@ -2349,13 +4008,16 @@ def test_image_url_request_wiring(cloud):
     fake.payload = {"doc_id": "pi/1", "images": [
         {"page": 3, "mime_type": "image/jpeg", "object_key": "k3",
          "url": "https://signed/page-3.jpg", "expires_in": 3600}]}
-    assert client.get_page_image("pi/1", 3) == "https://signed/page-3.jpg"
+    assert client.page_image_url("pi/1", 3) == "https://signed/page-3.jpg"
     assert calls[-1]["url"] == "https://api.pageindex.ai/doc/s3/pi%2F1/images"
     assert calls[-1]["params"] == {"start": 3, "end": 3}
     assert calls[-1]["headers"] == {"api_key": "secret"}
+    with pytest.warns(DeprecationWarning, match=r"now page_image_url\(\)") as record:
+        assert client.get_page_image("pi/1", 3) == "https://signed/page-3.jpg"
+    assert record[0].filename == __file__
     fake.payload["images"][0]["url"] = None
     with pytest.raises(PageIndexAPIError, match="No image URL returned for page 3"):
-        client.get_page_image("pi/1", 3)
+        client.page_image_url("pi/1", 3)
 
     fake.payload = {"doc_id": "pi/1", "img_id": "img-7.jpeg",
                     "url": "https://signed/img-7.jpeg", "expires_in": 3600}
@@ -2404,13 +4066,17 @@ def test_folder_and_document_paths(cloud, monkeypatch):
     assert client.get_document_path("pi-library") == "pi-library.pdf"
     assert client.get_document_id("Research/Papers/pi-nested.pdf") == "pi-nested"
     assert client.get_document_id("pi-root.pdf") == "pi-root"
-    with pytest.raises(PageIndexAPIError, match="Folder 'f-none' not found"):
-        client.get_folder_path("f-none")
-    with pytest.raises(PageIndexAPIError, match="No folder at path 'Research/X'"):
-        client.get_folder_id("Research/X")
+    for missing, said in (
+            (lambda: client.get_folder_path("f-none"), "Folder 'f-none' not found"),
+            (lambda: client.get_folder_id("Research/X"), "No folder at path 'Research/X'"),
+            (lambda: client.get_document_id("none.pdf"), "No document named 'none.pdf'")):
+        with pytest.raises(PageIndexAPIError, match=said) as raised:
+            missing()
+        assert raised.value.status_code == 404
     folders.append({"id": "f-x", "name": "Research/Papers", "parent_folder_id": None})
-    with pytest.raises(PageIndexAPIError, match=r"names 2 folders \(f-p, f-x\)"):
+    with pytest.raises(PageIndexAPIError, match=r"names 2 folders \(f-p, f-x\)") as raised:
         client.get_folder_id("Research/Papers")
+    assert raised.value.status_code is None
     folders[:] = [{"id": "a", "name": "A", "parent_folder_id": "b"},
                   {"id": "b", "name": "B", "parent_folder_id": "a"}]
     assert client.get_folder_path("a") == "B/A"
@@ -2640,6 +4306,35 @@ def test_folder_context(cloud):
     assert client.folder_context("root") == ""
     assert client.folder_context("") == ""
     assert calls == []
+
+
+def test_collection_context(cloud):
+    """Collection targeting is the text chat(collection_id=...) leads with:
+    the name, an id/name/description metadata row (empty description
+    dropped), and the discovery directive naming the collection as the
+    tools address it."""
+    client, calls, fake = cloud
+    fake.payload = {"collections": [
+        {"id": "c-1", "name": "Filings", "description": "",
+         "metadata_schema": None, "document_count": 2},
+        {"id": "c-2", "name": "Q3", "description": "quarterly",
+         "metadata_schema": None, "document_count": 1},
+    ], "total": 2}
+    text = client.collection_context("c-2")
+    assert calls[-1]["url"] == "https://api.pageindex.ai/collections/"
+    assert text == (
+        "The user has specified collection: Q3\n"
+        'Collection metadata: {"id": "c-2", "name": "Q3", '
+        '"description": "quarterly"}\n'
+        'Discover its documents with list_documents(collection="Q3") or '
+        'search_documents(questions, collection="Q3").')
+    assert ('Collection metadata: {"id": "c-1", "name": "Filings"}\n'
+            in client.collection_context("c-1"))
+    with pytest.raises(PageIndexAPIError, match="not found"):
+        client.collection_context("c-9")
+    for bad in (None, "", ["c-1"]):
+        with pytest.raises(PageIndexAPIError, match="non-empty string"):
+            client.collection_context(bad)
 
 
 # ── backend: the indexing lane ──
@@ -3278,11 +4973,20 @@ def test_litellm_errors_keep_the_shape_the_retry_rule_reads(monkeypatch, model, 
 
 @pytest.mark.parametrize("method, status, hits", [
     ("GET", 503, 3), ("PUT", 503, 3), ("DELETE", 503, 3),
+    ("GET", 408, 3), ("GET", 409, 1), ("PUT", 409, 1), ("DELETE", 409, 1),
     ("POST", 503, 1), ("POST", 500, 1), ("POST", 429, 3)])
 def test_cloud_session_retries_what_is_safe_to_repeat(method, status, hits):
     from pageindex.retry import cloud_session
     with _flaky_server(fails=2, status=status) as (url, seen):
         response = cloud_session().request(method, url)
+    assert (len(seen), response.status_code) == (hits, 200 if hits > 1 else status)
+
+
+@pytest.mark.parametrize("status, hits", [(503, 1), (500, 1), (429, 3)])
+def test_a_cloud_session_without_server_errors_leaves_a_5xx_to_its_caller(status, hits):
+    from pageindex.retry import cloud_session
+    with _flaky_server(fails=2, status=status) as (url, seen):
+        response = cloud_session(server_errors=False).delete(url)
     assert (len(seen), response.status_code) == (hits, 200 if hits > 1 else status)
 
 
@@ -3325,6 +5029,81 @@ def test_cloud_client_sends_through_its_retrying_session(monkeypatch, call, stat
             with pytest.raises(PageIndexAPIError):
                 call(client)
     assert len(seen) == hits
+
+
+def _uploads_at(monkeypatch, url, connect, read):
+    """A cloud client on `url` whose requests have their connect and read limits, where set, cut to these."""
+    client = PageIndexClient(api_key="k")
+    monkeypatch.setattr(client, "BASE_URL", url.rstrip("/"))
+    session = client._api._http
+    send = session.send
+
+    def cut(request, **kwargs):
+        limits = kwargs.get("timeout")
+        if limits is not None:
+            kwargs["timeout"] = tuple(None if t is None else s for t, s in zip(limits, (connect, read)))
+        return send(request, **kwargs)
+
+    monkeypatch.setattr(session, "send", cut)
+    return client
+
+
+@pytest.mark.parametrize("upload", [
+    lambda c, pdf: c.submit_document(pdf),
+    lambda c, pdf: PageExtractClient(client=c).extract(pdf, {"type": "object"}, wait=False),
+    lambda c, pdf: PageClassifyClient(client=c).classify(pdf, ["invoice"], wait=False),
+    lambda c, pdf: PageSplitClient(client=c).split(pdf, wait=False)],
+    ids=["document", "extract", "classify", "split"])
+def test_an_upload_the_server_does_not_answer_times_out_and_is_sent_once(monkeypatch, sample_pdf, upload):
+    """A file upload waits a bounded time for its answer, as every other request does, and the POST is
+    not sent again."""
+    import requests
+    with _flaky_server(fails=1, stall=1) as (url, seen):
+        client = _uploads_at(monkeypatch, url, 0.3, 0.3)
+        with pytest.raises(requests.ReadTimeout):
+            upload(client, sample_pdf)
+    assert seen == ["POST"]
+
+
+def test_an_upload_takes_as_long_as_its_file_takes_to_send(monkeypatch, tmp_path, sample_pdf):
+    """The time limits of an upload do not cap sending its file: requests sends the body in one write,
+    which a connect timeout would cap as a whole, failing a large file on a slow line."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import socket
+    import threading
+    received = []
+
+    class SlowReader(BaseHTTPRequestHandler):
+        def do_POST(self):
+            left = int(self.headers["content-length"])
+            while left:
+                left -= len(self.rfile.read(min(65536, left)))
+                threading.Event().wait(0.01)  # about 6 MB a second
+            received.append(int(self.headers["content-length"]))
+            self.send_response(200)
+            self.send_header("content-length", "18")
+            self.end_headers()
+            self.wfile.write(b'{"doc_id": "pi-1"}')
+
+        def log_message(self, format, *args):
+            pass
+
+    class Server(ThreadingHTTPServer):
+        def server_bind(self):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+            super().server_bind()
+
+    big = tmp_path / "big.pdf"
+    big.write_bytes(Path(sample_pdf).read_bytes() + b"\n%" + b"x" * 12_000_000)
+    server = Server(("127.0.0.1", 0), SlowReader)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        client = _uploads_at(monkeypatch, f"http://127.0.0.1:{server.server_address[1]}/", 0.5, 10)
+        assert client.submit_document(str(big)) == {"doc_id": "pi-1"}
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert len(received) == 1 and received[0] > 12_000_000
 
 
 def test_cloud_client_pools_apart_from_its_forked_children(monkeypatch):
@@ -3463,33 +5242,6 @@ def test_a_refusal_is_one_litellm_puts_on_no_cause_or_on_a_param():
         assert not _refusal(named), type(named)
     assert not _refusal(LLMRetriesExhausted("down", status_code=500))
     assert not _refusal(litellm.AuthenticationError(**args))
-
-
-def test_litellm_still_drops_a_databricks_switch_beside_none():
-    """Fails once LiteLLM keeps a thinking switch sent beside
-    reasoning_effort "none" on Databricks, as it does on Claude's other
-    routes: then the fill hook (local_chat._register_fill) needn't take the
-    "none" off any more."""
-    pytest.importorskip("litellm")
-    from litellm.utils import get_optional_params
-    assert "thinking" not in get_optional_params(
-        model="databricks-claude-sonnet-5", custom_llm_provider="databricks",
-        reasoning_effort="none", thinking={"type": "disabled"})
-
-
-@pytest.mark.parametrize("model", ["claude-haiku-5-5", "claude-sonnet-5", "claude-opus-5",
-                                   "claude-sonnet-5-5"])
-def test_litellm_still_sends_claude_no_thinking_for_none(model):
-    """Fails once LiteLLM itself turns the model's thinking off for "none"
-    (BerriAI/litellm#47924, #44298), which can show only after the
-    litellm <1.106 cap is lifted: then the LiteLLM routes no longer need
-    _claude_none for it. Keep its _CLAUDE_NONE row: the Messages lane
-    still needs it, as Anthropic's effort takes no "none"."""
-    pytest.importorskip("litellm")
-    from litellm.utils import get_optional_params
-    assert "thinking" not in get_optional_params(
-        model=model, custom_llm_provider="anthropic", reasoning_effort="none",
-        drop_params=True)
 
 
 def test_parse_pages_keeps_whitespace_tolerance():
@@ -4361,7 +6113,7 @@ def test_summary_effort_ladder_is_what_litellm_would_send():
     """On LiteLLM's real map: a level LiteLLM would drop is skipped, read
     as LiteLLM reads it (azure/gpt-5-nano as gpt-5-nano); a model it
     doesn't know on an OpenAI-format API gets the effort as is, on any
-    other none it would drop; no rung LiteLLM sends as thinking turned on
+    other only what LiteLLM would send; no rung LiteLLM sends as thinking turned on
     (off stays); a Claude model, as LiteLLM tells one, goes down Claude's own
     switches, from its known one on, past disabled where LiteLLM's map says
     it always thinks; a rung this process saw refused is left out."""
@@ -4381,7 +6133,7 @@ def test_summary_effort_ladder_is_what_litellm_would_send():
                           ("azure/my-gpt-deployment", efforts("none", "low", forced=True)),
                           ("fireworks_ai/accounts/fireworks/models/test-unknown",
                            efforts("none", "low", forced=True)),
-                          ("bedrock/qwen.test-unknown-v9", []),
+                          ("bedrock/qwen.test-unknown-v9", efforts("none", "low")),
                           ("bedrock/arn:aws:bedrock:us-east-1:123456789012:"
                            "application-inference-profile/test", []),
                           ("bedrock/us.amazon.nova-2-lite-v1:0", []),
