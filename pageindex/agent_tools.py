@@ -840,8 +840,8 @@ def _browse_documents(client, folder_id: str = "root", recursive: bool = False,
             options.append(
                 "Hits are ranked by local relevance (name, description, "
                 "section titles, summaries, page text). Read the top match "
-                "with get_document_structure() then get_page_content() — "
-                "omit pages to load the full document."
+                "with get_document_structure() then get_page_content() on "
+                "a tight page range such as \"12-15\". Do not omit pages."
             )
         options.append(
             "Results returned ≠ correct results. Verify these documents match "
@@ -1739,7 +1739,7 @@ _DECISION = """\
 DECISION:
 - "What do I have / list / recent" → browse_documents()
 - ANY question that needs a document to answer (including "find THE paper about Y") → browse_documents(), then pick the documents whose name/description matches the question
-- Content search without a filename → browse_documents(sort="relevance", query=the question), then read the top match with get_document_structure() and get_page_content() (omit pages for the full document)"""
+- Content search without a filename → browse_documents(sort="relevance", query=the question), then read the top match with get_document_structure() and get_page_content() on a tight page range (do not omit pages)"""
 
 _AFTER_DISCOVERY = """\
 - Skip discovery ONLY for questions with NO possible document connection (e.g., "capital of France").

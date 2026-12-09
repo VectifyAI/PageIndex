@@ -1,5 +1,9 @@
 """Local BM25 ranker and MCP search_hits (no LLM)."""
 import json
+import os
+import threading
+import time
+from pathlib import Path
 
 import pytest
 
@@ -96,8 +100,9 @@ def test_mcp_search_hits_scopes_folder(client, store_path, monkeypatch, tmp_path
     }), encoding="utf-8")
     import mcp_server
     monkeypatch.setattr(mcp_server, "_client", client)
-    monkeypatch.setattr(mcp_server, "_folder_data", json.loads(
-        catalog.read_text(encoding="utf-8")))
+    monkeypatch.setattr(mcp_server, "FOLDERS_PATH", str(catalog))
+    monkeypatch.setattr(mcp_server, "_folder_data", None)
+    monkeypatch.setattr(mcp_server, "_folder_mtime", None)
     hits = mcp_server.search_hits("python queues", folder="Programming")
     assert "error" not in hits
     assert hits["results"][0]["id"] == "pi-py"
@@ -150,8 +155,9 @@ def test_mcp_chat_sends_no_reasoning_override(client, store_path, monkeypatch, t
 
     monkeypatch.setattr(mcp_server, "_client", client)
     monkeypatch.setattr(client, "chat", fake_chat)
-    monkeypatch.setattr(mcp_server, "_folder_data", json.loads(
-        catalog.read_text(encoding="utf-8")))
+    monkeypatch.setattr(mcp_server, "FOLDERS_PATH", str(catalog))
+    monkeypatch.setattr(mcp_server, "_folder_data", None)
+    monkeypatch.setattr(mcp_server, "_folder_mtime", None)
     payload = json.loads(mcp_server.chat("python queues", folder="Programming"))
     assert payload["answer"] == "grounded"
     assert "reasoning_effort" not in captured["kwargs"]
@@ -210,13 +216,16 @@ def test_title_matches_queue_skips_kqueue_and_handler():
 def test_mcp_list_folders_default_omits_document_ids(
         client, store_path, monkeypatch, tmp_path):
     seed(store_path, "pi-py", "ImmediatePythonclass.pdf")
-    catalog = {
+    catalog_path = tmp_path / "folders.json"
+    catalog_path.write_text(json.dumps({
         "folders": {"Programming": ["pi-py"], "Religion": ["pi-rel"]},
         "counts": {"Programming": 1, "Religion": 1},
-    }
+    }), encoding="utf-8")
     import mcp_server
     monkeypatch.setattr(mcp_server, "_client", client)
-    monkeypatch.setattr(mcp_server, "_folder_data", catalog)
+    monkeypatch.setattr(mcp_server, "FOLDERS_PATH", str(catalog_path))
+    monkeypatch.setattr(mcp_server, "_folder_data", None)
+    monkeypatch.setattr(mcp_server, "_folder_mtime", None)
     default = json.loads(mcp_server.list_folders())
     assert "documents" not in default
     assert "pi-py" not in json.dumps(default)
@@ -461,3 +470,137 @@ def test_delete_document_removes_token_sidecar(client, store_path):
     assert store.delete_document("pi-py") is True
     assert store.get_tokens("pi-py") is None
     assert not sidecar.exists()
+
+
+def test_llm_defaults_match_this_pc_and_key_is_required(monkeypatch):
+    import mcp_server
+    source = open(mcp_server.__file__, encoding="utf-8").read()
+    assert 'os.environ.get("PAGEINDEX_LLM_MODEL", "Qwen4-35B-A3B")' in source
+    assert 'os.environ.get(\n    "PAGEINDEX_LLM_BASE", "http://127.0.0.1:8082/v1")' in source
+    monkeypatch.setattr(mcp_server, "LLM_KEY", "   ")
+    monkeypatch.setattr(mcp_server, "HOST", "127.0.0.1")
+    with pytest.raises(SystemExit, match="PAGEINDEX_LLM_KEY"):
+        mcp_server.main()
+
+
+def test_submit_document_stays_inside_inbox(tmp_path, monkeypatch):
+    import mcp_server
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    inside = inbox / "ok.pdf"
+    inside.write_bytes(b"%PDF-1.4")
+    outside = tmp_path / "secret.pdf"
+    outside.write_bytes(b"%PDF-1.4")
+    monkeypatch.setattr(mcp_server, "INBOX", "")
+    missing = json.loads(mcp_server.submit_document(str(inside)))
+    assert "PAGEINDEX_INBOX is not set" in missing["error"]
+    monkeypatch.setattr(mcp_server, "INBOX", str(inbox))
+    called = {}
+
+    class FakeClient:
+        def submit_document(self, path):
+            called["path"] = path
+            return {"doc_id": "pi-new"}
+
+    monkeypatch.setattr(mcp_server, "get_client", lambda: FakeClient())
+    ok = json.loads(mcp_server.submit_document(str(inside)))
+    assert ok["doc_id"] == "pi-new"
+    assert Path(called["path"]) == inside.resolve()
+    blocked = json.loads(mcp_server.submit_document(str(outside)))
+    assert "outside PAGEINDEX_INBOX" in blocked["error"]
+    linked = inbox / "link.pdf"
+    try:
+        linked.symlink_to(outside)
+    except OSError:
+        return
+    escaped = json.loads(mcp_server.submit_document(str(linked)))
+    assert "outside PAGEINDEX_INBOX" in escaped["error"]
+
+
+def test_chat_does_not_expand_to_the_whole_folder(monkeypatch):
+    import mcp_server
+    monkeypatch.setattr(mcp_server, "search_hits", lambda *a, **k: {
+        "results": [], "folder": "Programming", "query": "nothing",
+    })
+
+    def fail_chat(*args, **kwargs):
+        raise AssertionError("chat must not run with an empty ranking")
+
+    monkeypatch.setattr(mcp_server, "get_client", lambda: type(
+        "C", (), {"chat": staticmethod(fail_chat)})())
+    payload = json.loads(mcp_server.chat("nothing", folder="Programming"))
+    assert payload["error"] == "no ranked hits"
+    assert "folder_docs" not in payload.get("hint", "")
+
+
+def test_tool_errors_are_json(monkeypatch):
+    import mcp_server
+    from pageindex.errors import PageIndexAPIError
+
+    class Boom:
+        def get_document_structure(self, doc_id):
+            raise PageIndexAPIError("Document not found.")
+
+    monkeypatch.setattr(mcp_server, "get_client", lambda: Boom())
+    payload = json.loads(mcp_server.get_document_structure("pi-missing"))
+    assert payload["error"] == "Document not found."
+
+
+def test_folder_catalog_reloads_when_the_file_changes(tmp_path, monkeypatch):
+    import mcp_server
+    catalog = tmp_path / "folders.json"
+    catalog.write_text(json.dumps({
+        "folders": {"Programming": ["pi-py"]},
+        "counts": {"Programming": 1},
+    }), encoding="utf-8")
+    monkeypatch.setattr(mcp_server, "FOLDERS_PATH", str(catalog))
+    monkeypatch.setattr(mcp_server, "_folder_data", None)
+    monkeypatch.setattr(mcp_server, "_folder_mtime", None)
+    assert "Religion" not in mcp_server.get_folders()
+    catalog.write_text(json.dumps({
+        "folders": {"Programming": ["pi-py"], "Religion": ["pi-rel"]},
+        "counts": {"Programming": 1, "Religion": 1},
+    }), encoding="utf-8")
+    # Windows mtime can stay put for a fast rewrite; bump it.
+    os.utime(catalog, (time.time() + 5, time.time() + 5))
+    assert mcp_server.get_folders()["Religion"] == ["pi-rel"]
+
+
+def test_manifest_write_errors_propagate_and_lock_excludes(tmp_path):
+    store = DocStore(tmp_path)
+    store._manifest = tmp_path / "missing-dir" / "manifest.json"
+    with pytest.raises(OSError):
+        store._write_manifest({})
+    store = DocStore(tmp_path / "locked")
+    entered = threading.Event()
+    release = threading.Event()
+    second = threading.Event()
+
+    def hold():
+        with store.lock():
+            entered.set()
+            assert release.wait(5)
+
+    def other():
+        assert entered.wait(5)
+        with store.lock():
+            second.set()
+
+    first = threading.Thread(target=hold)
+    waiter = threading.Thread(target=other)
+    first.start()
+    waiter.start()
+    assert entered.wait(5)
+    time.sleep(0.2)
+    assert not second.is_set()
+    release.set()
+    first.join(5)
+    waiter.join(5)
+    assert second.is_set()
+
+
+def test_agent_instructions_require_a_page_range():
+    from pageindex.agent_tools import AGENT_INSTRUCTIONS
+    assert "omit pages for the full document" not in AGENT_INSTRUCTIONS
+    assert "tight page range" in AGENT_INSTRUCTIONS
+    assert "do not omit pages" in AGENT_INSTRUCTIONS

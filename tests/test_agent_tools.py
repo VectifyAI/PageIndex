@@ -2755,7 +2755,7 @@ _LOCAL_ONLY_LINES = (
     '- ANY question that needs a document to answer (including "find THE '
     'paper about Y") → browse_documents(), then pick the documents whose '
     "name/description matches the question",
-    "- Content search without a filename → browse_documents(sort=\"relevance\", query=the question), then read the top match with get_document_structure() and get_page_content() (omit pages for the full document)",
+    "- Content search without a filename → browse_documents(sort=\"relevance\", query=the question), then read the top match with get_document_structure() and get_page_content() on a tight page range (do not omit pages)",
     "1. browse_documents(sort=\"relevance\", query=the question) and compare every returned name/description against the user's intent",
     "2. Rephrase the query with synonyms or alternative terms and browse again with sort=\"relevance\"",
     "3. Page through the ENTIRE library with `limit: 50` and `offset: "

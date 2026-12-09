@@ -4,9 +4,10 @@ Exposes PageIndex's LOCAL read tools over the MCP StreamableHTTP transport,
 which Open WebUI connects to at http://<host>:<port>/mcp.
 
 Inference for both indexing and answering is routed through a remote model
-backend (default: the user's own LLaMA server at
-http://192.168.1.114:8082/v1). Documents live in the local store; only the
-LLM calls go to that endpoint.
+backend (default: the llama-server on this PC at
+http://127.0.0.1:8082/v1, model Qwen4-35B-A3B). Documents live in the local
+store; only the LLM calls go to that endpoint. Set PAGEINDEX_LLM_KEY in the
+environment. Do not write the key into start_pageindex_mcp.bat.
 
 Tools
 -----
@@ -23,13 +24,14 @@ Tools
 Configuration (environment variables, all optional)
 ---------------------------------------------------
 PAGEINDEX_STORAGE_PATH  local index directory   (default C:\\PageIndex\\.pageindex)
-PAGEINDEX_LLM_BASE      remote inference base url (default http://192.168.1.114:8082/v1)
-PAGEINDEX_LLM_KEY       inference api key        (default empty; set this)
-PAGEINDEX_LLM_MODEL     inference model id       (default 35B-A3B)
+PAGEINDEX_LLM_BASE      remote inference base url (default http://127.0.0.1:8082/v1)
+PAGEINDEX_LLM_KEY       inference api key        (required; set in the environment)
+PAGEINDEX_LLM_MODEL     inference model id       (default Qwen4-35B-A3B)
 PAGEINDEX_HOST          bind host               (default 127.0.0.1)
 PAGEINDEX_PORT          bind port               (default 8083)
 PAGEINDEX_STREAM_PATH   MCP endpoint path       (default /mcp)
 PAGEINDEX_FOLDERS       folder catalog json     (default C:\\PageIndex\\folders.json)
+PAGEINDEX_INBOX         directory submit_document may read (required for that tool)
 PAGEINDEX_MCP_TOKEN     Bearer token for non-loopback clients; required to bind
                         a non-loopback host. Loopback clients are accepted
                         without it.
@@ -40,10 +42,12 @@ Open WebUI.
 """
 from __future__ import annotations
 
+import functools
 import hmac
 import json
 import os
 import re
+from pathlib import Path
 from typing import Optional
 
 import litellm
@@ -54,7 +58,7 @@ litellm.drop_params = True
 
 from mcp.server.mcpserver import MCPServer
 
-from pageindex import PageIndexClient
+from pageindex import PageIndexAPIError, PageIndexClient
 from pageindex.agent_tools import (
     TOOL_RESPONSE_CHAR_LIMIT,
     _PageSpecError,
@@ -66,15 +70,16 @@ from pageindex.local_rank import rank_documents
 STORAGE_PATH = os.environ.get(
     "PAGEINDEX_STORAGE_PATH", os.path.join(os.path.dirname(__file__), ".pageindex"))
 LLM_BASE = os.environ.get(
-    "PAGEINDEX_LLM_BASE", "http://192.168.1.114:8082/v1")
+    "PAGEINDEX_LLM_BASE", "http://127.0.0.1:8082/v1")
 LLM_KEY = os.environ.get("PAGEINDEX_LLM_KEY", "")
-LLM_MODEL = os.environ.get("PAGEINDEX_LLM_MODEL", "35B-A3B")
+LLM_MODEL = os.environ.get("PAGEINDEX_LLM_MODEL", "Qwen4-35B-A3B")
 HOST = os.environ.get("PAGEINDEX_HOST", "127.0.0.1")
 PORT = int(os.environ.get("PAGEINDEX_PORT", "8083"))
 STREAM_PATH = os.environ.get("PAGEINDEX_STREAM_PATH", "/mcp")
 FOLDERS_PATH = os.environ.get(
     "PAGEINDEX_FOLDERS", os.path.join(os.path.dirname(__file__), "folders.json"))
 MCP_TOKEN = os.environ.get("PAGEINDEX_MCP_TOKEN", "").strip()
+INBOX = os.environ.get("PAGEINDEX_INBOX", "").strip()
 
 # SI-safe budgets for get_page_content (mirror agent_tools char budget;
 # page window is tighter than the SDK expand cap so one tool call cannot
@@ -85,6 +90,7 @@ _MCP_CHAR_BUDGET = int(TOOL_RESPONSE_CHAR_LIMIT * 0.95)
 # Constructed lazily so `--list`/health checks work without an LLM key.
 _client: Optional[PageIndexClient] = None
 _folder_data: Optional[dict] = None
+_folder_mtime: Optional[int] = None
 
 def _llm_backend() -> dict:
     return {
@@ -113,15 +119,41 @@ def _to_json(obj) -> str:
     return json.dumps(obj, indent=2, ensure_ascii=False, default=str)
 
 
-def _load_folders() -> dict:
-    """Load the folder catalog once. Missing file -> empty catalog."""
-    global _folder_data
-    if _folder_data is None:
+def _json_errors(fn):
+    """Return tool failures as JSON instead of a failed MCP invocation."""
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
         try:
-            with open(FOLDERS_PATH, encoding="utf-8") as fh:
-                _folder_data = json.load(fh)
-        except FileNotFoundError:
-            _folder_data = {"folders": {}, "counts": {}}
+            return fn(*args, **kwargs)
+        except (PageIndexAPIError, OSError, ValueError) as exc:
+            return _to_json({"error": str(exc)})
+    return wrapped
+
+
+def _load_folders() -> dict:
+    """Load the folder catalog, and again when the file's mtime changes."""
+    global _folder_data, _folder_mtime
+    try:
+        mtime = os.stat(FOLDERS_PATH).st_mtime_ns
+    except OSError:
+        mtime = None
+    if _folder_data is not None and _folder_mtime == mtime:
+        return _folder_data
+    previous = _folder_data
+    _folder_mtime = mtime
+    if mtime is None:
+        _folder_data = {"folders": {}, "counts": {}}
+        return _folder_data
+    try:
+        with open(FOLDERS_PATH, encoding="utf-8") as fh:
+            loaded = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        _folder_data = previous if previous is not None else {
+            "folders": {}, "counts": {}}
+        return _folder_data
+    if not isinstance(loaded, dict):
+        loaded = {"folders": {}, "counts": {}}
+    _folder_data = loaded
     return _folder_data
 
 
@@ -440,6 +472,7 @@ server = MCPServer(**_mcp_server_kwargs())
 
 
 @server.tool()
+@_json_errors
 def list_documents(limit: int = 50, offset: int = 0) -> str:
     """List documents in the local PageIndex store (newest first).
 
@@ -455,6 +488,7 @@ def list_documents(limit: int = 50, offset: int = 0) -> str:
 
 
 @server.tool()
+@_json_errors
 def get_document_structure(doc_id: str, node_id: Optional[str] = None,
                            query: Optional[str] = None,
                            max_depth: int = 0, part: int = 1) -> str:
@@ -506,6 +540,7 @@ def get_document_structure(doc_id: str, node_id: Optional[str] = None,
 
 
 @server.tool()
+@_json_errors
 def get_page_content(doc_id: str, pages: str) -> str:
     """Return text for a short page range of a document.
 
@@ -559,18 +594,45 @@ def get_page_content(doc_id: str, pages: str) -> str:
     return _to_json(kept)
 
 
+def _require_inbox_pdf(file_path: str) -> str:
+    """Resolved PDF path that stays inside PAGEINDEX_INBOX."""
+    if not INBOX:
+        raise ValueError(
+            "PAGEINDEX_INBOX is not set. submit_document only indexes "
+            "PDFs inside that directory.")
+    root = Path(INBOX).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f"PAGEINDEX_INBOX is not a directory: {root}")
+    try:
+        candidate = Path(file_path).expanduser().resolve()
+    except OSError as exc:
+        raise ValueError(f"Cannot resolve path: {exc}") from exc
+    if not candidate.is_file():
+        raise ValueError(f"No such file: {candidate}")
+    if candidate.suffix.lower() != ".pdf":
+        raise ValueError("only PDF files are supported")
+    try:
+        candidate.relative_to(root)
+    except ValueError:
+        raise ValueError("path is outside PAGEINDEX_INBOX") from None
+    return str(candidate)
+
+
 @server.tool()
+@_json_errors
 def submit_document(file_path: str) -> str:
-    """Index a text-based PDF into the local store, returning its doc_id.
+    """Index a text-based PDF from PAGEINDEX_INBOX into the local store.
 
     Args:
-        file_path: path to the PDF to index.
+        file_path: path to a PDF inside PAGEINDEX_INBOX.
     """
-    result = get_client().submit_document(file_path)
+    allowed = _require_inbox_pdf(file_path)
+    result = get_client().submit_document(allowed)
     return _to_json(result)
 
 
 @server.tool()
+@_json_errors
 def search(query: str, folder: str = "all",
            limit: int = 10, offset: int = 0) -> str:
     """Rank documents for a question without needing the filename.
@@ -586,22 +648,26 @@ def search(query: str, folder: str = "all",
 
 
 @server.tool()
+@_json_errors
 def chat(query: str, folder: str = "all") -> str:
     """Grounded answer via an inner PageIndex agent (separate LLM loop).
 
     Do not call this from Open WebUI SI while the same llama-server is
-    serving that chat: it nests another 35B run on the one slot. Prefer
+    serving that chat: it nests another model run on the one slot. Prefer
     search, then get_document_structure, then get_page_content.
     """
     hits = search_hits(query, folder=folder, limit=CHAT_SCOPE)
     if "error" in hits:
         return _to_json(hits)
     top_ids = [row["id"] for row in hits["results"] if row.get("id")]
-    if folder not in ("", "all"):
-        doc_ids = top_ids or folder_docs(folder)
-    else:
-        doc_ids = top_ids or None
-    answer = get_client().chat(query, doc_id=doc_ids)
+    if not top_ids:
+        return _to_json({
+            "error": "no ranked hits",
+            "folder": folder or "all",
+            "query": query,
+            "hint": "Nothing ranked. Do not widen the search to every document.",
+        })
+    answer = get_client().chat(query, doc_id=top_ids)
     return _to_json({
         "answer": answer,
         "documents": hits["results"],
@@ -624,6 +690,7 @@ def _folder_entries(ids: list) -> list:
 
 
 @server.tool()
+@_json_errors
 def list_folders(folder: Optional[str] = None) -> str:
     """Folder names and counts only. Does not dump every document id.
 
@@ -662,6 +729,11 @@ def _auth_banner() -> str:
 
 
 def main() -> None:
+    if not (LLM_KEY or "").strip():
+        raise SystemExit(
+            "PAGEINDEX_LLM_KEY is empty. Set it in the environment that "
+            "starts the server. Do not write the key into "
+            "start_pageindex_mcp.bat.")
     if not _is_loopback(HOST) and not MCP_TOKEN:
         raise SystemExit(
             f"PAGEINDEX_HOST={HOST!r} is not loopback. Set PAGEINDEX_MCP_TOKEN "
@@ -670,6 +742,7 @@ def main() -> None:
     print("PageIndex MCP server")
     print(f"  storage : {STORAGE_PATH}")
     print(f"  model   : openai/{LLM_MODEL} via {LLM_BASE}")
+    print(f"  inbox   : {INBOX or '(unset — submit_document will refuse)'}")
     print("  thinking: server default")
     print(f"  endpoint: http://{HOST}:{PORT}{STREAM_PATH}")
     print(f"  auth    : {_auth_banner()}")

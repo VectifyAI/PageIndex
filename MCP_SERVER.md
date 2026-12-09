@@ -12,14 +12,15 @@ Exposes these tools to Open WebUI:
 | `list_documents` | List documents in the local store |
 | `get_document_structure` | Short outline (chapter titles by default). Pass `query` or `node_id` to zoom; never dumps a full 2000-node tree. |
 | `get_page_content` | Text of a **required** short page range (e.g. `"1131-1134"`). Omitting `pages` or requesting more than 40 pages is rejected. |
-| `submit_document` | Index a text-based PDF into the store |
+| `submit_document` | Index a text-based PDF that lives inside `PAGEINDEX_INBOX` |
 | `search` | Rank documents for a query (name, outline, page text). Hits include matching section titles and page ranges. |
 | `chat` | Grounded answer; ranks first, then reads. Do not call this from Open WebUI SI on the same llama slot. |
 | `list_folders` | Folder names and counts. Pass `folder="Programming"` to list that folder's id/name/pageNum. |
 
-Read tools (`list_documents`, `get_document_structure`, `get_page_content`)
-work with no LLM key. `submit_document` and `chat` call the inference
-backend configured by `PAGEINDEX_LLM_*`.
+The process refuses to start when `PAGEINDEX_LLM_KEY` is empty.
+`submit_document` and `chat` call the inference backend configured by
+`PAGEINDEX_LLM_*`. Read tools do not call the model, but they share
+that process.
 
 ## Run it
 
@@ -33,18 +34,20 @@ $env:PAGEINDEX_PORT="8083"          # optional
 C:\PageIndex\.venv\Scripts\python.exe C:\PageIndex\mcp_server.py
 ```
 
-Configurable via environment variables (all optional):
+Set `PAGEINDEX_LLM_KEY` in the environment before starting. Do not put
+that key, or `PAGEINDEX_MCP_TOKEN`, in `start_pageindex_mcp.bat`.
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `PAGEINDEX_STORAGE_PATH` | `C:\PageIndex\.pageindex` | Local index directory |
-| `PAGEINDEX_LLM_BASE` | `http://192.168.1.114:8082/v1` | OpenAI-compatible inference base URL |
-| `PAGEINDEX_LLM_KEY` | *(empty)* | Inference API key |
-| `PAGEINDEX_LLM_MODEL` | `35B-A3B` | Model id for indexing and chat |
+| `PAGEINDEX_LLM_BASE` | `http://127.0.0.1:8082/v1` | OpenAI-compatible inference base URL on this PC. Other machines reach llama at `http://192.168.1.114:8082/v1`. |
+| `PAGEINDEX_LLM_KEY` | *(required)* | Inference API key. Startup exits if this is empty. |
+| `PAGEINDEX_LLM_MODEL` | `Qwen4-35B-A3B` | Model id for indexing and chat. Must match `/v1/models` on llama-server. |
 | `PAGEINDEX_HOST` | `127.0.0.1` | Bind host (loopback by default) |
 | `PAGEINDEX_PORT` | `8083` | Bind port |
 | `PAGEINDEX_STREAM_PATH` | `/mcp` | MCP endpoint path |
-| `PAGEINDEX_FOLDERS` | `C:\PageIndex\folders.json` | Folder catalog |
+| `PAGEINDEX_FOLDERS` | `C:\PageIndex\folders.json` | Folder catalog. Re-read when the file changes. |
+| `PAGEINDEX_INBOX` | *(required to index)* | Only PDFs under this directory can be passed to `submit_document`. |
 | `PAGEINDEX_MCP_TOKEN` | *(unset)* | Bearer token for clients that are not on this PC. Required to bind a non-loopback host. Loopback stays open. |
 
 The server prints its endpoint, e.g. `http://127.0.0.1:8083/mcp`.
@@ -68,7 +71,7 @@ with no argument returns names and counts only.
 
 The store starts empty. To populate it:
 
-- Via the MCP tool: have the assistant call `submit_document(file_path=...)`, or
+- Via the MCP tool: put the PDF in `PAGEINDEX_INBOX` and call `submit_document(file_path=...)`, or
 - Directly, using the PageIndex CLI / client (see `run_pageindex.py` and the
   PageIndex README).
 
@@ -86,7 +89,12 @@ Cloud) or conversion first.
   to start. Allow the port through the firewall only after the token is set.
 - `get_page_content` never returns full-document OCR. Pass a tight `pages`
   range (at most 40 pages); oversized responses are truncated to an SI char
-  budget.
+  budget. Inner-agent instructions say the same: do not omit `pages`.
+- `chat` returns `no ranked hits` when the ranker selects nothing. It does
+  not fall back to every document in the folder.
+- Tool failures (`PageIndexAPIError`, missing files, bad values) come back
+  as `{"error": "..."}` instead of a raw exception.
+- `folders.json` is this machine's catalog. It is not part of the git repo.
 - Folder `search` scores name/outline first and only loads `pages.json` for a
   small top-N restage window (oversized OCR files are skipped for ranking).
 - The server keeps the local index read/write; it does not run PageIndex's
