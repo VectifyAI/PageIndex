@@ -1099,7 +1099,7 @@ class PageIndexClient:
             "blocks. Create the client with an api_key to look up blocks."
         ).get_block(doc_id=doc_id, block_id=block_id)
 
-    def get_page_image(self, doc_id: str, page: int) -> str:
+    def page_image_url(self, doc_id: str, page: int) -> str:
         """
         A short-lived URL to one page, rendered as a JPEG. Cloud-only:
         local mode renders no page images.
@@ -1113,14 +1113,22 @@ class PageIndexClient:
             or pass it to a vision model that takes image URLs.
         """
         return self._require_cloud(
-            "get_page_image is cloud-only — local mode has no page-image "
+            "page_image_url is cloud-only — local mode has no page-image "
             "rendering. Create the client with an api_key to get page images."
-        ).get_page_image(doc_id=doc_id, page=page)
+        ).page_image_url(doc_id=doc_id, page=page)
+
+    def get_page_image(self, doc_id: str, page: int) -> str:
+        """Deprecated: the earlier name of ``page_image_url()``."""
+        warnings.warn(
+            "get_page_image() is now page_image_url(); "
+            "get_page_image() will be removed in a future release.",
+            DeprecationWarning, stacklevel=2)
+        return self.page_image_url(doc_id, page)
 
     def page_image(self, doc_id: str, page: int,
                    box: Optional[Sequence[float]] = None) -> bytes:
         """
-        One page as JPEG bytes: the image itself, where ``get_page_image()``
+        One page as JPEG bytes: the image itself, where ``page_image_url()``
         gives a link to it. With ``box``, only that part of the page, drawn
         sharper, to read small print. Cloud-only: local mode renders no page
         images.
@@ -1154,7 +1162,7 @@ class PageIndexClient:
                 e.g. ``"img-7.jpeg"``.
 
         Returns:
-            str: The URL, as ``get_page_image`` returns one.
+            str: The URL, as ``page_image_url`` returns one.
         """
         return self._require_cloud(
             "get_document_image is cloud-only — local mode has no embedded "
