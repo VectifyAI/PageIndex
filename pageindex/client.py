@@ -1801,18 +1801,21 @@ class PageIndexClient:
                 all as its one leading system message.
             citations: Own-model chat: cite every claim in a format the
                 PageIndex MCP server's ``cited_answer`` prompt serves.
-                ``True`` is ``"cite"``, the ``<cite doc="…" page="…"/>``
+                ``"page"`` writes the ``<cite doc="…" page="…"/>``
                 tags PageIndex chat writes, ``block="…"`` added where the
-                cloud document has blocks; ``"cite_with_boxes"`` adds
+                cloud document has blocks; ``"box"`` adds
                 ``box="x0,y0,x1,y1"`` to a tag with no block, the part of
                 the page as fractions of its width and height from the top
                 left, and has the model look at each page it cites (a box
                 on a page whose picture the call's tools never attached is
                 dropped, leaving the page citation);
-                ``"markdown"`` writes ``[doc, p. N]``. A format the server
+                ``"markdown"`` writes ``[doc, p. N]``. ``True`` is
+                ``"box"``, or ``"page"`` on local documents. ``"cite"``
+                and ``"cite_with_boxes"``, the earlier names of ``"page"``
+                and ``"box"``, still work and warn. A format the server
                 does not serve raises. The guidance joins the system prompt
                 after the managed prompt and before ``instructions``; local
-                documents get the SDK's copy (pages only, ``"cite"`` and
+                documents get the SDK's copy (pages only, ``"page"`` and
                 ``"markdown"``). Managed chat: ``True`` only,
                 ``chat_completions``'s ``enable_citations`` — the endpoint
                 cites in its own inline markup, not ``<cite>`` tags, and
@@ -1938,12 +1941,15 @@ class PageIndexClient:
                 and not isinstance(citations, str)):
             raise PageIndexAPIError(
                 "citations must be True, False or a citations format name "
-                "such as \"cite_with_boxes\".")
+                "such as \"box\".")
         enable_citations = False
         if citations:
             if self._local_chat:
-                text = self.citation_prompt(
-                    "cite" if citations is True else citations)
+                if citations is True:
+                    # local page content has no boxes
+                    citations = ("box" if getattr(self, "api_key", None)
+                                 else "page")
+                text = self.citation_prompt(_citation_format(citations))
                 if isinstance(instructions, list):
                     instructions = [{"type": "text", "text": text},
                                     *instructions]
@@ -3106,27 +3112,29 @@ class PageIndexClient:
                                     "strings.")
         return cast(str, doc_targeting_block(self, doc_id))
 
-    def citation_prompt(self, format: str = "cite") -> str:
+    def citation_prompt(self, format: str = "page") -> str:
         """
         The citation discipline for cited answers — grounding rules plus
         how each citation is written — as served by the PageIndex MCP
         server's ``cited_answer`` prompt — what own-model
-        ``chat(citations=True)`` adds. Fetch it here to append to
+        ``chat(citations=...)`` adds. Fetch it here to append to
         ``agent_instructions()`` for an agent you build with a framework —
         it is guidance, so it belongs in the system prompt.
 
-        ``format`` picks how a citation is written: ``"cite"`` (the
+        ``format`` picks how a citation is written: ``"page"`` (the
         ``<cite doc= page= block=/>`` tags PageIndex chat writes and
-        renders — the default), ``"cite_with_boxes"`` (the same tags, a
+        renders — the default), ``"box"`` (the same tags, a
         page-level one also naming the part of the page as
         ``box="x0,y0,x1,y1"``) or ``"markdown"`` (a bracketed
         ``[doc, p. N]`` reference, for hosts that strip tags); a format
-        the server does not serve raises. Local documents: the SDK's
+        the server does not serve raises. ``"cite"`` and
+        ``"cite_with_boxes"``, the earlier names of ``"page"`` and
+        ``"box"``, still work and warn. Local documents: the SDK's
         frozen copy of the same prompt (page-level — local page
-        content has no blocks), ``"cite"`` or ``"markdown"``.
+        content has no blocks), ``"page"`` or ``"markdown"``.
         """
         from .agent_tools import fetch_citation_prompt
-        return fetch_citation_prompt(self, format or "cite")
+        return fetch_citation_prompt(self, _citation_format(format or "page"))
 
     def get_citations(
         self,
@@ -3723,6 +3731,21 @@ def _cloud_client(api_key: Optional[str], client: Optional[PageIndexClient],
         f"{name} is cloud-only — the client given is in local mode. Pass one "
         "created with an api_key.")
     return client
+
+
+_EARLIER_CITATION_FORMATS = {"cite": "page", "cite_with_boxes": "box"}
+
+
+def _citation_format(format: str) -> str:
+    """``format``, or the name it now has if it is an earlier one, which
+    still works and warns."""
+    now = _EARLIER_CITATION_FORMATS.get(format)
+    if now is None:
+        return format
+    warnings.warn(
+        f"citations format {format!r} is now {now!r}; {format!r} will be "
+        "removed in a future release.", DeprecationWarning, stacklevel=3)
+    return now
 
 
 def _renamed(method: str, name: str, value: Any, **earlier: Any) -> Any:

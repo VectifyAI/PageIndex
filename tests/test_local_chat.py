@@ -7105,8 +7105,8 @@ def _citing(bridge):
 @needs_agents
 def test_chat_citations_join_the_managed_prompt(bridge_client, fake_model):
     """citations=True on own-model chat: the server's cited_answer prompt
-    (PageIndex chat's cite format) joins the system prompt after the
-    managed prompt and before the caller's instructions; off fetches
+    (PageIndex chat's cite tags with boxes) joins the system prompt after
+    the managed prompt and before the caller's instructions; off fetches
     nothing."""
     client, bridge = bridge_client
     _citing(bridge)
@@ -7114,8 +7114,9 @@ def test_chat_citations_join_the_managed_prompt(bridge_client, fake_model):
     assert client.chat("q", citations=True, instructions="analyst") == "ok"
     system = fake.instructions[0]
     assert (system.index("CLOUD LIVE INSTRUCTIONS")
-            < system.index("CITATIONS — cite") < system.index("analyst"))
-    assert bridge.prompts == [("cited_answer", {"format": "cite"})]
+            < system.index("CITATIONS — cite_with_boxes")
+            < system.index("analyst"))
+    assert bridge.prompts == [("cited_answer", {"format": "cite_with_boxes"})]
     client.chat("q")
     assert "CITATIONS" not in fake.instructions[1]
     assert len(bridge.prompts) == 1
@@ -7133,17 +7134,22 @@ def test_chat_citations_on_protocol_lanes(bridge_client, monkeypatch):
                         lambda c, messages, **kw: seen.append(kw) or "door")
     client.chat("q", protocol="responses", citations=True,
                 instructions="be brief")
-    assert seen[-1]["instructions"] == "CITATIONS — cite\n\nbe brief"
+    assert seen[-1]["instructions"] == "CITATIONS — cite_with_boxes\n\nbe brief"
     blocks = [{"type": "text", "text": "persona"}]
     client.chat("q", protocol="messages", model="claude-x", citations=True,
                 instructions=blocks)
     assert seen[-1]["system"] == [
-        {"type": "text", "text": "CITATIONS — cite"}, *blocks]
-    client.chat("q", protocol="messages", model="claude-x", citations=True)
+        {"type": "text", "text": "CITATIONS — cite_with_boxes"}, *blocks]
+    client.chat("q", protocol="messages", model="claude-x", citations="page")
     assert seen[-1]["system"] == "CITATIONS — cite"
-    client.chat("q", protocol="responses", citations="cite_with_boxes")
+    client.chat("q", protocol="responses", citations="box")
     assert seen[-1]["instructions"] == "CITATIONS — cite_with_boxes"
     assert bridge.prompts[-1] == ("cited_answer", {"format": "cite_with_boxes"})
+    with pytest.warns(DeprecationWarning,
+                      match="'cite_with_boxes' is now 'box'") as record:
+        client.chat("q", protocol="responses", citations="cite_with_boxes")
+    assert record[0].filename == __file__
+    assert seen[-1]["instructions"] == "CITATIONS — cite_with_boxes"
     with pytest.raises(PageIndexAPIError, match="True, False or a citations"):
         client.chat("q", protocol="responses", citations=1)
 
@@ -7223,7 +7229,7 @@ def test_chat_citations_managed(monkeypatch):
     cloud.chat("q", protocol="chat_completions", citations=True)
     assert seen[-1]["enable_citations"] is True
     with pytest.raises(PageIndexAPIError, match="its own markup"):
-        cloud.chat("q", citations="cite")
+        cloud.chat("q", citations="box")
 
 
 def test_chat_citations_local_documents_use_the_frozen_copy(client, monkeypatch):
@@ -7244,8 +7250,8 @@ def test_chat_citations_local_documents_use_the_frozen_copy(client, monkeypatch)
     client.chat("q", citations="markdown")
     assert seen[-1][0] == {"role": "system", "content":
                            LOCAL_CITATION_PROMPTS["markdown"]}
-    with pytest.raises(PageIndexAPIError, match="not one of markdown, cite"):
-        client.chat("q", citations="cite_with_boxes")
+    with pytest.raises(PageIndexAPIError, match="not one of markdown, page"):
+        client.chat("q", citations="box")
 
 
 def test_chat_answer_lane_forwards_the_promoted_knobs(client, monkeypatch):
