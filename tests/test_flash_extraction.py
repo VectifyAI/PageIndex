@@ -441,6 +441,25 @@ def test_one_usable_cpu_starts_no_workers(monkeypatch):
     assert len(pages) == 12
 
 
+def test_windows_starts_no_more_workers_than_it_can_wait_on(monkeypatch):
+    from pageindex.flash import parser_pdfium_parallel as mod
+
+    started = []
+
+    def pooled(method, src, n_pages, w):
+        started.append(w)
+        raise mod._NoWorkers
+
+    monkeypatch.setattr(mod, "_usable_cpus", lambda: 96)
+    monkeypatch.setattr(mod, "_start_methods", lambda: [("spawn", 1)])
+    monkeypatch.setattr(mod, "_pooled", pooled)
+    monkeypatch.setattr(mod, "_sequential", lambda doc_handle: ([], None))
+    for platform in ("win32", "linux"):
+        monkeypatch.setattr(mod.sys, "platform", platform)
+        mod.build_pages(str(PDF.parent / "2023-annual-report.pdf"))
+    assert started == [61, 96]
+
+
 @pytest.mark.skipif(__import__("sys").platform != "linux", reason="workers are forked on Linux only")
 @pytest.mark.parametrize("collecting", [True, False])
 def test_forked_workers_leave_the_shared_memory_unwritten(collecting, tmp_path, monkeypatch):

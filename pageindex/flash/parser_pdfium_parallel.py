@@ -358,6 +358,8 @@ def build_pages(
     probe.close()
 
     max_w = _usable_cpus()
+    if sys.platform == "win32":
+        max_w = min(max_w, 61)  # wait() takes at most 63 pipes on Windows before Python 3.13
     w = max(1, min(workers if workers is not None else max_w, max_w, n_pages))
     for method, pays_from in _start_methods() if w > 1 else ():
         if n_pages < (pays_from if min_pages is None else min_pages):
