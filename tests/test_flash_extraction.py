@@ -263,6 +263,32 @@ def test_propose_children_keeps_non_latin_headings(monkeypatch):
     assert not tree_optimize.same_heading("1", "2")
 
 
+def _worker_methods():
+    import multiprocessing
+    import sys
+
+    return [m for m in multiprocessing.get_all_start_methods()
+            if m != "fork" or sys.platform == "linux"]
+
+
+class _RefusedContext:
+    """A start method whose workers cannot start."""
+
+    def __init__(self, error):
+        self.error = error
+
+    def Pipe(self):
+        import multiprocessing
+
+        return multiprocessing.Pipe()
+
+    def set_forkserver_preload(self, names):
+        pass
+
+    def Process(self, **kwargs):
+        raise self.error
+
+
 def test_bootstrap_reimport_is_not_swallowed(monkeypatch):
     # An unguarded caller script re-imported by a spawn worker must die loudly,
     # not fall back to a silent full sequential rerun in every worker.
@@ -271,51 +297,168 @@ def test_bootstrap_reimport_is_not_swallowed(monkeypatch):
 
     from pageindex.flash import parser_pdfium_parallel as mod
 
-    class BoomExecutor:
-        def __init__(self, *a, **k):
-            pass
-
-        def map(self, *a, **k):
-            raise RuntimeError("start a new process before bootstrapping")
-
-        def shutdown(self, *a, **k):
-            pass
-
-    monkeypatch.setattr(mod, "ProcessPoolExecutor", BoomExecutor)
+    monkeypatch.setattr(mod, "_server_loaded", {})
     cur = multiprocessing.current_process()
 
     monkeypatch.setattr(cur, "_inheriting", True, raising=False)
     with pytest.raises(RuntimeError):
-        mod.parse_charlevel_meta_parallel(str(PDF), workers=2, min_pages=1)
+        mod.build_pages(str(PDF), workers=2, min_pages=1)
     assert hasattr(sys.modules["__main__"], "__file__")  # window restored on error
 
     monkeypatch.delattr(cur, "_inheriting")
-    out, meta = mod.parse_charlevel_meta_parallel(str(PDF), workers=2, min_pages=1)
-    assert len(out) == len(meta) > 0  # normal failures still fall back sequentially
+    gather, calls = mod._gather, []
+
+    def fails_after_the_workers_start(conns, counts):
+        calls.append(counts)
+        if len(calls) > 1:
+            raise RuntimeError("a worker failed")
+        return gather(conns, counts)
+
+    monkeypatch.setattr(mod, "_gather", fails_after_the_workers_start)
+    pages, _ = mod.build_pages(str(PDF), workers=2, min_pages=1)
+    assert len(pages) > 0 and len(calls) == 2  # normal failures still fall back sequentially
 
 
-def test_pool_construction_failure_falls_back_sequential(monkeypatch):
-    """Restricted environments (no working POSIX semaphores) refuse the pool
-    at construction, before any work is mapped; indexing must take the
-    sequential path, not die — except in a bootstrapping spawn child, where
-    a sequential rerun would duplicate the whole run per worker."""
+def test_workers_that_cannot_start_fall_back_sequential(monkeypatch):
+    """Restricted environments refuse new processes: sequential, except in a bootstrapping spawn child."""
     import multiprocessing
 
     from pageindex.flash import parser_pdfium_parallel as mod
 
-    class RefusedExecutor:
-        def __init__(self, *a, **k):
-            raise OSError("Function not implemented")
-
-    monkeypatch.setattr(mod, "ProcessPoolExecutor", RefusedExecutor)
-    out, meta = mod.parse_charlevel_meta_parallel(str(PDF), workers=2,
-                                                  min_pages=1)
-    assert len(out) == len(meta) > 0
+    monkeypatch.setattr(mod, "_server_loaded", {})
+    monkeypatch.setattr(mod.multiprocessing, "get_context",
+                        lambda method: _RefusedContext(OSError("Function not implemented")))
+    pages, _ = mod.build_pages(str(PDF), workers=2, min_pages=1)
+    assert len(pages) > 0
 
     cur = multiprocessing.current_process()
     monkeypatch.setattr(cur, "_inheriting", True, raising=False)
     with pytest.raises(OSError):
-        mod.parse_charlevel_meta_parallel(str(PDF), workers=2, min_pages=1)
+        mod.build_pages(str(PDF), workers=2, min_pages=1)
+
+
+def test_unusable_fork_server_falls_back_to_spawned_workers(monkeypatch):
+    """A fork server started by a parent process fails in its forked child."""
+    import multiprocessing
+    import os
+
+    from pageindex.flash import parser_pdfium_parallel as mod
+
+    real = multiprocessing.get_context
+    monkeypatch.setattr(mod, "_server_loaded", {})
+    monkeypatch.setattr(mod, "_start_methods", lambda: [("forkserver", 1), ("spawn", 1)])
+    monkeypatch.setattr(mod, "_sequential", lambda doc_handle: pytest.fail("ran in one process"))
+    monkeypatch.setattr(mod.multiprocessing, "get_context", lambda method: (
+        _RefusedContext(ChildProcessError(10, "No child processes"))
+        if method == "forkserver" else real(method)))
+    pages, _ = mod.build_pages(str(PDF), workers=2)
+    assert len(pages) == 12
+    assert mod._server_loaded == {os.getpid(): False}
+
+
+@pytest.mark.skipif("forkserver" not in __import__("multiprocessing").get_all_start_methods(),
+                    reason="no fork server on this platform")
+def test_workers_of_another_copy_of_the_package_are_not_used(monkeypatch):
+    """Before Python 3.13 a fork server imports its preload on its own sys.path."""
+    import os
+
+    from pageindex.flash import parser_pdfium_parallel as mod
+
+    monkeypatch.setattr(mod, "_server_loaded", {})
+    monkeypatch.setattr(mod, "_start_methods", lambda: [("forkserver", 1)])
+    monkeypatch.setattr(mod, "__file__", "/another/copy/parser_pdfium_parallel.py")
+    pages, _ = mod.build_pages(str(PDF), workers=2)
+    assert len(pages) == 12
+    assert mod._server_loaded == {os.getpid(): False}
+
+
+def test_start_methods_by_what_the_workers_cost(monkeypatch):
+    import multiprocessing
+    import os
+
+    from pageindex.flash import parser_pdfium_parallel as mod
+
+    monkeypatch.setattr(mod, "_server_loaded", {})
+    monkeypatch.setattr(mod.multiprocessing, "get_all_start_methods",
+                        lambda: ["fork", "spawn", "forkserver"])
+    monkeypatch.setattr(mod.sys, "platform", "linux")
+    monkeypatch.setattr(mod, "_one_thread", lambda: True)
+    assert mod._start_methods() == [("fork", 5)]
+
+    monkeypatch.setattr(mod, "_one_thread", lambda: False)
+    assert mod._start_methods() == [("forkserver", 24), ("spawn", 64)]
+    mod._server_loaded[os.getpid()] = True
+    assert mod._start_methods() == [("forkserver", 5), ("spawn", 64)]
+    mod._server_loaded[os.getpid()] = False
+    assert mod._start_methods() == [("spawn", 64)]
+
+    monkeypatch.setattr(mod, "_one_thread", lambda: True)
+    monkeypatch.setattr(mod.sys, "platform", "darwin")
+    assert mod._start_methods() == [("spawn", 64)]
+    monkeypatch.setattr(mod.multiprocessing, "get_all_start_methods", lambda: ["spawn"])
+    mod._server_loaded.clear()
+    assert mod._start_methods() == [("spawn", 64)]
+
+    monkeypatch.setattr(mod.sys, "platform", "linux")
+    monkeypatch.setattr(mod.multiprocessing, "get_all_start_methods",
+                        lambda: ["fork", "spawn", "forkserver"])
+    monkeypatch.setattr(multiprocessing.current_process(), "_inheriting", True, raising=False)
+    assert mod._start_methods() == [("spawn", 64)]
+
+
+@pytest.mark.parametrize("method", _worker_methods())
+def test_workers_give_the_sequential_result(method, monkeypatch):
+    from pageindex.flash import parser_pdfium_parallel as mod
+    from pageindex.flash.main import extract_toc
+    from pageindex.flash.stats import DocStats
+
+    sequential = extract_toc(str(PDF), workers=1)
+    _, sequential_stats = mod.build_pages(str(PDF), workers=1)
+
+    monkeypatch.setattr(mod, "_server_loaded", {})
+    monkeypatch.setattr(mod, "_start_methods", lambda: [(method, 1)])
+    monkeypatch.setattr(mod, "_sequential", lambda doc_handle: pytest.fail("ran in one process"))
+    assert extract_toc(str(PDF), workers=3) == sequential
+    _, stats = mod.build_pages(str(PDF), workers=3)
+    for slot in DocStats.__slots__:
+        assert getattr(stats, slot) == getattr(sequential_stats, slot)
+
+
+def test_type3_document_reruns_sequentially(monkeypatch):
+    from pageindex.flash import parser_pdfium_parallel as mod
+
+    reruns = []
+    sequential = mod._sequential
+    monkeypatch.setattr(mod, "_server_loaded", {})
+    monkeypatch.setattr(mod, "_sequential", lambda doc_handle: reruns.append(doc_handle) or sequential(doc_handle))
+    pages, _ = mod.build_pages(str(PDF.parent / "four-lectures.pdf"), workers=2, min_pages=1)
+    assert len(pages) > 0 and len(reruns) == 1
+
+
+@pytest.mark.skipif("forkserver" not in __import__("multiprocessing").get_all_start_methods(),
+                    reason="no fork server on this platform")
+@pytest.mark.parametrize("server_started_before, loaded", [(False, True), (True, False)])
+def test_fork_server_workers_report_whether_the_package_was_loaded(tmp_path, server_started_before, loaded):
+    """A fork server started before the first call has no preload of ours."""
+    import os
+    import subprocess
+    import sys
+
+    script = tmp_path / "server.py"
+    script.write_text(
+        "import multiprocessing, os\n"
+        "if __name__ == '__main__':\n"
+        f"    if {server_started_before}:\n"
+        "        p = multiprocessing.get_context('forkserver').Process(target=int)\n"
+        "        p.start(); p.join()\n"
+        "    from pageindex.flash import parser_pdfium_parallel as mod\n"
+        "    mod._start_methods = lambda: [('forkserver', 1)]\n"
+        f"    mod.build_pages({str(PDF)!r}, workers=2)\n"
+        f"    assert mod._server_loaded == {{os.getpid(): {loaded}}}, mod._server_loaded\n"
+    )
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).parent.parent)}
+    res = subprocess.run([sys.executable, str(script)], capture_output=True, env=env, timeout=120)
+    assert res.returncode == 0, res.stderr.decode()
 
 
 def test_submit_document_refuses_during_bootstrap(tmp_path, monkeypatch):
@@ -331,8 +474,9 @@ def test_submit_document_refuses_during_bootstrap(tmp_path, monkeypatch):
         c.submit_document("whatever.pdf")
 
 
-def test_unguarded_script_parses_parallel_without_reexecution(tmp_path):
-    # spawn workers must not re-run an unguarded caller script: one completion,
+@pytest.mark.parametrize("method", _worker_methods())
+def test_unguarded_script_parses_parallel_without_reexecution(tmp_path, method):
+    # workers must not re-run an unguarded caller script: one completion,
     # no dead-worker noise (dying workers would trip the sequential fallback).
     import os
     import subprocess
@@ -341,9 +485,11 @@ def test_unguarded_script_parses_parallel_without_reexecution(tmp_path):
     marker = tmp_path / "runs.txt"
     script = tmp_path / "unguarded.py"
     script.write_text(
-        "from pageindex.flash.parser_pdfium_parallel import parse_charlevel_meta_parallel\n"
-        f"out, meta = parse_charlevel_meta_parallel({str(PDF)!r}, workers=2, min_pages=1)\n"
-        "assert len(out) == len(meta) > 0\n"
+        "from pageindex.flash import parser_pdfium_parallel as mod\n"
+        f"mod._start_methods = lambda: [({method!r}, 1)]\n"
+        "mod._sequential = None\n"
+        f"pages, _ = mod.build_pages({str(PDF)!r}, workers=2)\n"
+        "assert len(pages) == 12\n"
         f"open({str(marker)!r}, 'a').write('ran\\n')\n"
     )
     env = {**os.environ, "PYTHONPATH": str(Path(__file__).parent.parent)}
