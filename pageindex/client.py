@@ -38,11 +38,6 @@ def _preload_litellm() -> None:
         os.register_at_fork(before=thread.join)
 
 
-def _page_range(pages: tuple) -> tuple:
-    if len(pages) != 2:
-        raise PageIndexAPIError(
-            f"A tuple of pages is a range, (first, last); got {pages!r}.")
-    return pages
 
 
 def _parse_pages(pages: Union[str, int, tuple[int, int]]) -> list[int]:
@@ -202,19 +197,8 @@ _ENV_KEYS = ("PAGEINDEX_API_KEY", "PAGEINDEX_SEARCH_API_KEY",
              "PAGEINDEX_EXTRACT_API_KEY")
 
 
-def _env_key(own: Optional[str] = None) -> Optional[str]:
-    """The key the environment gives; of the two older names, ``own`` is
-    read before the other."""
-    # .env support lives in utils' import-time load_dotenv(): load it
-    # before the read, or a key in .env is visible only by import order.
-    from . import utils  # noqa: F401
-    names = (_ENV_KEYS[0], own, *_ENV_KEYS[1:])
-    return next((os.environ[name] for name in names
-                 if name and os.environ.get(name)), None)
 
 
-_NO_KEY = ("{} requires a PageIndex API key — pass api_key=..., or export "
-           "PAGEINDEX_API_KEY. Get one at https://developer.pageindex.ai/api-keys.")
 
 
 def _env_cloud_key(spelling: str, inline: str = "api_key=...") -> str:
@@ -239,13 +223,6 @@ _ARG_TYPES: "dict[str, tuple[type, ...]]" = {
     "chat_backend": (dict,)}
 
 
-def _declared_mode(value, side: str):
-    if isinstance(value, str):
-        value = value.strip().lower()
-    if value not in (None, "cloud", "local"):
-        raise PageIndexAPIError(
-            f'{side} "mode" must be "cloud" or "local", not {value!r}.')
-    return value
 
 
 _CloudKey = Union[str, Callable[[], str], None]
@@ -956,19 +933,6 @@ class PageIndexClient:
             folder_id=folder_id, metadata=metadata, collection_id=collection_id,
             outline_structure=outline_structure, tier=tier)
 
-    def _upload(self, file_path: str, wait: bool, timeout: float = 1800.0,
-                *, stacklevel: int = 3, **options) -> dict[str, Any]:
-        result = self._api.submit_document(file_path=file_path, **options)
-        _warn_stored_as(file_path, result.get("name"), stacklevel + 1)
-        if not wait:
-            return result
-        deadline = time.monotonic() + timeout
-        document = self._wait_until_ready(result["doc_id"], timeout)
-        if options.get("outline_structure") or options.get("tier"):
-            self._wait_for_outline(
-                result["doc_id"], options.get("outline_structure"), timeout,
-                deadline=deadline, tier=options.get("tier") or "standard")
-        return {**result, **document}
 
     def wait_document(self, doc_id: str, timeout: float = 1800.0) -> dict[str, Any]:
         """
@@ -3434,22 +3398,6 @@ class PageIndexClient:
         raise PageIndexAPIError(
             f"Collection not found: {collection_id}", status_code=404)
 
-    def get_collection_id(self, name: str) -> str:
-        """
-        Look up a collection's ID by its name, in any case. Raises
-        PageIndexAPIError if no collection has that name. Cloud-only: local
-        mode raises PageIndexAPIError.
-        """
-        collections = self._require_cloud(
-            "get_collection_id is cloud-only — collections are not supported "
-            "in local mode. Create the client with an api_key to use them."
-        ).list_collections()["collections"]
-        wanted = name.strip().casefold()
-        for collection in collections:
-            if collection["name"].casefold() == wanted:
-                return collection["id"]
-        raise PageIndexAPIError(
-            f"No collection named {name!r} found.", status_code=404)
 
     def delete_collection(self, collection_id: str) -> dict[str, Any]:
         """
@@ -3713,24 +3661,6 @@ class PageIndexLocalClient(PageIndexClient):
                          instructions=instructions)
 
 
-def _cloud_client(api_key: Optional[str], client: Optional[PageIndexClient],
-                  name: str, own_key: Optional[str]) -> PageIndexClient:
-    """The cloud PageIndexClient that a cloud-only client works through.
-    ``own_key`` is the environment variable its product's key was kept in,
-    if it had one of its own."""
-    if client is None:
-        # Its own product's key before the other's: a person's two keys may
-        # belong to two accounts.
-        key = api_key if api_key is not None else _env_key(own_key)
-        if not key:
-            raise PageIndexAPIError(_NO_KEY.format(name))
-        return PageIndexCloudClient(key)
-    if api_key is not None:
-        raise PageIndexAPIError(f"{name} takes api_key or client, not both.")
-    client._require_cloud(
-        f"{name} is cloud-only — the client given is in local mode. Pass one "
-        "created with an api_key.")
-    return client
 
 
 _EARLIER_CITATION_FORMATS = {"cite": "page", "cite_with_boxes": "box"}
@@ -3748,20 +3678,6 @@ def _citation_format(format: str) -> str:
     return now
 
 
-def _renamed(method: str, name: str, value: Any, **earlier: Any) -> Any:
-    """``value``, or the one passed under an earlier name of the parameter
-    ``name``, which still works and warns."""
-    for old, given in earlier.items():
-        if given is None:
-            continue
-        if value is not None:
-            raise PageIndexAPIError(
-                f"{method}() takes {name} once: {old} is its earlier name.")
-        warnings.warn(
-            f"{method}({old}=) is now {method}({name}=); {old}= will be "
-            "removed in a future release.", DeprecationWarning, stacklevel=3)
-        value = given
-    return value
 
 
 _EARLIER_PAGE_KEYS = {"page_index": "page", "markdown": "text"}
@@ -3794,11 +3710,6 @@ class _PageEntry(dict):
         return dict.__contains__(self, key) or self._now(key) is not None
 
 
-def _known_format(format: str) -> str:
-    if format not in ("json", "text"):
-        raise PageIndexAPIError(
-            f'format must be "json" or "text", not {format!r}.')
-    return format
 
 
 def _warn_stored_as(file_path: str, stored: Optional[str], stacklevel: int) -> None:
@@ -3808,57 +3719,7 @@ def _warn_stored_as(file_path: str, stored: Optional[str], stacklevel: int) -> N
             f'Document "{given}" was stored as "{stored}".', stacklevel=stacklevel)
 
 
-def _start_job(create: Callable[..., dict], documents: PageIndexClient,
-               document: str, wait: bool, deadline: float) -> dict:
-    """Starts a job, ``create(file_path=)`` or ``create(doc_id=)``, on the PDF
-    at the path ``document``, sent with it, or on the document of that
-    doc_id: one still processing is waited for, up to ``deadline``, when the
-    job is to be waited for too."""
-    if os.path.exists(document):
-        return create(file_path=document)
-    if document.lower().endswith(".pdf"):
-        raise FileNotFoundError(document)
-    try:
-        return create(doc_id=document)
-    except PageIndexAPIError as exc:
-        if not wait or exc.status_code != 409:
-            raise
-    documents._wait_until_ready(document, deadline - time.monotonic())
-    return create(doc_id=document)
 
 
-def _warn_job_keeps_no_file(method: str, collection: Optional[str],
-                            folder_id: Optional[str]) -> None:
-    """collection= and folder_id= placed the document a PDF sent with a job
-    was kept as; a PDF sent is no longer kept."""
-    if collection is not None or folder_id is not None:
-        warnings.warn(
-            f"{method}(collection=, folder_id=) are no longer used: a PDF sent "
-            "with a job is read for it alone and not kept as a document. To "
-            "keep one, upload it with PageSearchClient.upload() and pass its "
-            "doc_id; upload() takes a collection by ID, which "
-            "documents.get_collection_id(name) looks up. collection= and "
-            "folder_id= will be removed in a future "
-            "release.", FutureWarning, stacklevel=3)
 
 
-def _pageindex_alias(name: str) -> property:
-    """``.pageindex``, the deprecated name of a cloud-only client's ``.documents``."""
-    def warn() -> None:
-        warnings.warn(f"{name}.pageindex is now .documents; .pageindex will be "
-                      "removed in a future release.", DeprecationWarning,
-                      stacklevel=3)
-
-    def get(self) -> PageIndexClient:
-        warn()
-        return self.documents
-
-    def set_(self, client: PageIndexClient) -> None:
-        warn()
-        self.documents = client
-
-    def delete(self) -> None:
-        warn()
-        del self.documents
-
-    return property(get, set_, delete)
