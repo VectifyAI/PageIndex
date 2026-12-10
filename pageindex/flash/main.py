@@ -16,17 +16,15 @@ from typing import Optional, Union
 
 # (re is used by the title-reject regex below)
 
-from .blocks import cluster_lines_into_blocks, BlockClusterContext
 from .classification import is_body_paragraph, detect_header_footer, HeaderFooterContext, mark_watermarks, mark_toc_and_boilerplate, mark_build_steps
 from .labels import detect_captions, build_caption_regions, CaptionContext
-from .model import Rect, numbering_kind, block_text, deaccented_text, Block
+from .model import numbering_kind, block_text, deaccented_text, Block
 from .outline_assembly import (
     build_heading_from_block, is_outline_valid, is_chapter_outline_valid, mark_outline_block_types, assemble_outline, compute_max_heading_gap, has_table_or_prominent, OutlineNode, outline_to_dict_tree,
 )
-from .parser_pdfium_parallel import parse_charlevel_meta_parallel
-from .phases import assign_reading_order, PageView, process_page
+from .parser_pdfium_parallel import build_pages
+from .phases import PageView
 PageView = PageView  # re-export for type hints
-from .stats import compute_doc_stats
 from .title import detect_title
 
 
@@ -126,36 +124,12 @@ def extract_toc(
     workers: Optional[int] = None,
     use_embedded_toc: bool = True,
 ) -> dict:
-    """Run the full pipeline. Returns a dict shaped like:: { "doc_name": "...", "doc_title": "...", "structure": [ {"title": "...", "start_index": 1, "end_index": 3, "nodes": [...]}, ... ], "has_abstract_or_references_section": False } ``has_abstract_or_references_section`` is True when any TOP-LEVEL outline entry is an abstract-keyword heading or carries the prominent-heading flag (a references-keyword heading, plain or numbered). The valid-outline branch reports False. ``workers`` sets the process count for the per-page parallel parser: None = auto (CPU count - 1), 1 forces the sequential path; output is identical either way. ``use_embedded_toc`` consumes the PDF's embedded bookmarks when trustworthy: deep bookmarks become the frame with the detected sections they lack grafted back in, coarse ones become the chapter frame with detected nodes re-hung under them, garbage ones are ignored. On by default; pass False for the pure detected structure. ``toc_source`` is always present: ``"detected"``, ``"bookmarks"``, or ``"hybrid"``. """
-    # ----- 1) Parse PDF -> flat spans per page --------------------------
-    # per-page (view box, /Rotate) comes from the same engine (PDFium) that
-    # produced the block coordinates, so the geometry frame is consistent.
-    parsed, page_meta = parse_charlevel_meta_parallel(doc_handle, workers=workers)
-
-    # ----- 2) Per-page layout classification ----------------------------------
-    # Heading coordinate projection uses the page viewport.
-    pages: list[PageView] = []
-    for index_value, spans in enumerate(parsed):
-        viewport_box_value, rot = page_meta[index_value]
-        viewport_x0, viewport_y0, viewport_x1, viewport_y1 = viewport_box_value
-        # page bbox uses DISPLAYED (post-/Rotate) dims.
-        viewport_width, viewport_height = abs(viewport_x1 - viewport_x0), abs(viewport_y1 - viewport_y0)
-        page_width, page_height = (viewport_height, viewport_width) if rot % 180 == 90 else (viewport_width, viewport_height)
-        page_bbox = Rect(0, page_width, page_height, 0)
-        page = process_page(spans, page_num=index_value + 1, page_bbox=page_bbox)
-        if viewport_box_value is not None:
-            page.viewport_box, page.rot = viewport_box_value, rot
-        pages.append(page)
-
-    # ----- 3) Document-level stats --------------------------------------
+    """Run the full pipeline. Returns a dict shaped like:: { "doc_name": "...", "doc_title": "...", "structure": [ {"title": "...", "start_index": 1, "end_index": 3, "nodes": [...]}, ... ], "has_abstract_or_references_section": False } ``has_abstract_or_references_section`` is True when any TOP-LEVEL outline entry is an abstract-keyword heading or carries the prominent-heading flag (a references-keyword heading, plain or numbered). The valid-outline branch reports False. ``workers`` sets the process count for the per-page parallel parser: None = auto (CPU count), 1 forces the sequential path; output is identical either way. ``use_embedded_toc`` consumes the PDF's embedded bookmarks when trustworthy: deep bookmarks become the frame with the detected sections they lack grafted back in, coarse ones become the chapter frame with detected nodes re-hung under them, garbage ones are ignored. On by default; pass False for the pure detected structure. ``toc_source`` is always present: ``"detected"``, ``"bookmarks"``, or ``"hybrid"``. """
+    # ----- 1-4) Parse, per-page layout, document-level stats, block
+    # clustering and reading order per page -----------------------------
+    pages, doc_stats = build_pages(doc_handle, workers=workers)
     doc = DocumentState(pages)
-    doc.secondary_slot = compute_doc_stats(pages)
-
-    # ----- 4) Block clustering per page, then reading order -------------
-    for page in pages:
-        ctx = BlockClusterContext(doc.secondary_slot, page.bounds, page.primary_slot, page.lines, page.tertiary_slot)
-        page.blocks = cluster_lines_into_blocks(ctx)
-        assign_reading_order(page, page.blocks)
+    doc.secondary_slot = doc_stats
 
     # ----- 5) Classification: header / footer / watermark / TOC pages ---
     detect_header_footer(HeaderFooterContext(doc, 1))                              # HEADER

@@ -1393,6 +1393,7 @@ class PageIndexClient:
         if deadline is None:
             deadline = time.monotonic() + timeout
         poll_failures = 0
+        started = time.monotonic()
         while index_status in ("queued", "processing"):
             if time.monotonic() >= deadline:
                 raise PageIndexAPIError(
@@ -1400,7 +1401,7 @@ class PageIndexClient:
                     f"(doc_id: {doc_id}, index_status: {index_status}). It "
                     "goes on being built in the cloud — read "
                     "get_outline(doc_id)['index_status'].")
-            time.sleep(2)
+            time.sleep(_read_gap(started))
             try:
                 read = api.get_outline(doc_id, format)
                 poll_failures = 0
@@ -3799,6 +3800,11 @@ def _known_format(format: str) -> str:
         raise PageIndexAPIError(
             f'format must be "json" or "text", not {format!r}.')
     return format
+
+
+def _read_gap(started: float) -> float:
+    """Seconds to the next read of a wait that began at ``started``."""
+    return 0.5 if time.monotonic() - started < 5 else 2.0
 
 
 def _warn_stored_as(file_path: str, stored: Optional[str], stacklevel: int) -> None:

@@ -21,6 +21,7 @@ from ..model import (
     info_weight,
     Block,
 )
+from ..stats import char_script_bucket
 
 
 # --------------------------------------------------------------------------- #
@@ -52,7 +53,6 @@ GAP_TOLERANCE_GRID = _build_gap_tolerance_grid()
 
 def can_extend_token(number: int, other_number: int, candidate_text: str) -> bool:
     """Return whether the current token can extend with ``candidate_text``."""
-    from ..stats import char_script_bucket
     if other_number == 4 and char_script_bucket(candidate_text) == 5:
         return False
     if other_number == number and not is_punct_category(other_number):
