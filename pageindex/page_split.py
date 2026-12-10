@@ -10,6 +10,7 @@ from .client import (PageIndexClient, _cloud_client, _start_job,
 from .errors import PageIndexAPIError
 
 Types = Union[Mapping[str, Optional[str]], Iterable[Union[str, Mapping[str, Any]]]]
+_OPTIONS = ("rules", "wait", "timeout", "persist_results", "collection", "folder_id")
 
 
 def _types(types: Types) -> list[dict]:
@@ -23,6 +24,12 @@ def _types(types: Types) -> list[dict]:
                 '"description", "identifier_key" or "identifier": pass one '
                 'type in a list, [{"name": ..., "identifier_key": ...}], and a '
                 'type with such a name as [{"name": "name", "description": ...}].')
+        option = next((key for key in types if key in _OPTIONS), None)
+        if option:
+            raise PageIndexAPIError(
+                f'types has "{option}", an option of split(): pass it as '
+                f'split(document, {option}=...), and a type of that name as '
+                f'[{{"name": "{option}", "description": ...}}].')
         return [{"name": name, **({"description": about} if about else {})}
                 for name, about in types.items()]
     return [dict(t) if isinstance(t, Mapping) else {"name": t} for t in types]

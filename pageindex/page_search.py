@@ -252,7 +252,9 @@ class PageSearchClient:
                     found_id, [questions[k] for k in asked[found_id]],
                     top_k=top_k, include_text=include_text)
             except PageIndexAPIError as exc:
-                if exc.status_code == 402:
+                # A coded 403 refuses the account; an uncoded one, this document.
+                if exc.status_code in (401, 402, 429) or (
+                        exc.status_code == 403 and exc.code is not None):
                     raise
                 return exc
 

@@ -2950,6 +2950,33 @@ def test_search_across_documents_raises_what_it_cannot_answer(searching):
         client.search(["q1", "q2"])
     assert raised.value.status_code == 402
 
+    # past the plan's limit part-way: the account is refused, not the document
+    limit = {"error": {"type": "permission_error", "code": "page_limit_reached",
+                       "message": "Page limit reached."}}
+    answers.to = lambda method, path, kw: (
+        judged if path == "/docs/search/"
+        else (403, limit) if path.startswith("/doc/b/")
+        else _pages_found(path, kw))
+    with pytest.raises(PageIndexAPIError) as raised:
+        client.search(["q1", "q2"])
+    assert (raised.value.status_code, raised.value.code) == (403, "page_limit_reached")
+
+    # past the rate limit part-way
+    answers.to = lambda method, path, kw: (
+        judged if path == "/docs/search/"
+        else (429, {"detail": "Too many requests."}) if path.startswith("/doc/b/")
+        else _pages_found(path, kw))
+    with pytest.raises(PageIndexAPIError) as raised:
+        client.search(["q1", "q2"])
+    assert raised.value.status_code == 429
+
+    # refused for this document alone: the others still answer
+    answers.to = lambda method, path, kw: (
+        judged if path == "/docs/search/"
+        else (403, {"detail": "Access denied."}) if path.startswith("/doc/b/")
+        else _pages_found(path, kw))
+    assert client.search(["q1", "q2"])["failed_documents"] == ["x", "b"]
+
     # no document's pages could be searched
     answers.to = lambda method, path, kw: (
         judged if path == "/docs/search/" else (503, {"detail": "try again"}))
@@ -2979,6 +3006,19 @@ def test_search_refuses_arguments_that_do_not_go_together(searching):
                    {"document_top_k": 0}):
         with pytest.raises(PageIndexAPIError):
             client.search("q", **kwargs)
+    assert calls == []
+
+
+def test_an_empty_id_is_refused_not_read_as_none(searching, sample_pdf):
+    client, calls, _ = searching
+    for call in (lambda: client.search("q", collection_id=""),
+                 lambda: client.search("q", folder_id=""),
+                 lambda: client.upload(sample_pdf, collection_id="", wait=False),
+                 lambda: client.upload(sample_pdf, folder_id="", wait=False),
+                 lambda: client.documents.list_documents(folder_id=""),
+                 lambda: client.documents.list_documents(collection_id="")):
+        with pytest.raises(PageIndexAPIError, match="is empty"):
+            call()
     assert calls == []
 
 
@@ -3271,6 +3311,18 @@ def test_classify_refuses_types_that_read_as_one_type_or_as_names(classifying, t
     assert calls == []
 
 
+@pytest.mark.parametrize("types", [
+    {"invoice": "A bill asking for payment", "granularity": "page"},
+    {"pages": "1-3"},
+])
+def test_classify_refuses_its_options_passed_as_types(classifying, types):
+    client, calls, _ = classifying
+
+    with pytest.raises(PageIndexAPIError, match="an option of classify"):
+        client.classify("pi-1", types, wait=False)
+    assert calls == []
+
+
 @pytest.mark.parametrize("run, job_id", [
     (lambda c: PageExtractClient(client=c).extract("pi-1", {"type": "object"}), "ext_1"),
     (lambda c: PageClassifyClient(client=c).classify("pi-1", ["invoice"]), "cls_1"),
@@ -3381,6 +3433,18 @@ def test_split_refuses_types_that_read_as_one_type_or_as_names(splitting, types)
     client, calls, answers = splitting
 
     with pytest.raises(PageIndexAPIError, match="pass one type in a list"):
+        client.split("pi-1", types, wait=False)
+    assert calls == []
+
+
+@pytest.mark.parametrize("types", [
+    {"rules": "Keep each state's forms with its return."},
+    {"invoice": "A bill asking for payment", "persist_results": True},
+])
+def test_split_refuses_its_options_passed_as_types(splitting, types):
+    client, calls, _ = splitting
+
+    with pytest.raises(PageIndexAPIError, match="an option of split"):
         client.split("pi-1", types, wait=False)
     assert calls == []
 

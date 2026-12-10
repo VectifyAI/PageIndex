@@ -22,6 +22,23 @@ def _enc(value: str) -> str:
     return urllib.parse.quote(str(value), safe="")
 
 
+def _no_empty_ids(action: str, **ids: Optional[str]) -> None:
+    """Refuses an empty ID: the server reads it as none given."""
+    for name, value in ids.items():
+        if value == "":
+            raise PageIndexAPIError(
+                f"Failed to {action}: {name} is empty; pass an ID, or None.")
+
+
+def _error_code(response: requests.Response) -> Optional[str]:
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    error = body.get("error") if isinstance(body, dict) else None
+    return error.get("code") if isinstance(error, dict) else None
+
+
 class CloudAPI:
     """
     Python SDK client for the PageIndex API.
@@ -92,6 +109,7 @@ class CloudAPI:
                 f"Failed to submit document: unknown cloud processing mode {mode!r}. "
                 "Cloud supports only 'flash'."
             )
+        _no_empty_ids("submit document", folder_id=folder_id, collection_id=collection_id)
         data: Dict[str, Any] = {'if_retrieval': True}
         if mode == "flash":
             # The server rejects if_retrieval alongside algorithm=flash, and
@@ -596,6 +614,7 @@ class CloudAPI:
             raise ValueError("limit must be between 1 and 10000")
         if offset < 0:
             raise ValueError("offset must be non-negative")
+        _no_empty_ids("list documents", folder_id=folder_id, collection_id=collection_id)
 
         params: Dict[str, Any] = {"limit": limit, "offset": offset}
         if folder_id is not None:
@@ -940,7 +959,7 @@ class CloudAPI:
         if response.status_code != 200:
             raise PageIndexAPIError(
                 f"Failed to search pages: {response.text}",
-                status_code=response.status_code)
+                status_code=response.status_code, code=_error_code(response))
         return response.json()
 
     def search_documents(
@@ -960,6 +979,7 @@ class CloudAPI:
             dict: {"id", "results": [{"question", "documents", "more_documents"}],
                 "failed_documents", "processing_documents", "usage", "seconds"}
         """
+        _no_empty_ids("search documents", collection_id=collection_id, folder_id=folder_id)
         payload = {"questions": questions, "document_ids": document_ids,
                    "collection_id": collection_id, "folder_id": folder_id,
                    "recursive": recursive, "metadata_filter": metadata_filter, "top_k": top_k}
