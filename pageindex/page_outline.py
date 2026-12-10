@@ -5,7 +5,8 @@ import time
 from functools import partial
 from typing import Any, Literal, Optional, Union
 
-from .client import _NO_KEY, PageIndexClient, _declared_mode, _env_key, _known_format, _start_job
+from .client import (_NO_KEY, PageIndexClient, _declared_mode, _env_key, _known_format,
+                     _read_gap, _start_job)
 from .errors import PageIndexAPIError
 
 
@@ -169,13 +170,14 @@ class PageOutlineClient:
               timeout: float) -> dict:
         import requests
         poll_failures = 0
+        started = time.monotonic()
         while job["status"] in ("pending", "running"):
             if time.monotonic() > deadline:
                 raise PageIndexAPIError(
                     f"Outline job {job['id']} is still {job['status']} after "
                     f"{int(timeout)}s. It goes on running in the cloud — read "
                     "it with get_outline(job_id).")
-            time.sleep(2)
+            time.sleep(_read_gap(started))
             try:
                 job = self._cloud("wait_outline").get_outline_job(job["id"], format)
                 poll_failures = 0

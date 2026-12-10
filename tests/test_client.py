@@ -2637,6 +2637,30 @@ def test_outline_sends_the_pdf_and_waits_for_its_job(outlining, sample_pdf):
     assert [c["path"] for c in calls[1:]] == ["/outline/otl_1/?format=text"] * 2
 
 
+def test_outline_waits_read_every_half_second_for_five_seconds_then_every_two(
+        serving, monkeypatch):
+    client, calls, serve = serving
+    clock, slept = [0.0], []
+    def sleep(seconds):
+        slept.append(seconds)
+        clock[0] += seconds
+    monkeypatch.setattr("pageindex.client.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("pageindex.client.time.sleep", sleep)
+
+    serve(*({"id": "otl_1", "status": "running"} for _ in range(13)),
+          {"id": "otl_1", "status": "completed"})
+    PageOutlineClient(client=client).wait_outline("otl_1")
+    assert slept == [0.5] * 10 + [2.0] * 3
+
+    del slept[:]
+    serve({"doc_id": "pi-1", "index_status": "queued"},
+          *({"index_status": "processing"} for _ in range(12)),
+          {"doc_id": "pi-1", "index_status": "completed", "outline_structure": "flat",
+           "tier": "standard", "result": {"pages": 2, "outline": []}})
+    client.build_outline("pi-1")
+    assert slept == [0.5] * 10 + [2.0] * 3
+
+
 def test_an_outline_job_that_fails_raises_its_error(outlining, sample_pdf):
     client, calls, answers = outlining
     answers.to = lambda method, path, kw: (
