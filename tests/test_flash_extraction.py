@@ -406,6 +406,76 @@ def test_start_methods_by_what_the_workers_cost(monkeypatch):
     assert mod._start_methods() == [("spawn", 64)]
 
 
+V1 = "/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "/sys/fs/cgroup/cpu/cpu.cfs_period_us"
+
+
+@pytest.mark.parametrize("files, cpus", [
+    ({"/sys/fs/cgroup/cpu.max": "100000 100000\n"}, 1),
+    ({"/sys/fs/cgroup/cpu.max": "250000 100000\n"}, 2),
+    ({"/sys/fs/cgroup/cpu.max": "max 100000\n"}, 8),
+    (dict(zip(V1, ["50000\n", "100000\n"])), 1),
+    (dict(zip(V1, ["-1\n", "100000\n"])), 8),
+    ({}, 8),
+])
+def test_workers_fit_the_container_cpu_limit(files, cpus, monkeypatch):
+    import io
+
+    from pageindex.flash import parser_pdfium_parallel as mod
+
+    def read(path, *args, **kwargs):
+        if path not in files:
+            raise FileNotFoundError(path)
+        return io.StringIO(files[path])
+
+    monkeypatch.setattr(mod, "open", read, raising=False)
+    monkeypatch.setattr(mod.os, "sched_getaffinity", lambda pid: set(range(8)), raising=False)
+    assert mod._usable_cpus() == cpus
+
+
+def test_one_usable_cpu_starts_no_workers(monkeypatch):
+    from pageindex.flash import parser_pdfium_parallel as mod
+
+    monkeypatch.setattr(mod, "_usable_cpus", lambda: 1)
+    monkeypatch.setattr(mod, "_pooled", lambda *args: pytest.fail("started workers"))
+    pages, _ = mod.build_pages(str(PDF), min_pages=1)
+    assert len(pages) == 12
+
+
+@pytest.mark.skipif(__import__("sys").platform != "linux", reason="workers are forked on Linux only")
+@pytest.mark.parametrize("collecting", [True, False])
+def test_forked_workers_leave_the_shared_memory_unwritten(collecting, tmp_path, monkeypatch):
+    import gc
+    import multiprocessing.context
+    import os
+
+    from pageindex.flash import parser_pdfium_parallel as mod
+
+    start, work, at_start = multiprocessing.context.ForkProcess.start, mod._work, []
+
+    def start_watched(self):
+        at_start.append(gc.isenabled())
+        start(self)
+
+    def work_watched(*args):
+        work(*args)
+        (tmp_path / str(os.getpid())).write_text(f"{gc.get_freeze_count()} {gc.isenabled()}")
+
+    monkeypatch.setattr(multiprocessing.context.ForkProcess, "start", start_watched)
+    monkeypatch.setattr(mod, "_work", work_watched)
+    monkeypatch.setattr(mod, "_start_methods", lambda: [("fork", 1)])
+    frozen = gc.get_freeze_count()
+    if not collecting:
+        gc.disable()
+    try:
+        pages, _ = mod.build_pages(str(PDF), workers=2)
+        assert gc.isenabled() == collecting and gc.get_freeze_count() == frozen
+    finally:
+        gc.enable()
+    assert len(pages) == 12 and at_start == [False, False]
+    workers = [p.read_text().split() for p in tmp_path.iterdir()]
+    assert len(workers) == 2 and all(int(n) > frozen and on == "True" for n, on in workers)
+
+
 @pytest.mark.parametrize("method", _worker_methods())
 def test_workers_give_the_sequential_result(method, monkeypatch):
     from pageindex.flash import parser_pdfium_parallel as mod

@@ -28,6 +28,7 @@ sequential path directly.
 
 from __future__ import annotations
 
+import gc
 import multiprocessing
 import os
 import sys
@@ -117,6 +118,19 @@ def _anonymous_main():
                 _window_saved = {}
 
 
+@contextmanager
+def _collection_paused(on: bool):
+    """No garbage collection in the caller while forked workers share its memory."""
+    on = on and gc.isenabled()
+    if on:
+        gc.disable()
+    try:
+        yield
+    finally:
+        if on:
+            gc.enable()
+
+
 def _init_worker(kind: str, payload) -> None:
     global _worker_pdf, _worker_pdf_doc, _worker_font_maps
     # Open the document exactly as parse_charlevel_meta does, including
@@ -188,6 +202,9 @@ def _work(conn, origin: str, kind: str, payload, page_ids, inherited=()) -> None
     """A worker's two rounds over its pages; None tells the driver it failed."""
     for other in inherited:
         other.close()
+    if inherited:  # forked
+        gc.freeze()
+        gc.enable()
     try:
         if os.path.realpath(origin) != os.path.realpath(__file__):
             # A fork server can have loaded another copy of this package.
@@ -286,6 +303,24 @@ def _one_thread() -> bool:
         return False
 
 
+def _usable_cpus() -> int:
+    """CPUs this process may use: its affinity, capped by a container's CPU limit."""
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    try:
+        try:
+            with open("/sys/fs/cgroup/cpu.max") as f:
+                quota, period = f.read().split()
+        except FileNotFoundError:
+            with open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us") as f, \
+                    open("/sys/fs/cgroup/cpu/cpu.cfs_period_us") as g:
+                quota, period = f.read(), g.read()
+        if int(quota) > 0:  # no limit: "max" (cgroup v2) or -1 (v1)
+            cpus = min(cpus, max(1, int(quota) // int(period)))
+    except (OSError, ValueError):
+        pass
+    return cpus
+
+
 def _start_methods() -> list[tuple[str, int]]:
     """Worker start methods to try in turn, each with the page count it pays from."""
     available = multiprocessing.get_all_start_methods()
@@ -307,8 +342,9 @@ def build_pages(
 ) -> tuple[list[PageView], DocStats]:
     """Every page laid out with its blocks in reading order, and the document's
     statistics: identical with or without workers. ``workers`` caps the worker
-    count (default: CPU count); ``min_pages`` is the page count workers are
-    used from (default: by what their start costs in this process)."""
+    count (default: the CPUs this process may use); ``min_pages`` is the page
+    count workers are used from (default: by what their start costs in this
+    process)."""
     if isinstance(doc_handle, (str, Path)):
         src = ("path", str(doc_handle))
     elif isinstance(doc_handle, BytesIO):
@@ -321,13 +357,14 @@ def build_pages(
     n_pages = len(probe)
     probe.close()
 
-    max_w = os.cpu_count() or 1
+    max_w = _usable_cpus()
     w = max(1, min(workers if workers is not None else max_w, max_w, n_pages))
     for method, pays_from in _start_methods() if w > 1 else ():
         if n_pages < (pays_from if min_pages is None else min_pages):
             break
         try:
-            pages, doc_stats, loaded = _pooled(method, src, n_pages, w)
+            with _collection_paused(method == "fork"):
+                pages, doc_stats, loaded = _pooled(method, src, n_pages, w)
         except _NoWorkers:
             if method == "forkserver":
                 _server_loaded[os.getpid()] = False
