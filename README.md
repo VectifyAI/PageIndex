@@ -218,7 +218,10 @@ Model names follow [LiteLLM's naming](https://docs.litellm.ai/docs/providers). T
 | OpenAI | `gpt-6-luna` | `gpt-6.2-sol` | `OPENAI_API_KEY` |
 | Anthropic | `anthropic/claude-haiku-5-5` | `anthropic/claude-opus-5-5` | `ANTHROPIC_API_KEY` |
 | OpenRouter | `openrouter/anthropic/claude-haiku-5-5` | `openrouter/anthropic/claude-opus-5-5` | `OPENROUTER_API_KEY` |
+| NVIDIA NIM | `nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b` | `nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b` | `NVIDIA_NIM_API_KEY` |
 | Claude subscription | `claude-code/haiku` | `claude-code/opus` | none; install `pageindex[claude]` |
+
+For a self-hosted NVIDIA NIM, set `NVIDIA_NIM_API_BASE` to its base URL; the `nvidia_nim/` model prefix and `NVIDIA_NIM_API_KEY` stay the same.
 
 Leave out `index=`, and indexing uses `gpt-6-luna`, which needs `OPENAI_API_KEY`. For other providers, see the [LiteLLM provider list](https://docs.litellm.ai/docs/providers).
 
