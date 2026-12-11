@@ -407,6 +407,8 @@ class PageIndexClient:
     Args:
         api_key (str, optional): PageIndex cloud API key
             (https://developer.pageindex.ai/api-keys). Omit for local mode.
+        base_url (str, optional): The PageIndex API's address, for a
+            cloud client. Defaults to https://api.pageindex.ai.
         index (str | dict, optional): The index side, grouped —
             ``"cloud"`` / ``"pageindex-cloud"`` (cloud, key from the
             environment), ``"local"``, a local index model name, or a
@@ -592,6 +594,7 @@ class PageIndexClient:
         self,
         api_key: Optional[str] = None,
         *,
+        base_url: Optional[str] = None,
         index: Optional[Union[Mapping[str, Any], str]] = None,
         chat: Optional[Union[Mapping[str, Any], str]] = None,
         mode: Optional[str] = None,
@@ -736,6 +739,16 @@ class PageIndexClient:
                     "stay yours: they run the chat agent in your process "
                     "with your own model.)")
             self.api_key = cloud_key
+            if base_url is not None:
+                if not isinstance(base_url, str):
+                    raise PageIndexAPIError(
+                        f"base_url must be a str, got {type(base_url).__name__}.")
+                base_url = base_url.strip().rstrip("/")
+                if not base_url:
+                    raise PageIndexAPIError(
+                        "base_url is empty — it configures nothing. Pass a "
+                        "real value, or drop the argument.")
+                self.BASE_URL = base_url
             from .cloud_api import CloudAPI
             self._api = CloudAPI(self)
             if chat_mode == "own":
@@ -757,6 +770,11 @@ class PageIndexClient:
                 self._chat_model_stock = True
                 self.chat_backend = None
         else:
+            if base_url is not None:
+                raise PageIndexAPIError(
+                    "base_url is the PageIndex API's address, and this "
+                    "client keeps local documents: pass api_key=... for "
+                    "the cloud, or drop base_url.")
             if chat_mode == "managed":
                 if pinned:
                     exits = (f"{pinned} pins local documents: use "
@@ -3660,6 +3678,7 @@ class PageIndexCloudClient(PageIndexClient):
         self,
         api_key: Optional[str] = None,
         *,
+        base_url: Optional[str] = None,
         index: Optional[Union[Mapping[str, Any], str]] = None,
         chat: Optional[Union[Mapping[str, Any], str]] = None,
         chat_model: Optional[str] = None,
@@ -3672,7 +3691,7 @@ class PageIndexCloudClient(PageIndexClient):
                 api_key = _env_key()
             if not api_key:
                 raise PageIndexAPIError(_NO_KEY.format("PageIndexCloudClient"))
-        super().__init__(api_key, index=index, chat=chat,
+        super().__init__(api_key, base_url=base_url, index=index, chat=chat,
                          chat_model=chat_model, retrieve_model=retrieve_model,
                          chat_backend=chat_backend, instructions=instructions)
 
@@ -3715,7 +3734,8 @@ class PageIndexLocalClient(PageIndexClient):
 
 
 def _cloud_client(api_key: Optional[str], client: Optional[PageIndexClient],
-                  name: str, own_key: Optional[str]) -> PageIndexClient:
+                  name: str, own_key: Optional[str],
+                  base_url: Optional[str] = None) -> PageIndexClient:
     """The cloud PageIndexClient that a cloud-only client works through.
     ``own_key`` is the environment variable its product's key was kept in,
     if it had one of its own."""
@@ -3725,9 +3745,10 @@ def _cloud_client(api_key: Optional[str], client: Optional[PageIndexClient],
         key = api_key if api_key is not None else _env_key(own_key)
         if not key:
             raise PageIndexAPIError(_NO_KEY.format(name))
-        return PageIndexCloudClient(key)
-    if api_key is not None:
-        raise PageIndexAPIError(f"{name} takes api_key or client, not both.")
+        return PageIndexCloudClient(key, base_url=base_url)
+    if api_key is not None or base_url is not None:
+        raise PageIndexAPIError(
+            f"{name} takes api_key and base_url, or client, not both.")
     client._require_cloud(
         f"{name} is cloud-only — the client given is in local mode. Pass one "
         "created with an api_key.")

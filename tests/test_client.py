@@ -2064,6 +2064,35 @@ def test_cloud_request_wiring(cloud, sample_pdf):
     assert calls[-1]["headers"] == {"api_key": "other"}
 
 
+def test_every_client_sends_its_requests_to_the_base_url_it_is_given(monkeypatch):
+    urls = []
+    _patch_requests(monkeypatch, lambda method, url, kw: urls.append(url)
+                    or FakeResponse({"status": "processing"}))
+    dev = "https://dev.example/"
+    PageIndexClient(api_key="secret", base_url=dev).get_document("pi-1")
+    PageSearchClient("secret", base_url=dev).documents.get_document("pi-1")
+    PageExtractClient("secret", base_url=dev).get_extract("ext_1")
+    PageSplitClient("secret", base_url=dev).get_split("spl_1")
+    PageClassifyClient("secret", base_url=dev).get_classify("cls_1")
+    PageOutlineClient("secret", base_url=dev).get_outline("otl_1", format="json")
+    PageIndexClient(api_key="secret", base_url=dev + "\n").get_document("pi-1")
+    assert len(urls) == 7
+    assert all(url.startswith("https://dev.example/") and "//" not in url[8:]
+               and "\n" not in url for url in urls)
+
+
+def test_base_url_is_refused_where_it_would_reach_no_cloud():
+    cloud = PageIndexClient(api_key="secret")
+    for make in (lambda: PageExtractClient(base_url="https://dev.example", client=cloud),
+                 lambda: PageOutlineClient(base_url="https://dev.example", client=cloud),
+                 lambda: PageOutlineClient(base_url="https://dev.example", mode="local"),
+                 lambda: PageIndexClient(base_url="https://dev.example"),
+                 lambda: PageIndexClient(api_key="secret", base_url=" / "),
+                 lambda: PageExtractClient("secret", base_url=123)):
+        with pytest.raises(PageIndexAPIError, match="base_url"):
+            make()
+
+
 def test_cloud_collection_wiring(cloud, sample_pdf):
     client, calls, fake = cloud
 

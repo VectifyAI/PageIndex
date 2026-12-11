@@ -55,13 +55,17 @@ class PageSplitClient:
     Args:
         api_key (str, optional): Your PageIndex API key. Defaults to the
             PAGEINDEX_API_KEY environment variable.
+        base_url (str, optional): The PageIndex API's address. Defaults to
+            https://api.pageindex.ai.
         client (PageIndexClient, optional): A cloud ``PageIndexClient`` to
-            work through, in place of ``api_key``.
+            work through, in place of ``api_key`` and ``base_url``.
     """
 
     def __init__(self, api_key: Optional[str] = None, *,
+                 base_url: Optional[str] = None,
                  client: Optional[PageIndexClient] = None):
-        self.documents = _cloud_client(api_key, client, "PageSplitClient", None)
+        self.documents = _cloud_client(api_key, client, "PageSplitClient",
+                                       None, base_url)
 
     def split(
         self,
