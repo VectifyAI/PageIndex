@@ -307,12 +307,11 @@ if __name__ == "__main__":
     import os
     import json
     
-    # MD_NAME = 'Detect-Order-Construct'
-    MD_NAME = 'cognitive-load'
-    MD_PATH = os.path.join(os.path.dirname(__file__), '..', 'examples/documents/', f'{MD_NAME}.md')
+    # Use a Markdown file that is present in a fresh checkout.
+    MD_NAME = 'README'
+    MD_PATH = os.path.join(os.path.dirname(__file__), '..', f'{MD_NAME}.md')
 
 
-    MODEL="gpt-4.1"
     IF_THINNING=False
     THINNING_THRESHOLD=5000
     SUMMARY_TOKEN_THRESHOLD=200
@@ -324,7 +323,7 @@ if __name__ == "__main__":
         min_token_threshold=THINNING_THRESHOLD, 
         if_add_node_summary='yes' if IF_SUMMARY else 'no', 
         summary_token_threshold=SUMMARY_TOKEN_THRESHOLD, 
-        model=MODEL))
+        model=DEFAULT_INDEX_MODEL))
     
     print('\n' + '='*60)
     print('TREE STRUCTURE')
