@@ -6,6 +6,7 @@ import re
 import threading
 import time
 import warnings
+from html import unescape
 from typing import (TYPE_CHECKING, Any, Callable, Iterator, Literal, Mapping,
                     Optional, Sequence, Union, cast, overload)
 
@@ -66,9 +67,24 @@ _OLD_CITATION_RE = re.compile(
     r"<doc=([^;<>]+);page=(\d+)(?:;block(?:_id)?=([^;<>]+))?>")
 _CITE_TAG_RE = re.compile(r"<cite\s([^<>]*)>(?:(?P<inner>[^<>]*)</cite>)?")
 _CITE_ATTR_RE = re.compile(r"""\b(\w+)=(["'])(.*?)\2""", re.S)
+_CITE_ENTITY_RE = re.compile(r"&(?:amp|apos|quot|lt|gt|#[0-9]+|#x[0-9a-fA-F]+);")
 
 
 _CitationKey = tuple[str, int, Optional[str], Optional[tuple[float, ...]]]
+
+
+def _decode_cite_entity(match: re.Match) -> str:
+    entity = match[0]
+    if not entity.startswith("&#"):
+        return unescape(entity)
+    try:
+        codepoint = int(entity[3:-1], 16) if entity.startswith("&#x") else int(entity[2:-1])
+    except ValueError:
+        return entity
+    if (codepoint in (0x9, 0xA, 0xD) or 0x20 <= codepoint <= 0xD7FF
+            or 0xE000 <= codepoint <= 0xFFFD or 0x10000 <= codepoint <= 0x10FFFF):
+        return chr(codepoint)
+    return entity
 
 
 def _citation_box(raw: Optional[str]) -> Optional[tuple[float, ...]]:
@@ -91,7 +107,8 @@ def _citation_key(m: re.Match) -> Optional[_CitationKey]:
     if m.re is _OLD_CITATION_RE:
         doc, page_str, block_id = m.group(1), m.group(2), m.group(3)
     else:
-        attrs = {name: value for name, _, value in
+        attrs = {name: _CITE_ENTITY_RE.sub(_decode_cite_entity, value)
+                 for name, _, value in
                  _CITE_ATTR_RE.findall(m.group(1))}
         doc, page_str, block_id = (attrs.get("doc", ""), attrs.get("page", ""),
                                    attrs.get("block"))
