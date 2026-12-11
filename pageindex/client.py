@@ -740,7 +740,15 @@ class PageIndexClient:
                     "with your own model.)")
             self.api_key = cloud_key
             if base_url is not None:
-                self.BASE_URL = base_url.rstrip("/")
+                if not isinstance(base_url, str):
+                    raise PageIndexAPIError(
+                        f"base_url must be a str, got {type(base_url).__name__}.")
+                base_url = base_url.strip().rstrip("/")
+                if not base_url:
+                    raise PageIndexAPIError(
+                        "base_url is empty — it configures nothing. Pass a "
+                        "real value, or drop the argument.")
+                self.BASE_URL = base_url
             from .cloud_api import CloudAPI
             self._api = CloudAPI(self)
             if chat_mode == "own":
