@@ -710,3 +710,90 @@ def test_phrase_in_filename_or_title_outranks_split_terms(client, store_path):
     local_rank.clear_cache()
     page, _ = rank_documents(client, "async python", docs)
     assert page[0]["id"] == "pi-phrase"
+
+
+def _spy_json(monkeypatch):
+    """Record the size of every JSON parse inside the store."""
+    import pageindex.local_store as store
+
+    sizes = []
+    real_loads = store.json.loads
+    real_load = store.json.load
+
+    def spy_loads(text, *args, **kwargs):
+        sizes.append(len(text))
+        return real_loads(text, *args, **kwargs)
+
+    def spy_load(fp, *args, **kwargs):
+        start = fp.tell()
+        result = real_load(fp, *args, **kwargs)
+        sizes.append(fp.tell() - start)
+        return result
+
+    monkeypatch.setattr(store.json, "loads", spy_loads)
+    monkeypatch.setattr(store.json, "load", spy_load)
+    return sizes, real_loads
+
+
+def test_page_slice_parses_only_the_requested_objects(client, store_path, monkeypatch):
+    pages = []
+    for n in range(1, 41):
+        # markdown before page_index, plus braces and a fake page_index in the text
+        pages.append({
+            "markdown": ("PAGE%02d " % n) + ("x" * 4000) + ' say "} {ok} {"page_index": 999}',
+            "page_index": n,
+        })
+    seed(store_path, "pi-slice", "Fatbook.pdf", pages=pages)
+    doc_dir = Path(store_path) / "docs" / "pi-slice"
+    pages_path = doc_dir / "pages.json"
+    file_size = pages_path.stat().st_size
+    assert file_size > 100_000
+
+    sizes, real_loads = _spy_json(monkeypatch)
+    got = client.get_page_content("pi-slice", "9,7")
+    assert [p["page_index"] for p in got] == [7, 9]
+    assert got[0]["markdown"].startswith("PAGE07 ")
+    assert got[1]["markdown"].startswith("PAGE09 ")
+    assert '{"page_index": 999}' in got[0]["markdown"]
+    assert sizes, "expected the two page objects to be parsed"
+    assert max(sizes) < file_size / 4
+    assert sum(sizes) < file_size / 4
+    # The spy is still installed, so this full parse must use the saved loader.
+    # It is the oracle for the slice, and its size is not part of the budget.
+    whole = real_loads(pages_path.read_text(encoding="utf-8"))
+    by_index = {p["page_index"]: p for p in whole}
+    assert got[0] == by_index[7]
+    assert got[1] == by_index[9]
+
+    sizes.clear()
+    again = client.get_page_content("pi-slice", "7")
+    assert again[0]["markdown"].startswith("PAGE07 ")
+    assert sizes and max(sizes) < file_size / 4
+    assert sum(sizes) < file_size / 4
+
+    missing = client.get_page_content("pi-slice", "100")
+    assert missing == []
+
+
+def test_page_slice_rejects_an_empty_page_file(client, store_path):
+    seed(store_path, "pi-empty", "Empty.pdf", pages=[])
+    with pytest.raises(Exception, match="no page content"):
+        client.get_page_content("pi-empty", "1")
+
+
+def test_page_slice_rebuilds_when_pages_change(client, store_path, monkeypatch):
+    seed(store_path, "pi-edit", "Edit.pdf", pages=[
+        {"page_index": 1, "markdown": "alpha " + ("a" * 2000)},
+        {"page_index": 2, "markdown": "beta " + ("b" * 2000)},
+    ])
+    first = client.get_page_content("pi-edit", "1")
+    assert first[0]["markdown"].startswith("alpha ")
+    seed(store_path, "pi-edit", "Edit.pdf", pages=[
+        {"page_index": 1, "markdown": "gamma " + ("c" * 2500)},
+        {"page_index": 2, "markdown": "delta " + ("d" * 2500)},
+    ])
+    sizes, _real_loads = _spy_json(monkeypatch)
+    second = client.get_page_content("pi-edit", "1-2")
+    pages_path = Path(store_path) / "docs" / "pi-edit" / "pages.json"
+    assert [p["markdown"][:5] for p in second] == ["gamma", "delta"]
+    assert max(sizes) < pages_path.stat().st_size

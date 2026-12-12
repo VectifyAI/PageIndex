@@ -1079,10 +1079,18 @@ class PageIndexClient:
                 (5, 7) or 12.
 
         Returns:
-            list: Matching entries from get_ocr (format='page'), each
-            {'page', 'text', ...}.
+            list: Page entries for the requested indexes, in file order.
+            Each is {'page', 'text', ...}; earlier keys 'page_index' and
+            'markdown' still read.
         """
-        wanted = set(_parse_pages(pages))
+        wanted = _parse_pages(pages)
+        slicer = getattr(self._api, "get_page_slice", None)
+        if slicer is not None:
+            return [
+                _PageEntry({_EARLIER_PAGE_KEYS.get(key, key): value
+                            for key, value in entry.items()})
+                for entry in slicer(doc_id, wanted)
+            ]
         result = self.get_ocr(doc_id, format="page")
         all_pages = result["result"]
         if all_pages is None:
@@ -1090,7 +1098,8 @@ class PageIndexClient:
                 f"Document '{doc_id}' is not ready "
                 f"(status: {result.get('status', 'unknown')})"
             )
-        return [p for p in all_pages if p["page"] in wanted]
+        wanted_set = set(wanted)
+        return [p for p in all_pages if p["page"] in wanted_set]
 
     def get_block(self, doc_id: str, block_id: str) -> dict[str, Any]:
         """

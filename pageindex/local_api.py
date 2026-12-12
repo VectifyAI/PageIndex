@@ -364,6 +364,21 @@ class LocalAPI:
                 result = "\n\n".join(p.get("markdown", "") for p in pages)
         return self._completed_envelope(doc_id, result, meta)
 
+    def get_page_slice(self, doc_id: str, page_indexes: list[int]) -> list:
+        """Pages in the requested set. Does not parse the rest of pages.json."""
+        self._require_doc(doc_id, "Failed to get page content")
+        found = self._store.get_page_slice(doc_id, list(page_indexes))
+        if found is None:
+            raise PageIndexAPIError(
+                "Failed to get page content: stored document data is unreadable."
+            )
+        pages, total = found
+        if total == 0:
+            raise PageIndexAPIError(
+                "Failed to get page content: stored document has no page content."
+            )
+        return pages
+
     @staticmethod
     def _require_data(data, error_prefix: str):
         if data is None:
