@@ -1,12 +1,11 @@
 """Local BM25-style ranker over a PageIndex document store.
 
-Scores name, description, outline titles/summaries, and (for the top-K
-candidate window) page text. No embeddings and no extra LLM calls.
-Page BM25 is added to the full-candidate score. It does not replace that
-score, and it is skipped entirely when every cheap score is zero.
-Shallower titles outweigh deep headings. Filename tokens also match as
-substrings so ``ImmediatePythonclass.pdf`` ranks for ``python`` without a
-usable description.
+Scores name, description, outline titles/summaries, and page text. No
+embeddings and no extra LLM calls. Page BM25 is added to the full-candidate
+score. It does not replace that score. Shallower titles outweigh deep
+headings. Filename tokens also match as substrings so
+``ImmediatePythonclass.pdf`` ranks for ``python`` without a usable
+description.
 
 Cheap-field tokens are cached per document in a compact ``tokens.json``
 sidecar: a document-level term-frequency map plus the raw name/blob the
@@ -18,6 +17,16 @@ never go in that file. Books at or under the page-file cap still scan
 a document-level count map built once with the same tokenizer, so search
 does not parse the page array. Those hits have no ``matched_pages`` hint.
 Under-cap hits still carry a capped ``matched_pages`` spec.
+
+A camelCase query word stays one token. ``asyncio.TaskGroup`` is
+``asyncio`` and ``taskgroup``, not the fragment ``group``. Document text
+still splits, which is how a plain word matches a camelCase filename.
+
+When every cheap score is zero, oversized books are still scored from
+``page_terms.json``, so a headword that is only in the body can rank.
+That path scores by term frequency, without the usual length penalty, so
+two mentions in a shorter book do not outrank five in a long dictionary.
+Under-cap ``pages.json`` files are not parsed on that path.
 """
 from __future__ import annotations
 
@@ -30,6 +39,8 @@ from typing import Any, Iterable, Optional
 
 _TOKEN = re.compile(r"[a-z0-9]+")
 _CAMEL = re.compile(r"([a-z])([A-Z])")
+# A whole camelCase word, so a query can keep ``TaskGroup`` intact.
+_CAMEL_WORD = re.compile(r"[A-Za-z0-9]*[a-z][A-Z][A-Za-z0-9]*")
 _STOP = frozenset({
     "a", "an", "the", "and", "or", "of", "to", "in", "on", "for", "with",
     "by", "from", "at", "as", "is", "are", "was", "were", "be", "been",
@@ -59,6 +70,10 @@ _PAGE_JSON_MAX_BYTES = 1_500_000
 _PAGE_TERMS_VERSION = 1
 _K1 = 1.4
 _B = 0.75
+# A headword that matches no title is a body-only hit. The usual length
+# penalty lets two mentions in a shorter textbook outrank five in a
+# long dictionary. On that path, score by term frequency.
+_BODY_ONLY_B = 0.0
 # Sidecar format version. Bump when the tokens.json shape changes so a
 # stale sidecar is rebuilt rather than misread.
 # 2: shallow vs deep titles, prefix_summary in the summary bag, raw_titles.
@@ -99,6 +114,20 @@ def tokenize(text: str) -> list[str]:
     tokens = _TOKEN.findall(spaced.lower().replace("_", " "))
     return [_fold_plural(tok) for tok in tokens
             if len(tok) >= 2 and tok not in _STOP]
+
+
+def tokenize_query(text: str) -> list[str]:
+    """Query tokens. A camelCase word stays whole.
+
+    ``asyncio.TaskGroup`` becomes ``asyncio`` and ``taskgroup``. The split
+    pieces ``task`` and ``group`` are not query terms, so a book about
+    human groups cannot outrank the identifier. Document text still uses
+    :func:`tokenize`, which does split.
+    """
+    if not text:
+        return []
+    flattened = _CAMEL_WORD.sub(lambda match: match.group(0).lower(), str(text))
+    return tokenize(flattened)
 
 
 def _walk_outline(nodes: Iterable[Any], depth: int = 0
@@ -352,7 +381,7 @@ def _avgdl(docs_fields: list[dict[str, Any]], field: str) -> float:
 
 
 def _bm25(query: Counter, doc_tf: Any, df: Counter, n_docs: int,
-          avgdl: float) -> float:
+          avgdl: float, *, b: float = _B) -> float:
     dl = (sum(doc_tf.values()) if isinstance(doc_tf, dict)
           else sum(Counter(doc_tf).values())) or 1
     score = 0.0
@@ -362,7 +391,7 @@ def _bm25(query: Counter, doc_tf: Any, df: Counter, n_docs: int,
             continue
         n_qi = df.get(term, 0) or 1
         idf = math.log(1.0 + (n_docs - n_qi + 0.5) / (n_qi + 0.5))
-        denom = tf + _K1 * (1.0 - _B + _B * dl / (avgdl or 1.0))
+        denom = tf + _K1 * (1.0 - b + b * dl / (avgdl or 1.0))
         score += idf * tf * (_K1 + 1.0) / denom
     return score
 
@@ -445,6 +474,43 @@ def _pages_spec(fields: dict[str, Any], query_tokens: list[str],
     return _format_page_spec(top)
 
 
+def _oversized_indexes(client, documents: list[dict[str, Any]]) -> list[int]:
+    """Documents whose pages.json is over the full-parse cap."""
+    store = _store(client)
+    indexes = []
+    for index, doc in enumerate(documents):
+        path = store._docs / str(doc.get("id") or "") / "pages.json"
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        if size > _PAGE_JSON_MAX_BYTES:
+            indexes.append(index)
+    return indexes
+
+
+def _contribute_page_scores(client, documents, indexes, query_tokens, scores,
+                            matched, *, b: float = _B) -> None:
+    """Add page BM25 for ``indexes`` onto ``scores``. Oversized books use
+    the term-count sidecar; under-cap books in this list are parsed."""
+    if not indexes:
+        return
+    page_fields = [_fields_for(client, documents[i], with_pages=True)
+                   for i in indexes]
+    query_counts = Counter(query_tokens)
+    n_page = len(page_fields) or 1
+    page_df = _df(page_fields, "pages")
+    page_avg = _avgdl(page_fields, "pages")
+    page_weight = _FIELD_WEIGHTS["pages"]
+    for local, index in enumerate(indexes):
+        scores[index] += page_weight * _bm25(
+            query_counts, page_fields[local]["pages"],
+            page_df, n_page, page_avg, b=b)
+        spec = _pages_spec(page_fields[local], query_tokens, _MATCHED_PAGES_CAP)
+        if spec:
+            matched[str(documents[index].get("id"))] = spec
+
+
 def rank_documents(
     client,
     query: str,
@@ -459,7 +525,7 @@ def rank_documents(
     ``relevance`` in ``0..1`` and, for restaged documents, ``matched_pages``
     (a capped ``"1-3,7"`` spec of the highest-scoring pages). Zero-score
     documents stay last in the original newest-first order."""
-    query_tokens = tokenize(query)
+    query_tokens = tokenize_query(query)
     if not documents:
         return [], 0
     if not query_tokens:
@@ -468,8 +534,9 @@ def rank_documents(
 
     # Always score metadata/outline first, on the full candidate set.
     # Page text is an extra on that score for the top-_PAGE_RESTAGE hits
-    # only — never a replacement computed with 8-document IDF, and never
-    # loaded when every cheap score is zero.
+    # only — never a replacement computed with 8-document IDF. When every
+    # cheap score is zero, only oversized books are scored, from
+    # page_terms.json, so a body-only headword can still rank.
     fields_list = [_fields_for(client, doc, with_pages=False)
                    for doc in documents]
     scores = _score_docs(
@@ -479,22 +546,15 @@ def rank_documents(
     if any(score > 0 for score in scores):
         order = sorted(range(len(documents)), key=lambda i: scores[i],
                        reverse=True)
-        restage = order[:_PAGE_RESTAGE]
-        page_fields = [_fields_for(client, documents[i], with_pages=True)
-                       for i in restage]
-        query_counts = Counter(query_tokens)
-        n_page = len(page_fields) or 1
-        page_df = _df(page_fields, "pages")
-        page_avg = _avgdl(page_fields, "pages")
-        page_weight = _FIELD_WEIGHTS["pages"]
-        for local, index in enumerate(restage):
-            scores[index] += page_weight * _bm25(
-                query_counts, page_fields[local]["pages"],
-                page_df, n_page, page_avg)
-            spec = _pages_spec(page_fields[local], query_tokens,
-                               _MATCHED_PAGES_CAP)
-            if spec:
-                matched[str(documents[index].get("id"))] = spec
+        _contribute_page_scores(
+            client, documents, order[:_PAGE_RESTAGE], query_tokens, scores,
+            matched)
+    else:
+        # No length penalty: more uses of the word stay ahead of a
+        # shorter book that only mentions it.
+        _contribute_page_scores(
+            client, documents, _oversized_indexes(client, documents),
+            query_tokens, scores, matched, b=_BODY_ONLY_B)
 
     ranked_idx = sorted(
         range(len(documents)),

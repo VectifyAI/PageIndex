@@ -900,22 +900,113 @@ def test_page_terms_rebuild_when_pages_change(client, store_path, monkeypatch):
     assert payload["size"] == pages_path.stat().st_size
 
 
-def test_zero_cheap_scores_do_not_open_page_terms(client, store_path, monkeypatch):
+def test_oversized_body_term_ranks_when_cheap_fields_miss(
+        client, store_path, monkeypatch):
+    """A headword only in an oversized book's pages still ranks first.
+
+    Cheap fields all miss, so the newest small PDF would otherwise fill
+    the top slot at relevance 0. page_terms.json is consulted for the
+    oversized book. The small PDF is not parsed and stays at 0.
+    """
     from pageindex import local_rank
-    seed(store_path, "pi-new", "Newest.pdf",
-         description="nothing useful",
-         pages=[{"page_index": 1, "markdown": "xylophone resonance chamber"}])
+    seed(store_path, "pi-dict", "Merriam-Webster-Collegiate.pdf",
+         description="A dictionary",
+         created_at="2026-08-01T10:00:00.123000",
+         tree=[{"title": "A", "node_id": "0000", "start_index": 1,
+                "end_index": 1, "summary": "letters", "nodes": []}],
+         pages=[{"page_index": 4530,
+                 "markdown": "photometry measurement of light " + ("alpha " * 80)}])
+    seed(store_path, "pi-new", "Design.pdf",
+         description="A recent design book",
+         created_at="2026-12-01T10:00:00.123000",
+         tree=[{"title": "Layout", "node_id": "0000", "start_index": 1,
+                "end_index": 1, "summary": "grids", "nodes": []}],
+         pages=[{"page_index": 1, "markdown": "typography and color"}])
+    dict_pages = Path(store_path) / "docs" / "pi-dict" / "pages.json"
+    new_pages = Path(store_path) / "docs" / "pi-new" / "pages.json"
+    assert new_pages.stat().st_size < dict_pages.stat().st_size
+    monkeypatch.setattr(local_rank, "_PAGE_JSON_MAX_BYTES", new_pages.stat().st_size)
+
+    def fail_get_pages(doc_id):
+        raise AssertionError(f"pages.json should not be parsed for {doc_id}")
+
+    monkeypatch.setattr(client._api._store, "get_pages", fail_get_pages)
     docs = client.list_documents(limit=10)["documents"]
-    monkeypatch.setattr(local_rank, "_PAGE_JSON_MAX_BYTES", 1)
-
-    def fail_terms(*_args, **_kwargs):
-        raise AssertionError("page term sidecar should not be opened")
-
-    monkeypatch.setattr(local_rank, "_page_term_counts", fail_terms)
     local_rank.clear_cache()
-    ranked, _ = rank_documents(client, "xylophone", docs)
-    assert all(row["relevance"] == 0.0 for row in ranked)
-    assert not (Path(store_path) / "docs" / "pi-new" / "page_terms.json").is_file()
+    ranked, _ = rank_documents(client, "photometry", docs)
+    assert [row["id"] for row in ranked][:2] == ["pi-dict", "pi-new"]
+    assert ranked[0]["relevance"] == 1.0
+    assert ranked[1]["relevance"] == 0.0
+    assert "matched_pages" not in ranked[0]
+    assert dict_pages.with_name("page_terms.json").is_file()
+    assert not new_pages.with_name("page_terms.json").is_file()
+
+
+def test_body_only_frequency_beats_a_shorter_mention(
+        client, store_path, monkeypatch):
+    """Two mentions in a short book must not beat five in a long one.
+
+    Both matches are body-only, so the usual page-length penalty would
+    rank the shorter textbook first.
+    """
+    from pageindex import local_rank
+    seed(store_path, "pi-short", "Devices.pdf",
+         description="Device properties",
+         created_at="2026-12-01T10:00:00.123000",
+         tree=[{"title": "Devices", "node_id": "0000", "start_index": 1,
+                "end_index": 1, "summary": "components", "nodes": []}],
+         pages=[{"page_index": 1, "markdown": "photometry photometry notes"}])
+    seed(store_path, "pi-dict", "Merriam-Webster-Collegiate.pdf",
+         description="A dictionary",
+         created_at="2026-08-01T10:00:00.123000",
+         tree=[{"title": "A", "node_id": "0000", "start_index": 1,
+                "end_index": 1, "summary": "letters", "nodes": []}],
+         pages=[{"page_index": 1,
+                 "markdown": "photometry " * 5 + "alpha " * 4000}])
+    monkeypatch.setattr(local_rank, "_PAGE_JSON_MAX_BYTES", 1)
+    docs = client.list_documents(limit=10)["documents"]
+    local_rank.clear_cache()
+    ranked, _ = rank_documents(client, "photometry", docs)
+    assert ranked[0]["id"] == "pi-dict"
+    assert ranked[0]["relevance"] == 1.0
+    assert ranked[1]["id"] == "pi-short"
+    assert 0 < ranked[1]["relevance"] < 1.0
+
+
+def test_camel_identifier_outranks_a_split_fragment(client, store_path):
+    """``TaskGroup`` must not be searched as the common word ``group``."""
+    from pageindex import local_rank
+    from pageindex.local_rank import tokenize_query
+    assert tokenize_query("asyncio.TaskGroup") == ["asyncio", "taskgroup"]
+    assert "group" not in tokenize_query("asyncio.TaskGroup")
+    assert tokenize_query("message queues") == ["message", "queue"]
+    assert "group" in tokenize("TaskGroup")
+    seed(store_path, "pi-group", "an-introduction-to-group-communication.pdf",
+         description="An Introduction to Group Communication",
+         created_at="2026-12-01T10:00:00.123000",
+         tree=[{"title": "Group roles", "node_id": "0000", "start_index": 1,
+                "end_index": 1, "summary": "how groups form", "nodes": [
+                    {"title": "Group conflict", "node_id": "0001",
+                     "start_index": 1, "end_index": 1,
+                     "summary": "group dynamics"}]}],
+         pages=[{"page_index": 1, "markdown": "A group is people who interact."}])
+    seed(store_path, "pi-py", "Python-3.13-library.pdf",
+         description="The Python Library Reference",
+         created_at="2026-08-01T10:00:00.123000",
+         tree=[{"title": "asyncio — asynchronous I/O", "node_id": "0000",
+                "start_index": 1, "end_index": 1, "summary": "coroutines",
+                "nodes": [
+                    {"title": "Task groups", "node_id": "0001",
+                     "start_index": 1, "end_index": 1, "summary": "waiting"}]}],
+         pages=[{"page_index": 1,
+                 "markdown": "asyncio.TaskGroup runs tasks concurrently."}])
+    docs = client.list_documents(limit=10)["documents"]
+    local_rank.clear_cache()
+    ranked, _ = rank_documents(client, "asyncio.TaskGroup", docs)
+    assert ranked[0]["id"] == "pi-py"
+    assert ranked[0]["relevance"] == 1.0
+    assert ranked[1]["id"] == "pi-group"
+    assert ranked[1]["relevance"] < 1.0
 
 
 def test_under_cap_parse_does_not_write_page_terms(client, store_path):
