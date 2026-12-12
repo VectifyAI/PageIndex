@@ -262,6 +262,7 @@ class DocStore:
         _write_json_atomic(doc_dir / "tree.json", tree)
         _write_json_atomic(doc_dir / "pages.json", pages)
         (doc_dir / "pages.idx.json").unlink(missing_ok=True)
+        (doc_dir / "page_terms.json").unlink(missing_ok=True)
         _write_json_atomic(doc_dir / "doc.json", meta)
         manifest = self._read_manifest()
         manifest[doc_id] = meta
@@ -384,6 +385,21 @@ class DocStore:
         doc_dir.mkdir(parents=True, exist_ok=True)
         _write_json_atomic(doc_dir / "tokens.json", data)
 
+    def get_page_terms(self, doc_id: str) -> dict | None:
+        """Document-level page term counts. None when the file is absent."""
+        doc_dir = self._doc_dir(doc_id)
+        if doc_dir is None or not (doc_dir / "page_terms.json").is_file():
+            return None
+        data = _read_json(doc_dir / "page_terms.json")
+        return data if isinstance(data, dict) else None
+
+    def save_page_terms(self, doc_id: str, data: dict) -> None:
+        doc_dir = self._doc_dir(doc_id)
+        if doc_dir is None:
+            raise ValueError(f"Invalid doc_id: {doc_id!r}")
+        doc_dir.mkdir(parents=True, exist_ok=True)
+        _write_json_atomic(doc_dir / "page_terms.json", data)
+
     def list_metas(self) -> list[dict]:
         if not self._docs.is_dir():
             return []
@@ -421,6 +437,12 @@ class DocStore:
         # deleted document leaves no orphaned index behind.
         try:
             (doc_dir / "tokens.json").unlink()
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError:
+            pass
+        try:
+            (doc_dir / "page_terms.json").unlink()
         except (FileNotFoundError, NotADirectoryError):
             pass
         except OSError:

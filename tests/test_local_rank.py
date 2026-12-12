@@ -3,6 +3,7 @@ import json
 import os
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -797,3 +798,148 @@ def test_page_slice_rebuilds_when_pages_change(client, store_path, monkeypatch):
     pages_path = Path(store_path) / "docs" / "pi-edit" / "pages.json"
     assert [p["markdown"][:5] for p in second] == ["gamma", "delta"]
     assert max(sizes) < pages_path.stat().st_size
+
+
+def _expected_page_terms(pages):
+    from pageindex.local_rank import tokenize
+    counts = Counter()
+    for page in pages:
+        counts.update(tokenize(page["markdown"]))
+    return counts
+
+
+def test_page_terms_match_tokenize_and_do_not_parse_the_array(
+        client, store_path, monkeypatch):
+    from pageindex import local_rank
+    pages = [
+        {"page_index": 1, "markdown": "alpha quartz specimen"},
+        {"page_index": 2, "markdown": "alpha zephyr notes"},
+    ]
+    seed(store_path, "pi-big", "FieldManual.pdf",
+         tree=[{"title": "Manual", "node_id": "0000", "start_index": 1,
+                "end_index": 2, "summary": "chapters", "nodes": []}],
+         pages=pages)
+    expected = _expected_page_terms(pages)
+    assert "alpha" in expected
+    monkeypatch.setattr(local_rank, "_PAGE_JSON_MAX_BYTES", 1)
+    import pageindex.local_store as store
+    array_parses = []
+    opened = []
+    real_loads = store.json.loads
+    real_load = store.json.load
+
+    def spy_loads(text, *args, **kwargs):
+        if isinstance(text, str) and text.lstrip().startswith("["):
+            array_parses.append(text)
+        return real_loads(text, *args, **kwargs)
+
+    def spy_load(fp, *args, **kwargs):
+        opened.append(str(getattr(fp, "name", "")).replace("\\", "/"))
+        return real_load(fp, *args, **kwargs)
+
+    monkeypatch.setattr(store.json, "loads", spy_loads)
+    monkeypatch.setattr(store.json, "load", spy_load)
+
+    def fail_get_pages(doc_id):
+        raise AssertionError(f"pages.json should not be parsed for {doc_id}")
+
+    monkeypatch.setattr(client._api._store, "get_pages", fail_get_pages)
+    docs = client.list_documents(limit=10)["documents"]
+    local_rank.clear_cache()
+    ranked, _ = rank_documents(client, "manual alpha", docs)
+    pages_path = Path(store_path) / "docs" / "pi-big" / "pages.json"
+    pages_text = pages_path.read_text(encoding="utf-8")
+    assert pages_path.stat().st_size > 1
+    assert pages_text not in array_parses
+    assert not any(name.endswith("/pages.json") for name in opened)
+    assert ranked[0]["id"] == "pi-big"
+    assert ranked[0]["relevance"] == 1.0
+    assert "matched_pages" not in ranked[0]
+    sidecar = real_loads(
+        (pages_path.with_name("page_terms.json")).read_text(encoding="utf-8"))
+    assert Counter(sidecar["terms"]) == expected
+    tokens_text = (pages_path.with_name("tokens.json")).read_text(encoding="utf-8")
+    assert "alpha" not in tokens_text
+    assert "quartz" not in tokens_text
+
+
+def test_page_terms_rebuild_when_pages_change(client, store_path, monkeypatch):
+    from pageindex import local_rank
+    seed(store_path, "pi-edit-pages", "FieldManual.pdf",
+         tree=[{"title": "Manual", "node_id": "0000", "start_index": 1,
+                "end_index": 1, "summary": "chapters", "nodes": []}],
+         pages=[{"page_index": 1, "markdown": "alpha quartz specimen"}])
+    monkeypatch.setattr(local_rank, "_PAGE_JSON_MAX_BYTES", 1)
+    docs = client.list_documents(limit=10)["documents"]
+    local_rank.clear_cache()
+    rank_documents(client, "manual alpha", docs)
+    pages_path = Path(store_path) / "docs" / "pi-edit-pages" / "pages.json"
+    sidecar_path = pages_path.with_name("page_terms.json")
+    assert sidecar_path.is_file()
+    # Leave the old sidecar in place. A new pages.json must not reuse it.
+    pages_path.write_text(json.dumps(
+        [{"page_index": 1, "markdown": "beta quarry notes and more words"}]
+    ), encoding="utf-8")
+    local_rank.clear_cache()
+    rank_documents(client, "manual beta", docs)
+    payload = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    expected = _expected_page_terms(
+        [{"page_index": 1, "markdown": "beta quarry notes and more words"}])
+    assert Counter(payload["terms"]) == expected
+    assert "alpha" not in payload["terms"]
+    assert payload["size"] == pages_path.stat().st_size
+
+
+def test_zero_cheap_scores_do_not_open_page_terms(client, store_path, monkeypatch):
+    from pageindex import local_rank
+    seed(store_path, "pi-new", "Newest.pdf",
+         description="nothing useful",
+         pages=[{"page_index": 1, "markdown": "xylophone resonance chamber"}])
+    docs = client.list_documents(limit=10)["documents"]
+    monkeypatch.setattr(local_rank, "_PAGE_JSON_MAX_BYTES", 1)
+
+    def fail_terms(*_args, **_kwargs):
+        raise AssertionError("page term sidecar should not be opened")
+
+    monkeypatch.setattr(local_rank, "_page_term_counts", fail_terms)
+    local_rank.clear_cache()
+    ranked, _ = rank_documents(client, "xylophone", docs)
+    assert all(row["relevance"] == 0.0 for row in ranked)
+    assert not (Path(store_path) / "docs" / "pi-new" / "page_terms.json").is_file()
+
+
+def test_under_cap_parse_does_not_write_page_terms(client, store_path):
+    from pageindex import local_rank
+    seed(store_path, "pi-small", "FieldManual.pdf",
+         tree=[{"title": "Manual", "node_id": "0000", "start_index": 1,
+                "end_index": 1, "summary": "chapters", "nodes": []}],
+         pages=[{"page_index": 1, "markdown": "alpha quartz specimen"}])
+    docs = client.list_documents(limit=10)["documents"]
+    local_rank.clear_cache()
+    ranked, _ = rank_documents(client, "manual alpha", docs)
+    assert ranked[0]["id"] == "pi-small"
+    assert "matched_pages" in ranked[0]
+    assert not (Path(store_path) / "docs" / "pi-small" / "page_terms.json").is_file()
+
+
+def test_over_cap_rank_matches_a_full_parse(client, store_path, monkeypatch):
+    from pageindex import local_rank
+    seed(store_path, "pi-big", "FieldManual.pdf",
+         tree=[{"title": "Manual", "node_id": "0000", "start_index": 1,
+                "end_index": 2, "summary": "chapters", "nodes": []}],
+         pages=[{"page_index": 1, "markdown": "alpha quartz specimen"},
+                {"page_index": 2, "markdown": "soup recipes"}])
+    seed(store_path, "pi-other", "OtherManual.pdf",
+         tree=[{"title": "Manual", "node_id": "0000", "start_index": 1,
+                "end_index": 1, "summary": "chapters", "nodes": []}],
+         pages=[{"page_index": 1, "markdown": "bread recipes"}])
+    docs = client.list_documents(limit=10)["documents"]
+    monkeypatch.setattr(local_rank, "_PAGE_JSON_MAX_BYTES", 1)
+    local_rank.clear_cache()
+    low, _ = rank_documents(client, "manual alpha", docs)
+    monkeypatch.setattr(local_rank, "_PAGE_JSON_MAX_BYTES", 10 ** 9)
+    local_rank.clear_cache()
+    high, _ = rank_documents(client, "manual alpha", docs)
+    assert [row["id"] for row in low] == [row["id"] for row in high]
+    assert [row["relevance"] for row in low] == [row["relevance"] for row in high]
+    assert low[0]["id"] == "pi-big"

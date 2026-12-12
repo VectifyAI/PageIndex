@@ -12,14 +12,16 @@ Cheap-field tokens are cached per document in a compact ``tokens.json``
 sidecar: a document-level term-frequency map plus the raw name/blob the
 substring bonus needs. The sidecar is built when present and otherwise
 computed and persisted lazily on first search, so documents indexed before
-the sidecar existed are still scored instead of being skipped. Per-page
-token counts are never stored in the sidecar — they are scanned from
-``pages.json`` for the top-K restage window only — so a 3,000-page
-dictionary does not turn the sidecar into a multi-megabyte blob. Restaged
-search hits carry a capped, formatted ``matched_pages`` spec.
+the sidecar existed are still scored instead of being skipped. Page counts
+never go in that file. Books at or under the page-file cap still scan
+``pages.json`` for the restage window. Larger books use ``page_terms.json``,
+a document-level count map built once with the same tokenizer, so search
+does not parse the page array. Those hits have no ``matched_pages`` hint.
+Under-cap hits still carry a capped ``matched_pages`` spec.
 """
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections import Counter
@@ -51,8 +53,10 @@ _PHRASE_TITLE_BONUS = 1.5
 # pages.json for a folder query — small folders used to take that path and
 # peak at hundreds of MB on Dictionary-sized OCR dumps.
 _PAGE_RESTAGE = 8
-# Skip page-text scoring when pages.json alone would dominate RAM.
+# Above this size, do not json.loads pages.json. A page_terms.json count
+# map is built once and reused. The cap itself stays put.
 _PAGE_JSON_MAX_BYTES = 1_500_000
+_PAGE_TERMS_VERSION = 1
 _K1 = 1.4
 _B = 0.75
 # Sidecar format version. Bump when the tokens.json shape changes so a
@@ -197,6 +201,76 @@ def _build_sidecar(store, doc_id: str, cheap_stamp: float) -> dict:
     return sidecar
 
 
+def _count_page_terms(pages_path: Path) -> Counter:
+    """Term counts for one pages.json. Does not json.loads the array."""
+    decoder = json.JSONDecoder()
+    with pages_path.open("r", encoding="utf-8") as handle:
+        text = handle.read()
+    index = text.find("[")
+    index = index + 1 if index >= 0 else 0
+    counts: Counter = Counter()
+    length = len(text)
+    while index < length:
+        while index < length and text[index] in " \t\r\n,":
+            index += 1
+        if index >= length or text[index] == "]":
+            break
+        obj, index = decoder.raw_decode(text, index)
+        if isinstance(obj, dict):
+            counts.update(tokenize(str(obj.get("markdown") or "")))
+    return counts
+
+
+def _stamp_matches(payload: dict, size: int, mtime_ns: int) -> Counter | None:
+    if payload.get("version") != _PAGE_TERMS_VERSION:
+        return None
+    if payload.get("size") != size or payload.get("mtime_ns") != mtime_ns:
+        return None
+    terms = payload.get("terms")
+    if not isinstance(terms, dict):
+        return None
+    counts: Counter = Counter()
+    for key, value in terms.items():
+        if (
+            not isinstance(key, str)
+            or isinstance(value, bool)
+            or not isinstance(value, int)
+            or value <= 0
+        ):
+            return None
+        counts[key] = value
+    return counts
+
+
+def _page_term_counts(store: Any, doc_id: str, pages_path: Path) -> Counter:
+    """Document-level page counts. Builds page_terms.json once, then reuses it."""
+    try:
+        stat = pages_path.stat()
+    except OSError:
+        return Counter()
+    size = stat.st_size
+    mtime_ns = getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1e9))
+    payload = store.get_page_terms(doc_id)
+    if isinstance(payload, dict):
+        loaded = _stamp_matches(payload, size, mtime_ns)
+        if loaded is not None:
+            return loaded
+    try:
+        counts = _count_page_terms(pages_path)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return Counter()
+    try:
+        store.save_page_terms(doc_id, {
+            "version": _PAGE_TERMS_VERSION,
+            "size": size,
+            "mtime_ns": mtime_ns,
+            "terms": dict(counts),
+        })
+    except OSError:
+        pass
+    return counts
+
+
 def _fields_for(client, doc: dict[str, Any], *, with_pages: bool) -> dict[str, Any]:
     store = _store(client)
     doc_id = str(doc.get("id") or "")
@@ -234,9 +308,11 @@ def _fields_for(client, doc: dict[str, Any], *, with_pages: bool) -> dict[str, A
             pages_size = pages_path.stat().st_size
         except OSError:
             pages_size = 0
-        # Oversized OCR dumps (e.g. multi-thousand-page dictionaries) are
-        # scored on outline/name only — materializing them for BM25 is a DoS.
-        if 0 < pages_size <= _PAGE_JSON_MAX_BYTES:
+        # At or under the cap, parse the page array (matched_pages needs it).
+        # Over the cap, use the document-level count map and do not parse it.
+        if pages_size > _PAGE_JSON_MAX_BYTES:
+            fields["pages"] = _page_term_counts(store, doc_id, pages_path)
+        elif 0 < pages_size <= _PAGE_JSON_MAX_BYTES:
             pages = store.get_pages(doc_id) or []
             texts: list[str] = []
             page_tfs: dict[Any, Counter] = {}
