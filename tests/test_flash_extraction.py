@@ -1491,6 +1491,32 @@ def test_preface_page_is_retrievable(tmp_path, monkeypatch):
     assert "Skylark" in tree[0]["text"]
 
 
+def test_real_preface_keeps_distinct_front_matter_node(tmp_path, monkeypatch):
+    """Front matter must not duplicate a real Preface root."""
+    from conftest import build_pdf
+    from pageindex.flash import api as flash_api
+    from pageindex.flash import page_index_flash
+
+    extracted = {
+        "structure": [{"title": "Preface", "start_index": 5, "end_index": 5}],
+        "page_texts": ["Cover", "Copyright", "Contents", "Notes",
+                       "Preface\nBody"],
+        "toc_source": "bookmarks",
+    }
+    monkeypatch.setattr(flash_api, "extract_toc", lambda *args, **kwargs: extracted)
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(build_pdf(["Page"] * 5))
+
+    structure = page_index_flash(
+        str(pdf), summary=False, optimize=False)["structure"]
+    assert [(node["title"], node["start_index"], node["end_index"])
+            for node in structure] == [
+        ("Front matter", 1, 4), ("Preface", 5, 5)]
+    covered = {page for node in structure
+               for page in range(node["start_index"], node["end_index"] + 1)}
+    assert covered == set(range(1, 6))
+
+
 @pytest.mark.parametrize("name", ["hi_report.pdf", "ar_report.pdf"])
 def test_non_latin_document_is_indexed(name):
     """Script never decides whether a document is indexable."""
