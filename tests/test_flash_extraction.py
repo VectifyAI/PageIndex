@@ -1536,6 +1536,14 @@ def test_landscape_deck_title_is_the_slide_heading(tmp_path):
     assert extract_toc(str(pdf))["doc_title"] == DECK_TITLES[0]
 
 
+def test_body_size_permission_above_title_is_not_the_title():
+    from pageindex.flash.main import extract_toc
+
+    result = extract_toc(str(FLASH_DATA / "permission_above_title.pdf"),
+                         use_embedded_toc=False)
+    assert result["doc_title"] == "A Short Research Title"
+
+
 def test_flash_cli_summary_concurrency_reaches_the_indexer(monkeypatch, tmp_path):
     captured = _run_flash_cli(monkeypatch, tmp_path, ["--summary-concurrency", "8"],
                               [{"title": "A", "start_index": 1, "end_index": 1}])
