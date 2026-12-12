@@ -327,6 +327,9 @@ def test_mcp_get_page_content_requires_pages(client, store_path, monkeypatch):
     assert isinstance(ok, list)
     assert len(ok) == 2
     assert ok[0]["page_index"] == 1
+    assert ok[0]["page"] == 1
+    assert ok[0]["markdown"] == "hello"
+    assert ok[0]["text"] == "hello"
 
 
 def test_lan_token_gate_allows_loopback_and_checks_bearer():
@@ -753,8 +756,11 @@ def test_page_slice_parses_only_the_requested_objects(client, store_path, monkey
     sizes, real_loads = _spy_json(monkeypatch)
     got = client.get_page_content("pi-slice", "9,7")
     assert [p["page_index"] for p in got] == [7, 9]
+    assert [p["page"] for p in got] == [7, 9]
     assert got[0]["markdown"].startswith("PAGE07 ")
+    assert got[0]["text"].startswith("PAGE07 ")
     assert got[1]["markdown"].startswith("PAGE09 ")
+    assert got[1]["text"].startswith("PAGE09 ")
     assert '{"page_index": 999}' in got[0]["markdown"]
     assert sizes, "expected the two page objects to be parsed"
     assert max(sizes) < file_size / 4
@@ -763,8 +769,12 @@ def test_page_slice_parses_only_the_requested_objects(client, store_path, monkey
     # It is the oracle for the slice, and its size is not part of the budget.
     whole = real_loads(pages_path.read_text(encoding="utf-8"))
     by_index = {p["page_index"]: p for p in whole}
-    assert got[0] == by_index[7]
-    assert got[1] == by_index[9]
+    assert got[0]["page_index"] == by_index[7]["page_index"]
+    assert got[0]["markdown"] == by_index[7]["markdown"]
+    assert got[0]["page"] == by_index[7]["page_index"]
+    assert got[0]["text"] == by_index[7]["markdown"]
+    assert got[1]["markdown"] == by_index[9]["markdown"]
+    assert got[1]["text"] == by_index[9]["markdown"]
 
     sizes.clear()
     again = client.get_page_content("pi-slice", "7")

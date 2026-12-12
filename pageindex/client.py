@@ -1080,17 +1080,13 @@ class PageIndexClient:
 
         Returns:
             list: Page entries for the requested indexes, in file order.
-            Each is {'page', 'text', ...}; earlier keys 'page_index' and
-            'markdown' still read.
+            Local stores keep ``page_index`` and ``markdown`` and also set
+            upstream ``page`` and ``text`` to the same values.
         """
         wanted = _parse_pages(pages)
         slicer = getattr(self._api, "get_page_slice", None)
         if slicer is not None:
-            return [
-                _PageEntry({_EARLIER_PAGE_KEYS.get(key, key): value
-                            for key, value in entry.items()})
-                for entry in slicer(doc_id, wanted)
-            ]
+            return [_with_both_page_fields(entry) for entry in slicer(doc_id, wanted)]
         result = self.get_ocr(doc_id, format="page")
         all_pages = result["result"]
         if all_pages is None:
@@ -3796,6 +3792,25 @@ def _renamed(method: str, name: str, value: Any, **earlier: Any) -> Any:
 
 
 _EARLIER_PAGE_KEYS = {"page_index": "page", "markdown": "text"}
+
+
+def _with_both_page_fields(entry: dict) -> dict[str, Any]:
+    """Keep store keys and upstream keys on one page entry.
+
+    Local pages.json uses page_index and markdown. Upstream callers read
+    page and text. Copy whichever side is present onto the other so a JSON
+    response still has the fields a local MCP caller already expects.
+    """
+    item = dict(entry)
+    page = item.get("page_index", item.get("page"))
+    text = item.get("markdown", item.get("text"))
+    if page is not None:
+        item.setdefault("page_index", page)
+        item.setdefault("page", page)
+    if text is not None:
+        item.setdefault("markdown", text)
+        item.setdefault("text", text)
+    return item
 
 
 class _PageEntry(dict):
