@@ -48,7 +48,7 @@ class PageExtractClient:
         *,
         tier: str = "standard",
         pages: Union[str, int, tuple[int, int], None] = None,
-        cite_sources: bool = False,
+        cite_sources: Union[bool, str] = False,
         system_prompt: Optional[str] = None,
         wait: bool = True,
         timeout: float = 3600.0,
@@ -77,8 +77,10 @@ class PageExtractClient:
             pages (str | int | tuple, optional): Extract from these pages
                 only: "3-9", (3, 9) or 3. The extraction is charged for them
                 alone.
-            cite_sources (bool): Give the page each list item is on, under
-                'extract_metadata'.
+            cite_sources (bool | str): True or "page" gives the page each
+                value was read on, under 'extract_metadata'. "box" also gives
+                its box on that page, as in chat citations; not on the "max"
+                tier.
             system_prompt (str, optional): Your own instructions for the
                 extraction.
             wait (bool): Return the job once it is completed (default), up to
@@ -105,9 +107,11 @@ class PageExtractClient:
             "completed", "failed" or "cancelled". Completed, it also has
             'extract_result' (the JSON that fits the schema),
             'extract_metadata' ({'field_metadata': {...}}, with
-            ``cite_sources`` the page of each list item by its JSON Pointer,
-            as ``{"/rows/0": {"page": 3}}``) and 'usage' ({'pages',
-            'credits'}); failed, 'error_message'.
+            ``cite_sources`` the page of each value by its JSON Pointer, as
+            ``{"/rows/0/total": {"page": 3}}``; with "box" also its
+            ``"box"``, [left, top, right, bottom] in fractions of the page
+            from its top left, which ``page_image(box=)`` takes) and 'usage'
+            ({'pages', 'credits'}); failed, 'error_message'.
         """
         api = self.documents._api
         if isinstance(schema, dict):
@@ -123,7 +127,7 @@ class PageExtractClient:
         if pages is not None:
             configuration["target_pages"] = str(pages)
         if cite_sources:
-            configuration["cite_sources"] = True
+            configuration["cite_sources"] = cite_sources
         if system_prompt:
             configuration["system_prompt"] = system_prompt
         _warn_job_keeps_no_file("extract", collection, folder_id)
