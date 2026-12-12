@@ -411,7 +411,7 @@ def test_sidecar_built_lazily_for_existing_document_and_reused(
     data = json.loads(sidecar_path.read_text(encoding="utf-8"))
     assert data["version"] == local_rank._SIDECAR_VERSION
     assert set(data["fields"]) >= {"name", "description", "titles",
-                                   "summaries"}
+                                   "titles_deep", "summaries"}
     assert "immediate" in data["fields"]["name"]
     # Compact: per-page token counts are never stored in the sidecar.
     assert "pages" not in data
@@ -428,7 +428,7 @@ def test_matched_pages_capped_and_formatted(client, store_path):
     from pageindex.local_rank import _MATCHED_PAGES_CAP
     seed(store_path, "pi-big", "Big.pdf",
          description="lots of pages",
-         tree=[{"title": "Ch", "node_id": "0000", "start_index": 1,
+         tree=[{"title": "Python chapters", "node_id": "0000", "start_index": 1,
                 "end_index": 20, "nodes": []}],
          pages=[{"page_index": i, "markdown": f"python page {i}"}
                 for i in range(1, 21)])
@@ -604,3 +604,109 @@ def test_agent_instructions_require_a_page_range():
     assert "omit pages for the full document" not in AGENT_INSTRUCTIONS
     assert "tight page range" in AGENT_INSTRUCTIONS
     assert "do not omit pages" in AGENT_INSTRUCTIONS
+
+
+def test_tokenize_folds_simple_plurals():
+    assert "queue" in tokenize("queues")
+    assert "box" in tokenize("boxes")
+    assert "class" in tokenize("classes")
+    assert "pythonclass" in tokenize("ImmediatePythonclass.pdf")
+    assert tokenize("class") == ["class"]
+
+
+def test_zero_cheap_scores_do_not_read_pages(client, store_path, monkeypatch):
+    from pageindex import local_rank
+    seed(store_path, "pi-new", "Newest.pdf",
+         description="nothing useful",
+         tree=[{"title": "Intro", "node_id": "0000", "start_index": 1,
+                "end_index": 1, "summary": "overview", "nodes": []}],
+         pages=[{"page_index": 1, "markdown": "xylophone resonance chamber"}])
+    seed(store_path, "pi-old", "Older.pdf",
+         description="also nothing",
+         pages=[{"page_index": 1, "markdown": "xylophone again"}])
+    docs = client.list_documents(limit=10)["documents"]
+
+    def fail_get_pages(doc_id):
+        raise AssertionError(f"pages.json should not be read for {doc_id}")
+
+    monkeypatch.setattr(client._api._store, "get_pages", fail_get_pages)
+    local_rank.clear_cache()
+    page, total = rank_documents(client, "xylophone", docs)
+    assert total == 2
+    assert all(row["relevance"] == 0.0 for row in page)
+    assert "matched_pages" not in page[0]
+
+
+def test_page_text_does_not_replace_the_cheap_score(client, store_path):
+    """A filename hit stays ahead of a page-only hit in the restage window."""
+    from pageindex import local_rank
+    seed(store_path, "pi-name", "Python-Manual.pdf",
+         description="A field guide",
+         tree=[{"title": "Contents", "node_id": "0000", "start_index": 1,
+                "end_index": 1, "summary": "chapters", "nodes": []}],
+         pages=[{"page_index": 1, "markdown": "soup recipes and bread"}])
+    seed(store_path, "pi-body", "Cookbook.pdf",
+         description="Dinner ideas",
+         tree=[{"title": "Soups", "node_id": "0000", "start_index": 1,
+                "end_index": 1, "summary": "broth", "nodes": []}],
+         pages=[{"page_index": 1, "markdown": "python " * 40}])
+    docs = client.list_documents(limit=10)["documents"]
+    local_rank.clear_cache()
+    page, _ = rank_documents(client, "python", docs)
+    assert [row["id"] for row in page][0] == "pi-name"
+    assert page[0]["relevance"] == 1.0
+    assert page[1]["relevance"] < 1.0
+
+
+def test_shallow_title_outranks_a_deep_heading(client, store_path):
+    from pageindex import local_rank
+    deep = {"title": "Zephyr detail", "node_id": "0003", "start_index": 4,
+            "end_index": 4, "summary": "buried", "nodes": []}
+    seed(store_path, "pi-deep", "Deep.pdf",
+         tree=[{"title": "Root", "node_id": "0000", "start_index": 1,
+                "end_index": 4, "summary": "top", "nodes": [
+                    {"title": "Chapter", "node_id": "0001", "start_index": 1,
+                     "end_index": 4, "nodes": [
+                         {"title": "Section", "node_id": "0002",
+                          "start_index": 2, "end_index": 4, "nodes": [deep]}
+                     ]}]}])
+    seed(store_path, "pi-high", "High.pdf",
+         tree=[{"title": "Zephyr", "node_id": "0000", "start_index": 1,
+                "end_index": 2, "summary": "chapter", "nodes": []}])
+    docs = client.list_documents(limit=10)["documents"]
+    local_rank.clear_cache()
+    page, _ = rank_documents(client, "zephyr", docs)
+    assert page[0]["id"] == "pi-high"
+
+
+def test_prefix_summary_is_searchable(client, store_path):
+    from pageindex import local_rank
+    seed(store_path, "pi-pre", "Notes.pdf",
+         tree=[{"title": "Chapter", "node_id": "0000", "start_index": 1,
+                "end_index": 3, "summary": "",
+                "prefix_summary": "quantum tunneling notes", "nodes": []}])
+    seed(store_path, "pi-other", "Other.pdf",
+         description="unrelated gardening",
+         tree=[{"title": "Soil", "node_id": "0000", "start_index": 1,
+                "end_index": 1, "summary": "compost", "nodes": []}])
+    docs = client.list_documents(limit=10)["documents"]
+    local_rank.clear_cache()
+    page, _ = rank_documents(client, "tunneling", docs)
+    assert page[0]["id"] == "pi-pre"
+    assert page[0]["relevance"] > 0
+
+
+def test_phrase_in_filename_or_title_outranks_split_terms(client, store_path):
+    from pageindex import local_rank
+    seed(store_path, "pi-split", "Split.pdf",
+         tree=[{"title": "Asyncio internals", "node_id": "0000",
+                "start_index": 1, "end_index": 2, "nodes": [
+                    {"title": "Python objects", "node_id": "0001",
+                     "start_index": 2, "end_index": 2, "nodes": []}]}])
+    seed(store_path, "pi-phrase", "Guide.pdf",
+         tree=[{"title": "Async Python", "node_id": "0000", "start_index": 1,
+                "end_index": 4, "summary": "patterns", "nodes": []}])
+    docs = client.list_documents(limit=10)["documents"]
+    local_rank.clear_cache()
+    page, _ = rank_documents(client, "async python", docs)
+    assert page[0]["id"] == "pi-phrase"

@@ -2,8 +2,11 @@
 
 Scores name, description, outline titles/summaries, and (for the top-K
 candidate window) page text. No embeddings and no extra LLM calls.
-Filename tokens also match as substrings so ``ImmediatePythonclass.pdf``
-ranks for ``python`` without a usable description.
+Page BM25 is added to the full-candidate score. It does not replace that
+score, and it is skipped entirely when every cheap score is zero.
+Shallower titles outweigh deep headings. Filename tokens also match as
+substrings so ``ImmediatePythonclass.pdf`` ranks for ``python`` without a
+usable description.
 
 Cheap-field tokens are cached per document in a compact ``tokens.json``
 sidecar: a document-level term-frequency map plus the raw name/blob the
@@ -35,10 +38,15 @@ _STOP = frozenset({
 _FIELD_WEIGHTS = {
     "name": 5.0,
     "description": 2.0,
-    "titles": 3.5,
+    "titles": 3.5,       # outline depth 0 and 1
+    "titles_deep": 1.5,  # outline depth 2 and below
     "summaries": 1.5,
     "pages": 1.0,
 }
+_CHEAP_FIELDS = ("name", "description", "titles", "titles_deep", "summaries")
+# Whole-query phrase, larger than the per-term filename substring (2.5).
+_PHRASE_NAME_BONUS = 4.0
+_PHRASE_TITLE_BONUS = 1.5
 # Max docs that get pages.json loaded for BM25 restaging. Never load every
 # pages.json for a folder query — small folders used to take that path and
 # peak at hundreds of MB on Dictionary-sized OCR dumps.
@@ -49,7 +57,8 @@ _K1 = 1.4
 _B = 0.75
 # Sidecar format version. Bump when the tokens.json shape changes so a
 # stale sidecar is rebuilt rather than misread.
-_SIDECAR_VERSION = 1
+# 2: shallow vs deep titles, prefix_summary in the summary bag, raw_titles.
+_SIDECAR_VERSION = 2
 # Cap matched_pages per hit so a broad query does not hand the agent a
 # 150-page range; the top 5-8 highest-scoring pages are the useful hint.
 _MATCHED_PAGES_CAP = 8
@@ -58,31 +67,62 @@ _MATCHED_PAGES_CAP = 8
 _CACHE: dict[tuple[str, str, float, bool], dict[str, Any]] = {}
 
 
+def _fold_plural(token: str) -> str:
+    """queue/queues and box/boxes share a form. No general stemmer.
+
+    Same s/es idea as the section highlighter: a longer token ending in
+    ``s`` or in ``xes``/``zes``/``ches``/``shes``/``sses`` folds to the
+    shorter form. ``queues`` drops ``s`` (not ``es``); ``boxes`` drops ``es``.
+    """
+    if len(token) <= 3:
+        return token
+    if len(token) > 4 and (
+        token.endswith("xes") or token.endswith("zes")
+        or token.endswith("ches") or token.endswith("shes")
+        or token.endswith("sses")
+    ):
+        return token[:-2]
+    if len(token) > 4 and token.endswith("s") and not token.endswith("ss"):
+        return token[:-1]
+    return token
+
+
 def tokenize(text: str) -> list[str]:
     """Lowercased alphanumerics, camelCase split, stopwords dropped."""
     if not text:
         return []
     spaced = _CAMEL.sub(r"\1 \2", str(text))
     tokens = _TOKEN.findall(spaced.lower().replace("_", " "))
-    return [tok for tok in tokens if len(tok) >= 2 and tok not in _STOP]
+    return [_fold_plural(tok) for tok in tokens
+            if len(tok) >= 2 and tok not in _STOP]
 
 
-def _walk_outline(nodes: Iterable[Any]) -> tuple[list[str], list[str]]:
-    titles: list[str] = []
+def _walk_outline(nodes: Iterable[Any], depth: int = 0
+                  ) -> tuple[list[str], list[str], list[str]]:
+    """High titles (depth 0–1), deep titles, and summary text.
+
+    ``prefix_summary`` is indexed with ``summary``. Deep headings stay in
+    their own bag so a chapter title outranks a nested mention.
+    """
+    high: list[str] = []
+    deep: list[str] = []
     summaries: list[str] = []
     for node in nodes or []:
         if not isinstance(node, dict):
             continue
         title = node.get("title")
         if title:
-            titles.append(str(title))
-        summary = node.get("summary")
-        if summary:
-            summaries.append(str(summary))
-        child_titles, child_summaries = _walk_outline(node.get("nodes") or [])
-        titles.extend(child_titles)
+            (high if depth <= 1 else deep).append(str(title))
+        for key in ("summary", "prefix_summary"):
+            text = node.get(key)
+            if text:
+                summaries.append(str(text))
+        child_high, child_deep, child_summaries = _walk_outline(
+            node.get("nodes") or [], depth + 1)
+        high.extend(child_high)
+        deep.extend(child_deep)
         summaries.extend(child_summaries)
-    return titles, summaries
+    return high, deep, summaries
 
 
 def _store(client) -> Any:
@@ -131,7 +171,8 @@ def _build_sidecar(store, doc_id: str, cheap_stamp: float) -> dict:
     in-memory map; the sidecar is a cache, not a requirement."""
     meta = store.get_meta(doc_id) or {}
     tree = store.get_tree(doc_id) or []
-    titles, summaries = _walk_outline(tree)
+    high_titles, deep_titles, summaries = _walk_outline(tree)
+    all_titles = high_titles + deep_titles
     name = str(meta.get("name") or "")
     description = str(meta.get("description") or "")
     sidecar: dict[str, Any] = {
@@ -140,11 +181,13 @@ def _build_sidecar(store, doc_id: str, cheap_stamp: float) -> dict:
         "fields": {
             "name": Counter(tokenize(name)),
             "description": Counter(tokenize(description)),
-            "titles": Counter(tokenize(" ".join(titles))),
+            "titles": Counter(tokenize(" ".join(high_titles))),
+            "titles_deep": Counter(tokenize(" ".join(deep_titles))),
             "summaries": Counter(tokenize(" ".join(summaries))),
         },
         "raw_name": name.lower(),
-        "raw_blob": " ".join([name, description, *titles]).lower(),
+        "raw_blob": " ".join([name, description, *all_titles]).lower(),
+        "raw_titles": [title.lower() for title in all_titles],
         "page_count": meta.get("pageNum") or 0,
     }
     try:
@@ -178,10 +221,12 @@ def _fields_for(client, doc: dict[str, Any], *, with_pages: bool) -> dict[str, A
         "name": fields_map.get("name") or {},
         "description": fields_map.get("description") or {},
         "titles": fields_map.get("titles") or {},
+        "titles_deep": fields_map.get("titles_deep") or {},
         "summaries": fields_map.get("summaries") or {},
         "pages": {},
         "raw_name": str(sidecar.get("raw_name") or ""),
         "raw_blob": str(sidecar.get("raw_blob") or ""),
+        "raw_titles": [str(title) for title in (sidecar.get("raw_titles") or [])],
     }
     if with_pages:
         pages_path = doc_dir / "pages.json"
@@ -262,9 +307,22 @@ def _substring_bonus(query_tokens: list[str], fields: dict[str, Any]) -> float:
     return bonus
 
 
+def _phrase_bonus(query: str, fields: dict[str, Any]) -> float:
+    """Boost when the whole query sits in the filename, else in one title."""
+    phrase = " ".join((query or "").lower().split())
+    if len(phrase) < 4:
+        return 0.0
+    if phrase in str(fields.get("raw_name") or ""):
+        return _PHRASE_NAME_BONUS
+    for title in fields.get("raw_titles") or []:
+        if phrase in title:
+            return _PHRASE_TITLE_BONUS
+    return 0.0
+
+
 def _score_docs(query_tokens: list[str], docs_fields: list[dict[str, Any]],
-                field_names: tuple[str, ...]) -> list[float]:
-    query = Counter(query_tokens)
+                field_names: tuple[str, ...], *, query: str = "") -> list[float]:
+    query_counts = Counter(query_tokens)
     n_docs = len(docs_fields) or 1
     scores = [0.0] * len(docs_fields)
     for field in field_names:
@@ -273,9 +331,10 @@ def _score_docs(query_tokens: list[str], docs_fields: list[dict[str, Any]],
         avgdl = _avgdl(docs_fields, field)
         for index, fields in enumerate(docs_fields):
             scores[index] += weight * _bm25(
-                query, fields[field], df, n_docs, avgdl)
+                query_counts, fields[field], df, n_docs, avgdl)
     for index, fields in enumerate(docs_fields):
         scores[index] += _substring_bonus(query_tokens, fields)
+        scores[index] += _phrase_bonus(query, fields)
     return scores
 
 
@@ -331,30 +390,31 @@ def rank_documents(
         page = documents[offset:offset + limit]
         return [{**doc, "relevance": 0.0} for doc in page], len(documents)
 
-    # Always score metadata/outline first. Page text is only loaded for the
-    # top-_PAGE_RESTAGE candidates — never for every doc in a small folder.
+    # Always score metadata/outline first, on the full candidate set.
+    # Page text is an extra on that score for the top-_PAGE_RESTAGE hits
+    # only — never a replacement computed with 8-document IDF, and never
+    # loaded when every cheap score is zero.
     fields_list = [_fields_for(client, doc, with_pages=False)
                    for doc in documents]
-    cheap_fields = ("name", "description", "titles", "summaries")
-    scores = _score_docs(query_tokens, fields_list, cheap_fields)
+    scores = _score_docs(
+        query_tokens, fields_list, _CHEAP_FIELDS, query=query)
 
+    matched: dict[str, str] = {}
     if any(score > 0 for score in scores):
         order = sorted(range(len(documents)), key=lambda i: scores[i],
                        reverse=True)
-    else:
-        # Body-only terms: cheap scores are all zero; still probe the first
-        # restage window in the caller's newest-first order.
-        order = list(range(len(documents)))
-    restage = order[:_PAGE_RESTAGE]
-    matched: dict[str, str] = {}
-    if restage:
+        restage = order[:_PAGE_RESTAGE]
         page_fields = [_fields_for(client, documents[i], with_pages=True)
                        for i in restage]
-        page_scores = _score_docs(
-            query_tokens, page_fields,
-            cheap_fields + ("pages",))
+        query_counts = Counter(query_tokens)
+        n_page = len(page_fields) or 1
+        page_df = _df(page_fields, "pages")
+        page_avg = _avgdl(page_fields, "pages")
+        page_weight = _FIELD_WEIGHTS["pages"]
         for local, index in enumerate(restage):
-            scores[index] = page_scores[local]
+            scores[index] += page_weight * _bm25(
+                query_counts, page_fields[local]["pages"],
+                page_df, n_page, page_avg)
             spec = _pages_spec(page_fields[local], query_tokens,
                                _MATCHED_PAGES_CAP)
             if spec:
