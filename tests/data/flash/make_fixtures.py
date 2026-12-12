@@ -56,7 +56,7 @@ def build(font, headings, body, notice=None):
         page = doc.new_page(width=595, height=842)
         page.insert_font(fontname="f", fontbuffer=buffer)
         if page_index == 0 and notice:
-            page.insert_textbox((36, 30, 559, 75), notice, fontsize=11,
+            page.insert_textbox((120, 30, 475, 75), notice, fontsize=11,
                                 fontname="f", align=pymupdf.TEXT_ALIGN_JUSTIFY)
         page.insert_text((72, 90), heading, fontsize=20, fontname="f")
         for row, line in enumerate(body if page_index or not notice else ()):
