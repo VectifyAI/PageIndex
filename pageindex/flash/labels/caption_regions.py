@@ -329,8 +329,36 @@ def iter_page_blocks(doc):
 # --------------------------------------------------------------------------- #
 
 
+def _is_centered_graphic_title(page, block: Block) -> bool:
+    """Return whether a centered block opens a sparse graphic region."""
+    if (block.line_count() > 3 or numbering_text(block.line())
+            or not center_aligned(block, page.bounds, 0.1)):
+        return False
+    blocks = page.secondary_slot
+    index = block.reading_order_index + 1
+    if index >= len(blocks):
+        return False
+    first = blocks[index]
+    body_size = page.primary_slot.primary_slot
+    if block.bottom_edge() - first.top_edge() < 4 * body_size:
+        return False
+
+    band = []
+    band_top = first.top_edge()
+    for candidate in blocks[index:]:
+        if band_top - candidate.bottom_edge() > 8 * body_size:
+            break
+        band.append(candidate)
+    if len(band) < 6:
+        return False
+    band_width = max(candidate.right_edge() for candidate in band) - min(
+        candidate.left_edge() for candidate in band)
+    page_width = page.bounds.right_edge() - page.bounds.left_edge()
+    return band_width >= 0.7 * page_width
+
+
 def detect_captions(caption_context: CaptionContext) -> None:
-    """Find figure, table, and chart labels and record their structural prefixes."""
+    """Find labels and graphic titles and record their structural prefixes."""
     for entry in iter_page_blocks(caption_context.primary_slot):
         page = entry["page"]
         block = entry["block"]
@@ -349,6 +377,9 @@ def detect_captions(caption_context: CaptionContext) -> None:
                 prefix = trie_prefix_match(CHART_KEYWORDS_TRIE, tokens)
                 if prefix is not None:
                     type_value = 11
+        if type_value is None and _is_centered_graphic_title(page, block):
+            type_value = 11
+            prefix = tokens.slice(0, 0)
         if type_value is None:
             continue
 

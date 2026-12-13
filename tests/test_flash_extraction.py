@@ -1410,6 +1410,23 @@ def test_flash_rejection_reason():
 FLASH_DATA = Path(__file__).parent / "data" / "flash"   # see its make_fixtures.py
 
 
+def test_chart_caption_does_not_parent_later_filing_sections():
+    from pageindex.flash.main import extract_toc
+
+    result = extract_toc(str(FLASH_DATA / "chart_caption_parent.pdf"),
+                         use_embedded_toc=False)
+    roots = result["structure"]
+    assert any(node["title"].startswith("Item 7.") for node in roots)
+
+    def titles(nodes):
+        for node in nodes:
+            yield node["title"]
+            yield from titles(node.get("nodes", []))
+
+    assert not any(title.startswith("COMPARISON OF 5 YEAR")
+                   for title in titles(roots))
+
+
 def test_page_fallback_covers_every_page(tmp_path):
     """Pages without text still get a node: the flat tree covers the whole
     document, so no page is unreachable."""
