@@ -46,7 +46,8 @@ class PageExtractClient:
         document: Union[str, os.PathLike],
         schema: Any,
         *,
-        tier: str = "standard",
+        model: Optional[str] = None,
+        tier: Optional[str] = None,
         pages: Union[str, int, tuple[int, int], None] = None,
         cite_sources: Union[bool, str] = False,
         confidence_scores: bool = False,
@@ -73,18 +74,23 @@ class PageExtractClient:
                 fails or is cancelled is not charged.
             schema (dict | type): A JSON Schema whose top is an object or an
                 array, or a Pydantic model class.
-            tier (str): "standard" (default, $0.03 a page), "pro" ($0.05)
-                or "max" ($0.10, the most accurate).
+            model (str, optional): The version of Page Extract that runs the
+                job: "page-extract-1" (default), which has tiers, or
+                "page-extract-2", which has none.
+            tier (str, optional): page-extract-1's tier: "standard" (default,
+                $0.03 a page), "pro" ($0.05) or "max" ($0.10, the most
+                accurate). Leave it out with "page-extract-2".
             pages (str | int | tuple, optional): Extract from these pages
                 only: "3-9", (3, 9) or 3. The extraction is charged for them
                 alone.
             cite_sources (bool | str): True or "page" gives the page each
                 value was read on, under 'extract_metadata'. "box" also gives
-                its box on that page, as in chat citations; not on the "max"
-                tier.
+                its box on that page, as in chat citations; it needs
+                ``model="page-extract-2"``.
             confidence_scores (bool): Give each value a score from 0 to 1,
                 under 'extract_metadata'. The scores rank a job's values for
-                review, the lowest first; they are not probabilities.
+                review, the lowest first; they are not probabilities. It
+                needs ``model="page-extract-2"``.
             system_prompt (str, optional): Your own instructions for the
                 extraction.
             wait (bool): Return the job once it is completed (default), up to
@@ -126,7 +132,12 @@ class PageExtractClient:
         else:
             raise PageIndexAPIError(
                 "schema must be a JSON Schema (a dict) or a Pydantic model class.")
-        configuration: dict[str, Any] = {"data_schema": data_schema, "tier": tier}
+        # The API takes what is left out as page-extract-1 at its standard tier.
+        configuration: dict[str, Any] = {"data_schema": data_schema}
+        if model:
+            configuration["model"] = model
+        if tier:
+            configuration["tier"] = tier
         if isinstance(pages, tuple):
             pages = "{}-{}".format(*_page_range(pages))
         if pages is not None:
