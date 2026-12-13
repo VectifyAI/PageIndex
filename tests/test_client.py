@@ -3182,13 +3182,13 @@ def test_extract_from_an_uploaded_document(extracting):
         def model_json_schema():
             return {"type": "object", "properties": {"total": {"type": "number"}}}
 
-    job = client.extract("pi-1", Invoice, tier="pro", pages=3, wait=False)
+    job = client.extract("pi-1", Invoice, tier="max", pages=3, wait=False)
 
     assert job == {"id": "ext_1", "status": "pending"}
     assert len(calls) == 1 and "files" not in calls[0]
     assert calls[0]["data"]["doc_id"] == "pi-1"
     assert json.loads(calls[0]["data"]["configuration"]) == {
-        "data_schema": Invoice.model_json_schema(), "tier": "pro", "target_pages": "3"}
+        "data_schema": Invoice.model_json_schema(), "tier": "max", "target_pages": "3"}
 
     with pytest.raises(FileNotFoundError):
         client.extract("missing.pdf", {"type": "object"})
