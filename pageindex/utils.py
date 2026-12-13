@@ -1647,6 +1647,7 @@ class SummaryScheduler:
         self._gate = _PriorityGate(concurrency or SUMMARY_CONCURRENCY)
         self._asked = self._answered = False
         self._failure = None  # the first summary call's error, for the all-failed message
+        self._fatal = self._fatal_task = self._settled = None
         self._marks = {}     # id(node) -> future resolved once the node is final
         self._tasks = {}     # id(node) -> its summary task
         self._finals = []    # (node, ids of its children when it was marked)
@@ -1682,14 +1683,32 @@ class SummaryScheduler:
     def _task(self, node, depth):
         task = self._tasks.get(id(node))
         if task is None:
+            if self._fatal_task is not None:
+                return self._fatal_task
             task = self._tasks[id(node)] = asyncio.create_task(self._visit(node, depth))
         return task
+
+    def _stop(self, error):
+        if self._fatal is not None:
+            return
+        self._fatal = error
+        self._fatal_task = asyncio.current_task()
+        for task in self._tasks.values():
+            if task is not self._fatal_task and not task.done():
+                task.cancel()
+        self._settled = asyncio.gather(*self._tasks.values(), return_exceptions=True)
 
     async def _ask(self, prompt, prio):
         self._asked = True
         async with self._gate.slot(prio):
             with llm_priority(prio):
-                reply = await self._complete(prompt)
+                try:
+                    reply = await self._complete(prompt)
+                except Exception as e:
+                    if _is_unrecoverable(e):
+                        # Stop before the gate gives its permit to a queued call.
+                        self._stop(e)
+                    raise
         if parse_summary(reply):
             self._answered = True
         return reply
@@ -1801,6 +1820,7 @@ class SummaryScheduler:
             node['summary'] = ""
             self._failure = self._failure or e
             if _is_unrecoverable(e):
+                self._stop(e)
                 raise
         if not node['summary']:
             node['summary'] = fallback_summary(node, "" if children else self._leaf_text(node))
@@ -1821,8 +1841,12 @@ class SummaryScheduler:
         if undecided:
             raise RuntimeError(f"{undecided} node(s) were never marked final; "
                                "their summaries would wait forever")
-        results = await asyncio.gather(*(self._task(root, 1) for root in self.structure),
-                                       return_exceptions=True)
+        results = ([] if self._fatal is not None else
+                   await asyncio.gather(*(self._task(root, 1) for root in self.structure),
+                                        return_exceptions=True))
+        if self._fatal is not None:
+            await self._settled
+            raise self._fatal
         for r in results:
             if isinstance(r, Exception) and _is_unrecoverable(r):
                 raise r

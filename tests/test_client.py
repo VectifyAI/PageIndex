@@ -1398,6 +1398,65 @@ def test_summarize_tree_child_unrecoverable_raises(monkeypatch):
             structure, pdf_pages, small_node_tokens=0))
 
 
+def test_summary_scheduler_stops_queued_calls_after_unrecoverable(monkeypatch):
+    calls = 0
+    failed = asyncio.Event()
+    error = pageindex.utils.LLMRetriesExhausted("Payment Required", status_code=402)
+
+    async def denied(model, prompt):
+        nonlocal calls
+        calls += 1
+        failed.set()
+        raise error
+
+    monkeypatch.setattr(pageindex.utils, "llm_acompletion", denied)
+    pdf_pages = [("alpha " * 5, 5), ("beta " * 5, 5)]
+    structure = [{"title": "R", "start_index": 1, "end_index": 2,
+                  "nodes": [
+                      {"title": "A", "start_index": 1, "end_index": 1},
+                      {"title": "B", "start_index": 2, "end_index": 2}]}]
+
+    async def scenario():
+        scheduler = pageindex.utils.SummaryScheduler(
+            structure, pdf_pages, small_node_tokens=0, concurrency=1)
+        scheduler.mark_final(structure[0]["nodes"])
+        await failed.wait()
+        scheduler.mark_final([structure[0]])
+        return await scheduler.finish()
+
+    with pytest.raises(pageindex.utils.LLMRetriesExhausted) as raised:
+        asyncio.run(scenario())
+
+    assert raised.value is error
+    assert calls == 1
+
+
+def test_summarize_tree_keeps_queued_calls_after_retryable_error(monkeypatch):
+    calls = 0
+
+    class RetryableError(Exception):
+        status_code = 500
+
+    async def flaky(model, prompt):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RetryableError("try again")
+        return '{"summary": "ok"}'
+
+    monkeypatch.setattr(pageindex.utils, "llm_acompletion", flaky)
+    pdf_pages = [("alpha " * 5, 5), ("beta " * 5, 5)]
+    structure = [{"title": "R", "start_index": 1, "end_index": 2,
+                  "nodes": [
+                      {"title": "A", "start_index": 1, "end_index": 1},
+                      {"title": "B", "start_index": 2, "end_index": 2}]}]
+
+    asyncio.run(pageindex.utils.summarize_tree(
+        structure, pdf_pages, small_node_tokens=0, concurrency=1))
+
+    assert calls == 3
+
+
 @pytest.mark.parametrize("fatal", [True, False], ids=["out-of-retries", "400"])
 @pytest.mark.parametrize("check", ["start", "verify", "fix"])
 def test_standard_checks_stop_on_a_call_out_of_retries(monkeypatch, check, fatal):
