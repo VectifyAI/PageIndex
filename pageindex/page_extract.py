@@ -49,6 +49,7 @@ class PageExtractClient:
         tier: str = "standard",
         pages: Union[str, int, tuple[int, int], None] = None,
         cite_sources: Union[bool, str] = False,
+        confidence_scores: bool = False,
         system_prompt: Optional[str] = None,
         wait: bool = True,
         timeout: float = 3600.0,
@@ -81,6 +82,9 @@ class PageExtractClient:
                 value was read on, under 'extract_metadata'. "box" also gives
                 its box on that page, as in chat citations; not on the "max"
                 tier.
+            confidence_scores (bool): Give each value a score from 0 to 1,
+                under 'extract_metadata'. The scores rank a job's values for
+                review, the lowest first; they are not probabilities.
             system_prompt (str, optional): Your own instructions for the
                 extraction.
             wait (bool): Return the job once it is completed (default), up to
@@ -110,7 +114,8 @@ class PageExtractClient:
             ``cite_sources`` the page of each value by its JSON Pointer, as
             ``{"/rows/0/total": {"page": 3}}``; with "box" also its
             ``"box"``, [left, top, right, bottom] in fractions of the page
-            from its top left, which ``page_image(box=)`` takes) and 'usage'
+            from its top left, which ``page_image(box=)`` takes; with
+            ``confidence_scores`` each value's ``"confidence"``) and 'usage'
             ({'pages', 'credits'}); failed, 'error_message'.
         """
         api = self.documents._api
@@ -128,6 +133,8 @@ class PageExtractClient:
             configuration["target_pages"] = str(pages)
         if cite_sources:
             configuration["cite_sources"] = cite_sources
+        if confidence_scores:
+            configuration["confidence_scores"] = True
         if system_prompt:
             configuration["system_prompt"] = system_prompt
         _warn_job_keeps_no_file("extract", collection, folder_id)
