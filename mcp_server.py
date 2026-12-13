@@ -65,7 +65,7 @@ from pageindex.agent_tools import (
     _expand_pages,
     _serialized_size,
 )
-from pageindex.local_rank import rank_documents
+from pageindex.local_rank import _fold_plural, rank_documents, tokenize_query
 
 STORAGE_PATH = os.environ.get(
     "PAGEINDEX_STORAGE_PATH", os.path.join(os.path.dirname(__file__), ".pageindex"))
@@ -159,7 +159,16 @@ def _load_folders() -> dict:
 
 def get_folders() -> dict:
     """{folder_name: [doc_id, ...]} from the catalog."""
-    return _load_folders().get("folders", {})
+    folders = _load_folders().get("folders", {})
+    return folders if isinstance(folders, dict) else {}
+
+
+def _folder_counts(folders: dict) -> dict:
+    """Counts from the folder lists. The catalog's counts key is ignored."""
+    return {
+        name: len(ids) if isinstance(ids, list) else 0
+        for name, ids in folders.items()
+    }
 
 
 def folder_docs(folder: str) -> Optional[list]:
@@ -207,20 +216,37 @@ def clip_structure(nodes, max_depth: int, depth: int = 0) -> list:
 
 
 def _title_terms(query: str) -> list[str]:
-    return [t.lower() for t in (query or "").replace(",", " ").split()
-            if len(t) >= 4]
+    """Kept query tokens. CamelCase stays whole, same as the ranker.
+
+    ``asyncio.TaskGroup`` is ``asyncio`` and ``taskgroup``. The pieces
+    ``task`` and ``group`` are not terms.
+    """
+    return [tok for tok in tokenize_query(query or "") if len(tok) >= 4]
 
 
 def title_matches(title: str, terms: list[str]) -> bool:
     """Match whole tokens, with a short plural suffix.
 
     'queue' hits Queues and misses kqueue / QueueHandler.
+    A kept compound such as taskgroup also hits a heading whose words
+    join to that token, such as Task Groups.
     """
-    tokens = re.findall(r"[a-z0-9]+", (title or "").lower())
+    folded = [_fold_plural(tok) for tok in
+              re.findall(r"[a-z0-9]+", (title or "").lower())]
     for term in terms:
-        for tok in tokens:
-            if tok == term or tok == term + "s" or tok == term + "es":
-                return True
+        term_fold = _fold_plural(term)
+        if not term_fold:
+            continue
+        if any(tok == term_fold for tok in folded):
+            return True
+        for start in range(len(folded)):
+            joined = ""
+            for tok in folded[start:]:
+                joined += tok
+                if joined == term_fold:
+                    return True
+                if len(joined) >= len(term_fold):
+                    break
     return False
 
 
@@ -342,6 +368,11 @@ def search_hits(query: str, folder: str = "all",
         # Capped "1-3,7" spec of the highest-scoring pages, for restaged hits.
         if doc.get("matched_pages"):
             row["matched_pages"] = doc["matched_pages"]
+        # pageNum stays the page count. Without a section or a page spec,
+        # point at the outline instead of letting that count be opened.
+        if not row.get("sections") and not row.get("matched_pages"):
+            row["hint"] = (
+                "Call get_document_structure with this query.")
         results.append(row)
     next_offset = offset + len(results)
     has_matched = any(row.get("matched_pages") for row in results)
@@ -697,9 +728,8 @@ def list_folders(folder: Optional[str] = None) -> str:
     Pass folder="Programming" to list that folder's id/name/pageNum.
     Then search or get_document_structure; do not page through every id.
     """
-    data = _load_folders()
-    counts = data.get("counts", {})
-    folders = data.get("folders", {})
+    folders = get_folders()
+    counts = _folder_counts(folders)
     if not folder:
         return _to_json({
             "counts": counts,
@@ -711,7 +741,7 @@ def list_folders(folder: Optional[str] = None) -> str:
         return _to_json(_unknown_folder(folder))
     return _to_json({
         "folder": folder,
-        "count": counts.get(folder, len(ids)),
+        "count": len(ids) if isinstance(ids, list) else 0,
         "documents": _folder_entries(ids),
     })
 

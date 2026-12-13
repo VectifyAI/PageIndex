@@ -50,6 +50,27 @@ def test_tokenize_splits_camelcase_and_drops_stops():
     assert "the" not in tokenize("the python book")
 
 
+def test_rank_drops_non_matches_before_limit(client, store_path):
+    """Relevance <= 0 does not pad limit, and total counts matches only."""
+    seed(store_path, "pi-hit", "Python-Manual.pdf",
+         description="The Python Library Reference",
+         created_at="2026-08-01T10:00:00.123000")
+    for i in range(4):
+        seed(store_path, f"pi-miss-{i}", f"Other-{i}.pdf",
+             description="Unrelated field notes",
+             created_at=f"2026-12-0{i+1}T10:00:00.123000")
+    docs = client.list_documents(limit=10)["documents"]
+    assert len(docs) == 5
+    page, total = rank_documents(client, "python", docs, limit=10)
+    assert total == 1
+    assert [row["id"] for row in page] == ["pi-hit"]
+    assert page[0]["relevance"] > 0
+    assert rank_documents(client, "", docs, limit=10) == ([], 0)
+    later, later_total = rank_documents(client, "python", docs, offset=1, limit=10)
+    assert later == []
+    assert later_total == 1
+
+
 def test_rank_prefers_python_course_over_iot(client, store_path):
     seed(store_path, "pi-iot", "Programming-The-Internet-of-Things.pdf",
          description="Programming the Internet of Things",
@@ -71,11 +92,9 @@ def test_rank_prefers_python_course_over_iot(client, store_path):
     docs = client.list_documents(limit=10)["documents"]
     page, total = rank_documents(
         client, "async python scraper queues json aiohttp", docs)
-    assert total == 2
-    assert page[0]["id"] == "pi-py"
+    assert [row["id"] for row in page] == ["pi-py"]
+    assert total == 1
     assert page[0]["relevance"] == 1.0
-    assert page[1]["id"] == "pi-iot"
-    assert page[1]["relevance"] < page[0]["relevance"]
 
 
 def test_filename_substring_finds_python_without_description(client, store_path):
@@ -204,6 +223,35 @@ def test_outline_query_keeps_asyncio_branch():
     assert "threading" not in titles
 
 
+def test_compound_token_matches_joined_heading_words():
+    """taskgroup hits Task Groups and does not become a BM25 query of group."""
+    import mcp_server
+    from pageindex.local_rank import tokenize_query
+    assert tokenize_query("asyncio.TaskGroup") == ["asyncio", "taskgroup"]
+    assert "group" not in tokenize_query("asyncio.TaskGroup")
+    assert "task" not in tokenize_query("asyncio.TaskGroup")
+    assert mcp_server._title_terms("asyncio.TaskGroup") == ["asyncio", "taskgroup"]
+    assert mcp_server.title_matches("Task Groups", ["taskgroup"])
+    assert mcp_server.title_matches("Terminating a Task Group", ["taskgroup"])
+    assert mcp_server.title_matches("asyncio — Asynchronous I/O", ["asyncio"])
+    assert not mcp_server.title_matches("Group roles", ["taskgroup"])
+    assert not mcp_server.title_matches("kqueue", ["queue"])
+    tree = [
+        {"title": "Group roles", "node_id": "0002", "start_index": 1,
+         "end_index": 2, "nodes": []},
+        {"title": "asyncio — Asynchronous I/O", "node_id": "0000",
+         "start_index": 1091, "end_index": 1191, "nodes": [
+             {"title": "Task Groups", "node_id": "0001",
+              "start_index": 1099, "end_index": 1101, "nodes": []},
+         ]},
+    ]
+    titles = [row["title"] for row in
+              mcp_server.matching_sections(tree, "asyncio.TaskGroup")]
+    assert "Task Groups" in titles
+    assert "asyncio — Asynchronous I/O" in titles
+    assert "Group roles" not in titles
+
+
 def test_title_matches_queue_skips_kqueue_and_handler():
     import mcp_server
     assert mcp_server.title_matches("Queues", ["queue"])
@@ -212,6 +260,43 @@ def test_title_matches_queue_skips_kqueue_and_handler():
     assert not mcp_server.title_matches(
         "logging.handlers.QueueHandler", ["queue"])
     assert mcp_server.title_matches("asyncio", ["asyncio"])
+
+
+def test_list_folders_counts_follow_the_folders_dict(
+        client, store_path, monkeypatch, tmp_path):
+    """A stale counts key cannot add a folder or override a list length."""
+    seed(store_path, "pi-py", "ImmediatePythonclass.pdf")
+    seed(store_path, "pi-other", "Other.pdf")
+    catalog_path = tmp_path / "folders.json"
+    catalog_path.write_text(json.dumps({
+        "folders": {
+            "Programming": ["pi-py", "pi-other"],
+            "Religion": ["pi-rel"],
+        },
+        "counts": {
+            "Programming": 99,
+            "Religion": 0,
+            "OFPHearing2026": 123,
+        },
+        "total_indexed": 736,
+    }), encoding="utf-8")
+    import mcp_server
+    monkeypatch.setattr(mcp_server, "_client", client)
+    monkeypatch.setattr(mcp_server, "FOLDERS_PATH", str(catalog_path))
+    monkeypatch.setattr(mcp_server, "_folder_data", None)
+    monkeypatch.setattr(mcp_server, "_folder_mtime", None)
+    default = json.loads(mcp_server.list_folders())
+    assert default["folder_names"] == ["Programming", "Religion"]
+    assert set(default["counts"]) == set(default["folder_names"])
+    assert default["counts"]["Programming"] == 2
+    assert default["counts"]["Religion"] == 1
+    assert "OFPHearing2026" not in json.dumps(default)
+    one = json.loads(mcp_server.list_folders("Programming"))
+    assert one["count"] == 2
+    assert [doc["id"] for doc in one["documents"]] == ["pi-py", "pi-other"]
+    missing = json.loads(mcp_server.list_folders("OFPHearing2026"))
+    assert missing["error"].startswith("unknown folder")
+    assert "OFPHearing2026" not in missing["folders"]
 
 
 def test_mcp_list_folders_default_omits_document_ids(
@@ -235,6 +320,36 @@ def test_mcp_list_folders_default_omits_document_ids(
     assert one["folder"] == "Programming"
     assert one["documents"][0]["id"] == "pi-py"
     assert one["documents"][0]["name"] == "ImmediatePythonclass.pdf"
+
+
+def test_search_hit_without_section_or_pages_hints_structure(
+        client, store_path, monkeypatch):
+    """A hit with neither sections nor matched_pages points at the outline.
+
+    pageNum stays the page count.
+    """
+    seed(store_path, "pi-bare", "ZephyrManual.pdf",
+         description="A field manual",
+         tree=[{"title": "Contents", "node_id": "0000", "start_index": 1,
+                "end_index": 4, "summary": "front matter", "nodes": []}],
+         pages=[{"page_index": i, "markdown": "soup recipes"} for i in range(1, 5)])
+    seed(store_path, "pi-pages", "ZephyrField.pdf",
+         description="A field guide",
+         tree=[{"title": "Contents", "node_id": "0000", "start_index": 1,
+                "end_index": 1, "summary": "front matter", "nodes": []}],
+         pages=[{"page_index": 1, "markdown": "zephyr quartz"}])
+    import mcp_server
+    monkeypatch.setattr(mcp_server, "_client", client)
+    hits = mcp_server.search_hits("zephyr", folder="all")
+    by_id = {row["id"]: row for row in hits["results"]}
+    bare = by_id["pi-bare"]
+    assert bare["pageNum"] == 4
+    assert "sections" not in bare
+    assert "matched_pages" not in bare
+    assert bare["hint"] == "Call get_document_structure with this query."
+    assert "hint" not in by_id["pi-pages"]
+    assert by_id["pi-pages"]["matched_pages"] == "1"
+    assert by_id["pi-pages"]["pageNum"] == 1
 
 
 def test_search_hits_include_matching_sections(
@@ -305,8 +420,10 @@ def test_rank_small_folder_does_not_load_every_pages_json(
     monkeypatch.setattr(client._api._store, "get_pages", tracking_get_pages)
     local_rank.clear_cache()
     page, total = rank_documents(client, "TopicAlpha", docs, limit=5)
-    assert total == 12
-    assert page[0]["id"] in {"pi-00", "pi-01", "pi-02"}
+    assert total == 3
+    assert len(page) == 3
+    assert {row["id"] for row in page} == {"pi-00", "pi-01", "pi-02"}
+    assert all(row["relevance"] > 0 for row in page)
     # Only the restage window may touch pages.json — never all 12.
     assert len(loaded) <= local_rank._PAGE_RESTAGE
     assert len(loaded) < len(docs)
@@ -636,9 +753,8 @@ def test_zero_cheap_scores_do_not_read_pages(client, store_path, monkeypatch):
     monkeypatch.setattr(client._api._store, "get_pages", fail_get_pages)
     local_rank.clear_cache()
     page, total = rank_documents(client, "xylophone", docs)
-    assert total == 2
-    assert all(row["relevance"] == 0.0 for row in page)
-    assert "matched_pages" not in page[0]
+    assert page == []
+    assert total == 0
 
 
 def test_page_text_does_not_replace_the_cheap_score(client, store_path):
@@ -904,9 +1020,9 @@ def test_oversized_body_term_ranks_when_cheap_fields_miss(
         client, store_path, monkeypatch):
     """A headword only in an oversized book's pages still ranks first.
 
-    Cheap fields all miss, so the newest small PDF would otherwise fill
-    the top slot at relevance 0. page_terms.json is consulted for the
-    oversized book. The small PDF is not parsed and stays at 0.
+    Cheap fields all miss, so a zero-relevance neighbor would otherwise
+    pad the page. page_terms.json is consulted for the oversized book.
+    The small PDF is not parsed and is omitted.
     """
     from pageindex import local_rank
     seed(store_path, "pi-dict", "Merriam-Webster-Collegiate.pdf",
@@ -933,10 +1049,10 @@ def test_oversized_body_term_ranks_when_cheap_fields_miss(
     monkeypatch.setattr(client._api._store, "get_pages", fail_get_pages)
     docs = client.list_documents(limit=10)["documents"]
     local_rank.clear_cache()
-    ranked, _ = rank_documents(client, "photometry", docs)
-    assert [row["id"] for row in ranked][:2] == ["pi-dict", "pi-new"]
+    ranked, total = rank_documents(client, "photometry", docs)
+    assert [row["id"] for row in ranked] == ["pi-dict"]
+    assert total == 1
     assert ranked[0]["relevance"] == 1.0
-    assert ranked[1]["relevance"] == 0.0
     assert "matched_pages" not in ranked[0]
     assert dict_pages.with_name("page_terms.json").is_file()
     assert not new_pages.with_name("page_terms.json").is_file()
@@ -1002,11 +1118,10 @@ def test_camel_identifier_outranks_a_split_fragment(client, store_path):
                  "markdown": "asyncio.TaskGroup runs tasks concurrently."}])
     docs = client.list_documents(limit=10)["documents"]
     local_rank.clear_cache()
-    ranked, _ = rank_documents(client, "asyncio.TaskGroup", docs)
-    assert ranked[0]["id"] == "pi-py"
+    ranked, total = rank_documents(client, "asyncio.TaskGroup", docs)
+    assert [row["id"] for row in ranked] == ["pi-py"]
+    assert total == 1
     assert ranked[0]["relevance"] == 1.0
-    assert ranked[1]["id"] == "pi-group"
-    assert ranked[1]["relevance"] < 1.0
 
 
 def test_under_cap_parse_does_not_write_page_terms(client, store_path):

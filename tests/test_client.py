@@ -930,12 +930,29 @@ def test_submit_rejects_structure_beyond_stored_pages(local_client, sample_pdf,
     assert local_client._api._store.list_metas() == []
 
 
-def test_submit_survives_pypdf2_lone_surrogates(local_client, sample_pdf,
-                                                monkeypatch):
-    """PyPDF2 decodes broken ToUnicode with surrogatepass; the store gets U+FFFD, not a utf-8-fatal str."""
-    import PyPDF2
-    monkeypatch.setattr(PyPDF2.PageObject, "extract_text",
-                        lambda self: "\ud83dello broken")
+def test_tight_kerning_keeps_spaces(tmp_path):
+    """Words placed closer than a normal space stay separated.
+
+    The same content stream is ThePythonLibraryReference from PyPDF2.
+    """
+    from conftest import build_pdf
+    from pageindex.local_api import LocalAPI
+    stream = (
+        b"BT /F1 12 Tf 72 720 Td (The) Tj 3 0 Td (Python) Tj "
+        b"3 0 Td (Library) Tj 3 0 Td (Reference) Tj ET"
+    )
+    path = tmp_path / "kern.pdf"
+    path.write_bytes(build_pdf([stream]))
+    texts = LocalAPI._extract_page_texts(str(path))
+    assert texts == ["The Python Library Reference"]
+
+
+def test_submit_survives_lone_surrogates(local_client, sample_pdf, monkeypatch):
+    """A lone surrogate from the text extractor is stored as U+FFFD."""
+    import pypdfium2
+    monkeypatch.setattr(
+        pypdfium2.PdfTextPage, "get_text_bounded",
+        lambda self, *args, **kwargs: "\ud83dello broken")
     monkeypatch.setattr(
         pageindex.flash, "page_index_flash",
         lambda p, **kwargs: {
@@ -946,7 +963,7 @@ def test_submit_survives_pypdf2_lone_surrogates(local_client, sample_pdf,
     doc_id = local_client.submit_document(sample_pdf)["doc_id"]
     text = local_client.get_ocr(doc_id)["result"][0]["text"]
     assert "\ud83d" not in text
-    assert text.startswith("�ello")
+    assert text.startswith("\ufffdello")
 
 
 def test_page_index_flash_rejects_unknown_optimize():

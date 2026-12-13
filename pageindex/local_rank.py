@@ -523,14 +523,12 @@ def rank_documents(
 
     Returns ``(page, total)``. Each page entry is the original meta plus
     ``relevance`` in ``0..1`` and, for restaged documents, ``matched_pages``
-    (a capped ``"1-3,7"`` spec of the highest-scoring pages). Zero-score
-    documents stay last in the original newest-first order."""
+    (a capped ``"1-3,7"`` spec of the highest-scoring pages). Hits with
+    relevance ``<= 0`` are dropped before ``offset`` and ``limit``.
+    ``total`` is how many matches remain, not the size of ``documents``."""
     query_tokens = tokenize_query(query)
-    if not documents:
+    if not documents or not query_tokens:
         return [], 0
-    if not query_tokens:
-        page = documents[offset:offset + limit]
-        return [{**doc, "relevance": 0.0} for doc in page], len(documents)
 
     # Always score metadata/outline first, on the full candidate set.
     # Page text is an extra on that score for the top-_PAGE_RESTAGE hits
@@ -564,7 +562,10 @@ def rank_documents(
     relevance = _normalize([scores[i] for i in ranked_idx])
     ranked = []
     for position, index in enumerate(ranked_idx):
-        entry = {**documents[index], "relevance": relevance[position]}
+        score = relevance[position]
+        if score <= 0:
+            continue
+        entry = {**documents[index], "relevance": score}
         spec = matched.get(str(documents[index].get("id")))
         if spec:
             entry["matched_pages"] = spec
