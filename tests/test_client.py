@@ -3159,7 +3159,8 @@ def test_extract_sends_a_file_with_its_job_and_waits_for_the_result(
         if method == "POST" else next(later))
     schema = {"type": "object", "properties": {"total": {"type": "number"}}}
 
-    job = client.extract(sample_pdf, schema, pages=(3, 9), cite_sources=True,
+    job = client.extract(sample_pdf, schema, model="page-extract-2", pages=(3, 9),
+                         cite_sources="box", confidence_scores=True,
                          system_prompt="Totals in USD.")
 
     assert job == done
@@ -3168,8 +3169,9 @@ def test_extract_sends_a_file_with_its_job_and_waits_for_the_result(
     assert calls[0]["files"]["file"][0] == "sample.pdf"
     sent = calls[0]["data"]
     assert json.loads(sent.pop("configuration")) == {
-        "data_schema": schema, "tier": "standard", "target_pages": "3-9",
-        "cite_sources": True, "system_prompt": "Totals in USD."}
+        "data_schema": schema, "model": "page-extract-2", "target_pages": "3-9",
+        "cite_sources": "box", "confidence_scores": True,
+        "system_prompt": "Totals in USD."}
     assert sent == {}
 
 

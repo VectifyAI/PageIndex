@@ -1053,7 +1053,7 @@ class CloudAPI:
 
         Args:
             configuration (dict): {"data_schema", "tier", "cite_sources",
-                "target_pages", "system_prompt"}.
+                "confidence_scores", "target_pages", "system_prompt"}.
             doc_id (str, optional): Document ID.
             file_path (str, optional): A PDF's path, in place of doc_id.
             persist_results (bool): Keep the job until it is deleted.
