@@ -1,4 +1,5 @@
-"""One retry rule for every model and cloud call the SDK sends itself, after the official OpenAI and Anthropic SDKs."""
+"""One retry rule for every model and cloud call the SDK sends itself, after the official OpenAI and Anthropic SDKs;
+a cloud call is never sent again on a 409."""
 import random
 
 import requests
@@ -67,6 +68,9 @@ class _CloudRetry(Retry):
         # A POST carries no idempotency key yet: resent only when refused, as nothing ran.
         if method.upper() == "POST":
             return status_code == 429
+        # urllib3 resends a 503 with Retry-After even when unlisted; a 5xx goes again only when listed.
+        if status_code >= 500 and status_code not in self.status_forcelist:
+            return False
         return super().is_retry(method, status_code, has_retry_after)
 
     def get_retry_after(self, response):
@@ -76,10 +80,13 @@ class _CloudRetry(Retry):
         return delay(len(self.history) - 1, None, SDK_MAX_DELAY)
 
 
-def cloud_session():
-    """Cloud API session: GET/PUT/DELETE retry; a POST only if it was never sent or got a 429."""
-    retry = _CloudRetry(total=SDK_RETRIES, other=0, status_forcelist=(*RETRY_STATUS, *range(500, 600)),
-                        raise_on_status=False)
+def cloud_session(server_errors=True):
+    """Cloud API session: GET/PUT/DELETE retry; a POST only if it was never sent or got a 429.
+
+    Never on a 409: the cloud API's 409 is a state the caller acts on, such as a document still processing.
+    Without server_errors, never on a 5xx either: the caller sends it again itself."""
+    retry = _CloudRetry(total=SDK_RETRIES, other=0, raise_on_status=False,
+                        status_forcelist=(408, 429, *(range(500, 600) if server_errors else ())))
     session = requests.Session()
     adapter = HTTPAdapter(max_retries=retry)
     session.mount("http://", adapter)

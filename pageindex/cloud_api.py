@@ -4,17 +4,39 @@ import requests
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Sequence, Union, Iterator
 import json
+import time
 import urllib.parse
 
 from .chat_stream import ChatObject
 from .errors import PageIndexAPIError
 from .naming import sanitize_filename, validate_folder_name
-from .retry import cloud_session
+from .retry import SDK_MAX_DELAY, SDK_RETRIES, cloud_session, delay
+
+# An upload has no time limit while its file is sent: requests sends the body in one write, which a
+# connect timeout would cap as a whole. Once it is sent, the answer is waited for at most 600 s.
+UPLOAD_TIMEOUT = (None, 600)
 
 
 def _enc(value: str) -> str:
     """URL-encode a path segment (ids may contain / ? # or spaces)."""
     return urllib.parse.quote(str(value), safe="")
+
+
+def _no_empty_ids(action: str, **ids: Optional[str]) -> None:
+    """Refuses an empty ID: the server reads it as none given."""
+    for name, value in ids.items():
+        if value == "":
+            raise PageIndexAPIError(
+                f"Failed to {action}: {name} is empty; pass an ID, or None.")
+
+
+def _error_code(response: requests.Response) -> Optional[str]:
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    error = body.get("error") if isinstance(body, dict) else None
+    return error.get("code") if isinstance(error, dict) else None
 
 
 class CloudAPI:
@@ -55,8 +77,8 @@ class CloudAPI:
         metadata: Optional[Dict[str, Any]] = None,
         collection_id: Optional[str] = None,
         index: bool = True,
-        extract: Optional[Dict[str, Any]] = None,
         outline_structure: Optional[str] = None,
+        tier: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Upload a PDF document for processing; the tree is built in the background,
@@ -72,27 +94,22 @@ class CloudAPI:
             metadata (dict, optional): Your own JSON-serializable tags for the document;
                 returned in get_tree/get_ocr responses and list_documents entries. Defaults to None.
             collection_id (str, optional): Collection ID to store the document in, in place of a folder. Defaults to None.
-            extract (dict, optional): With ``index=False``, an extract job's
-                configuration, as ``create_extract()`` takes it: the job
-                starts on the document, and only its extraction is charged,
-                once it completes. A job that does not complete leaves the
-                document this upload made failed, with its name and file but
-                no pages, until you delete it.
             outline_structure (str, optional): The outline the default
                 pipeline builds, "flat" (the default) or "hierarchical".
+            tier (str, optional): What finds its headings: "lite",
+                "standard" (the default) or "pro".
 
         Returns:
             dict: {'doc_id': ...} — plus 'name', the stored document name
                 (a taken name gains a numeric suffix), when the server
-                returns it, and with ``extract`` 'extract_job_id'. A file
-                stored already whose pages are not ready starts no job:
-                {'doc_id', 'duplicate': True}.
+                returns it.
         """
         if mode not in (None, "flash"):
             raise PageIndexAPIError(
                 f"Failed to submit document: unknown cloud processing mode {mode!r}. "
                 "Cloud supports only 'flash'."
             )
+        _no_empty_ids("submit document", folder_id=folder_id, collection_id=collection_id)
         data: Dict[str, Any] = {'if_retrieval': True}
         if mode == "flash":
             # The server rejects if_retrieval alongside algorithm=flash, and
@@ -108,32 +125,26 @@ class CloudAPI:
             data['metadata'] = json.dumps(metadata)
         if collection_id is not None:
             data['collection_id'] = collection_id
-        if extract is not None:
-            data['extract'] = json.dumps(extract)
-        if outline_structure is not None:
+        for name, value in (("outline_structure", outline_structure), ("tier", tier)):
+            if value is None:
+                continue
             if mode == "flash":
                 raise PageIndexAPIError(
-                    "Failed to submit document: outline_structure names the "
+                    f"Failed to submit document: {name} names the "
                     "outline the default cloud pipeline builds; mode='flash' "
                     "builds a Flash tree instead."
                 )
-            data['outline_structure'] = outline_structure
+            data[name] = value
 
         with open(file_path, "rb") as f:
             response = self._http.post(
                 f"{self.BASE_URL}/doc/",
                 headers=self._headers(),
                 files={'file': (sanitize_filename(Path(file_path).name), f)},
-                data=data
+                data=data,
+                timeout=UPLOAD_TIMEOUT
             )
 
-        if response.status_code == 409 and extract is not None:
-            try:
-                stored = response.json()["detail"]["doc_id"]
-            except (ValueError, KeyError, TypeError):
-                stored = None
-            if stored:
-                return {"doc_id": stored, "duplicate": True}
         if response.status_code != 200:
             raise PageIndexAPIError(
                 f"Failed to submit document: {response.text}",
@@ -194,7 +205,7 @@ class CloudAPI:
                 status_code=response.status_code)
         return response.json()
 
-    def get_page_image(self, doc_id: str, page: int) -> str:
+    def page_image_url(self, doc_id: str, page: int) -> str:
         """Presigned URL for a rendered page image.
 
         Args:
@@ -233,7 +244,7 @@ class CloudAPI:
         """
         if box is None:
             # a presigned URL: the API key stays off it
-            response = self._http.get(self.get_page_image(doc_id, page), timeout=60)
+            response = self._http.get(self.page_image_url(doc_id, page), timeout=60)
         else:
             response = self._http.get(
                 f"{self.BASE_URL}/doc/s3/{_enc(doc_id)}/images/region",
@@ -298,9 +309,13 @@ class CloudAPI:
                 status_code=response.status_code)
         return response.json()
 
-    def get_outline(self, doc_id: str) -> Dict[str, Any]:
+    def get_outline(self, doc_id: str, format: str = "json") -> Dict[str, Any]:
         """
         Get a document's outline.
+
+        Args:
+            format (str): "json" for the headings as a list, "text" for
+                lines of text.
 
         Returns:
             dict: API response with 'index_status', 'outline_structure'
@@ -308,7 +323,8 @@ class CloudAPI:
             'outline'}.
         """
         response = self._http.get(
-            f"{self.BASE_URL}/doc/{_enc(doc_id)}/?type=outline",
+            f"{self.BASE_URL}/doc/{_enc(doc_id)}/?type=outline"
+            + ("" if format == "json" else f"&format={_enc(format)}"),
             headers=self._headers(),
             timeout=30
         )
@@ -319,20 +335,23 @@ class CloudAPI:
         return response.json()
 
     def build_outline(self, doc_id: str,
-                      outline_structure: Optional[str] = None) -> Dict[str, Any]:
+                      outline_structure: Optional[str] = None,
+                      tier: Optional[str] = None) -> Dict[str, Any]:
         """
         Build the outline of a document stored without one, or, with
-        ``outline_structure`` ("flat" or "hierarchical"), build that outline
-        unless the document has it.
+        ``outline_structure`` ("flat" or "hierarchical") or ``tier`` ("lite",
+        "standard" or "pro"), build that outline unless the document has it.
 
         Returns:
             dict: {'doc_id', 'index_status'}.
         """
+        named = {name: value for name, value in
+                 (("outline_structure", outline_structure), ("tier", tier))
+                 if value is not None}
         response = self._http.post(
             f"{self.BASE_URL}/doc/{_enc(doc_id)}/index",
             headers=self._headers(),
-            json=({"outline_structure": outline_structure}
-                  if outline_structure is not None else None),
+            json=named or None,
             timeout=30
         )
         if response.status_code != 200:
@@ -595,6 +614,7 @@ class CloudAPI:
             raise ValueError("limit must be between 1 and 10000")
         if offset < 0:
             raise ValueError("offset must be non-negative")
+        _no_empty_ids("list documents", folder_id=folder_id, collection_id=collection_id)
 
         params: Dict[str, Any] = {"limit": limit, "offset": offset}
         if folder_id is not None:
@@ -692,6 +712,48 @@ class CloudAPI:
                 status_code=response.status_code)
         return response.json()
 
+    def _delete_counted(self, what: str, url: str, counted: Sequence[str]) -> Dict[str, Any]:
+        # A server error part-way leaves part deleted, and the server asks for the
+        # DELETE again: it is sent again here, its counts added up over the tries.
+        done = dict.fromkeys(counted, 0)
+        with cloud_session(server_errors=False) as http:
+            attempt = 0
+            while True:
+                response = http.delete(url, headers=self._headers(), timeout=600)
+                try:
+                    body = response.json()
+                except ValueError:
+                    body = {}
+                counts = body if response.status_code == 200 else body.get("detail")
+                if isinstance(counts, dict):
+                    for key in counted:
+                        done[key] += counts.get(key) or 0
+                if response.status_code < 500 or attempt == SDK_RETRIES:
+                    break
+                time.sleep(delay(attempt, response.headers, SDK_MAX_DELAY))
+                attempt += 1
+        if response.status_code != 200:
+            over = f" Over {attempt + 1} tries: {done}." if attempt else ""
+            raise PageIndexAPIError(
+                f"Failed to delete {what}: {response.text}{over}",
+                status_code=response.status_code)
+        return {**body, **done}
+
+    def delete_folder(self, folder_id: str) -> Dict[str, Any]:
+        """
+        Delete a folder, with every document and subfolder in it.
+
+        Args:
+            folder_id (str): Folder ID.
+
+        Returns:
+            dict: {"folder_id": ..., "deleted": True, "deleted_documents": ...,
+                "deleted_folders": ..., "surviving_folders": ...}
+        """
+        return self._delete_counted(
+            "folder", f"{self.BASE_URL}/folder/{_enc(folder_id)}/",
+            ("deleted_documents", "deleted_folders"))
+
     # ---------- COLLECTION MANAGEMENT ----------
 
     def create_collection(self, name: str, description: Optional[str] = None) -> Dict[str, Any]:
@@ -752,16 +814,9 @@ class CloudAPI:
         Returns:
             dict: {"collection_id": ..., "deleted": True, "deleted_documents": ...}
         """
-        response = self._http.delete(
-            f"{self.BASE_URL}/collection/{_enc(collection_id)}/",
-            headers=self._headers(),
-            timeout=600
-        )
-        if response.status_code != 200:
-            raise PageIndexAPIError(
-                f"Failed to delete collection: {response.text}",
-                status_code=response.status_code)
-        return response.json()
+        return self._delete_counted(
+            "collection", f"{self.BASE_URL}/collection/{_enc(collection_id)}/",
+            ("deleted_documents",))
 
     # ---------- METADATA SCHEMAS ----------
 
@@ -904,7 +959,7 @@ class CloudAPI:
         if response.status_code != 200:
             raise PageIndexAPIError(
                 f"Failed to search pages: {response.text}",
-                status_code=response.status_code)
+                status_code=response.status_code, code=_error_code(response))
         return response.json()
 
     def search_documents(
@@ -924,6 +979,7 @@ class CloudAPI:
             dict: {"id", "results": [{"question", "documents", "more_documents"}],
                 "failed_documents", "processing_documents", "usage", "seconds"}
         """
+        _no_empty_ids("search documents", collection_id=collection_id, folder_id=folder_id)
         payload = {"questions": questions, "document_ids": document_ids,
                    "collection_id": collection_id, "folder_id": folder_id,
                    "recursive": recursive, "metadata_filter": metadata_filter, "top_k": top_k}
@@ -941,34 +997,73 @@ class CloudAPI:
 
     # ---------- EXTRACT ----------
 
+    def _start_job(self, kind: str, configuration: Dict[str, Any],
+                   doc_id: Optional[str], file_path: Optional[str],
+                   persist_results: bool) -> Dict[str, Any]:
+        """Starts a job on doc_id, or on the PDF at file_path, sent with it."""
+        data: Dict[str, Any] = {"configuration": json.dumps(configuration)}
+        if persist_results:
+            data["persist_results"] = "true"
+        if file_path is None:
+            data["doc_id"] = doc_id
+            response = self._http.post(
+                f"{self.BASE_URL}/{kind}/",
+                headers=self._headers(),
+                data=data,
+                timeout=60
+            )
+        else:
+            with open(file_path, "rb") as f:
+                response = self._http.post(
+                    f"{self.BASE_URL}/{kind}/",
+                    headers=self._headers(),
+                    files={"file": (sanitize_filename(Path(file_path).name), f)},
+                    data=data,
+                    timeout=UPLOAD_TIMEOUT
+                )
+        if response.status_code != 202:
+            raise PageIndexAPIError(
+                f"Failed to start {kind} job: {response.text}",
+                status_code=response.status_code)
+        return response.json()
+
+    def _delete_job(self, kind: str, job_id: str) -> Dict[str, Any]:
+        response = self._http.delete(
+            f"{self.BASE_URL}/{kind}/{_enc(job_id)}/",
+            headers=self._headers(),
+            timeout=30
+        )
+        if response.status_code != 200:
+            raise PageIndexAPIError(
+                f"Failed to delete {kind} job: {response.text}",
+                status_code=response.status_code)
+        return response.json()
+
     def create_extract(
         self,
         configuration: Dict[str, Any],
-        doc_id: str,
+        doc_id: Optional[str] = None,
+        file_path: Optional[str] = None,
+        persist_results: bool = False,
     ) -> Dict[str, Any]:
         """
-        Start an extract job on an uploaded document.
+        Start an extract job on an uploaded document, or on a PDF sent with
+        it, read for the job only and deleted 48 hours after it ends. The job
+        is kept 7 days, or until deleted with persist_results.
 
         Args:
             configuration (dict): {"data_schema", "tier", "cite_sources",
-                "target_pages", "system_prompt"}.
-            doc_id (str): Document ID.
+                "confidence_scores", "target_pages", "system_prompt"}.
+            doc_id (str, optional): Document ID.
+            file_path (str, optional): A PDF's path, in place of doc_id.
+            persist_results (bool): Keep the job until it is deleted.
 
         Returns:
             dict: The job, pending: {"id", "status", "doc_id", "configuration",
-                "created_at", "updated_at"}
+                "persist_results", "created_at", "updated_at"}
         """
-        response = self._http.post(
-            f"{self.BASE_URL}/extract/",
-            headers=self._headers(),
-            data={"configuration": json.dumps(configuration), "doc_id": doc_id},
-            timeout=60
-        )
-        if response.status_code != 202:
-            raise PageIndexAPIError(
-                f"Failed to start extract job: {response.text}",
-                status_code=response.status_code)
-        return response.json()
+        return self._start_job("extract", configuration, doc_id, file_path,
+                               persist_results)
 
     def get_extract(self, job_id: str) -> Dict[str, Any]:
         """
@@ -1048,6 +1143,96 @@ class CloudAPI:
                 status_code=response.status_code)
         return response.json()
 
+    # ---------- OUTLINE JOBS ----------
+
+    def create_outline_job(
+        self,
+        file_path: Optional[str] = None,
+        outline_structure: Optional[str] = None,
+        tier: Optional[str] = None,
+        cache: bool = True,
+        persist_results: bool = False,
+        doc_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Start an outline job on a PDF, kept until 48 hours after the job ends,
+        or on an uploaded document (doc_id); the job is kept 7 days, or until
+        deleted with persist_results.
+
+        Returns:
+            dict: The job: {"id", "status", "doc_id", "outline_structure",
+                "tier", "persist_results", "created_at", "updated_at"},
+                pending, or completed with the outline of the same PDF or
+                document made within 7 days.
+        """
+        data: Dict[str, Any] = {name: value for name, value in
+                                (("outline_structure", outline_structure), ("tier", tier))
+                                if value is not None}
+        if not cache:
+            data["cache"] = "false"
+        if persist_results:
+            data["persist_results"] = "true"
+        if file_path is None:
+            data["doc_id"] = doc_id
+            response = self._http.post(
+                f"{self.BASE_URL}/outline/",
+                headers=self._headers(),
+                data=data,
+                timeout=60
+            )
+        else:
+            with open(file_path, "rb") as f:
+                response = self._http.post(
+                    f"{self.BASE_URL}/outline/",
+                    headers=self._headers(),
+                    files={'file': (sanitize_filename(Path(file_path).name), f)},
+                    data=data,
+                    timeout=UPLOAD_TIMEOUT
+                )
+        if response.status_code != 202:
+            raise PageIndexAPIError(
+                f"Failed to start outline job: {response.text}",
+                status_code=response.status_code)
+        return response.json()
+
+    def get_outline_job(self, job_id: str, format: str = "json") -> Dict[str, Any]:
+        """
+        Get an outline job, with its outline once completed.
+
+        Returns:
+            dict: The job; completed: "result" ({"pages", "outline"}) and
+                "usage" too; failed: "error_message" too.
+        """
+        response = self._http.get(
+            f"{self.BASE_URL}/outline/{_enc(job_id)}/"
+            + ("" if format == "json" else f"?format={_enc(format)}"),
+            headers=self._headers(),
+            timeout=30
+        )
+        if response.status_code != 200:
+            raise PageIndexAPIError(
+                f"Failed to get outline job: {response.text}",
+                status_code=response.status_code)
+        return response.json()
+
+    def delete_outline_job(self, job_id: str) -> Dict[str, Any]:
+        """
+        Delete an outline job that has ended, its outline and its PDF.
+
+        Returns:
+            dict: {"id": ..., "deleted": True}
+        """
+        response = self._http.delete(
+            f"{self.BASE_URL}/outline/{_enc(job_id)}/",
+            headers=self._headers(),
+            timeout=30
+        )
+        if response.status_code != 200:
+            raise PageIndexAPIError(
+                f"Failed to delete outline job: {response.text}",
+                status_code=response.status_code)
+        return response.json()
+
     # ---------- CLASSIFY ----------
 
     def create_classify(
@@ -1055,60 +1240,27 @@ class CloudAPI:
         configuration: Dict[str, Any],
         doc_id: Optional[str] = None,
         file_path: Optional[str] = None,
-        collection_id: Optional[str] = None,
-        folder_id: Optional[str] = None,
+        persist_results: bool = False,
     ) -> Dict[str, Any]:
         """
         Start a classify job on an uploaded document, or on a PDF sent with
-        it, which is kept as a document.
+        it, read for the job only and deleted 48 hours after it ends. The job
+        is kept 7 days, or until deleted with persist_results.
 
         Args:
-            configuration (dict): {"classes": [{"name", "description"}],
+            configuration (dict): {"types": [{"name", "description"}],
                 "granularity", "target_pages"}.
             doc_id (str, optional): Document ID.
             file_path (str, optional): A PDF's path, in place of doc_id.
-            collection_id (str, optional): The collection a PDF sent is kept in.
-            folder_id (str, optional): The folder a PDF sent is kept in.
+            persist_results (bool): Keep the job until it is deleted.
 
         Returns:
             dict: The job, pending: {"id", "status", "doc_id", "configuration",
-                "created_at", "updated_at"}. A PDF stored already whose
-                document is still processing: {"doc_id", "duplicate": True},
-                and no job.
+                "persist_results", "created_at", "updated_at"}; "doc_id" is
+                None for a PDF sent.
         """
-        data: Dict[str, Any] = {"configuration": json.dumps(configuration)}
-        if file_path is None:
-            data["doc_id"] = doc_id
-            response = self._http.post(
-                f"{self.BASE_URL}/classify/",
-                headers=self._headers(),
-                data=data,
-                timeout=60
-            )
-        else:
-            if collection_id is not None:
-                data["collection_id"] = collection_id
-            if folder_id is not None:
-                data["folder_id"] = folder_id
-            with open(file_path, "rb") as f:
-                response = self._http.post(
-                    f"{self.BASE_URL}/classify/",
-                    headers=self._headers(),
-                    files={"file": (sanitize_filename(Path(file_path).name), f)},
-                    data=data
-                )
-            if response.status_code == 409:
-                try:
-                    stored = response.json()["detail"]["doc_id"]
-                except (ValueError, KeyError, TypeError):
-                    stored = None
-                if stored:
-                    return {"doc_id": stored, "duplicate": True}
-        if response.status_code != 202:
-            raise PageIndexAPIError(
-                f"Failed to start classify job: {response.text}",
-                status_code=response.status_code)
-        return response.json()
+        return self._start_job("classify", configuration, doc_id, file_path,
+                               persist_results)
 
     def get_classify(self, job_id: str) -> Dict[str, Any]:
         """
@@ -1116,7 +1268,7 @@ class CloudAPI:
 
         Returns:
             dict: {"id", "status", "doc_id", "configuration", "created_at",
-                "updated_at"}; completed: "class" and "confidence" (document)
+                "updated_at"}; completed: "type" and "confidence" (document)
                 or "pages" (page), "failed_pages" and "usage" too; failed:
                 "error_message" too.
         """
@@ -1130,3 +1282,71 @@ class CloudAPI:
                 f"Failed to get classify job: {response.text}",
                 status_code=response.status_code)
         return response.json()
+
+    def delete_classify(self, job_id: str) -> Dict[str, Any]:
+        """
+        Delete a classify job that has ended, its result and a PDF sent with
+        it.
+
+        Returns:
+            dict: {"id": ..., "deleted": True}
+        """
+        return self._delete_job("classify", job_id)
+
+    # ---------- SPLIT ----------
+
+    def create_split(
+        self,
+        configuration: Dict[str, Any],
+        doc_id: Optional[str] = None,
+        file_path: Optional[str] = None,
+        persist_results: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Start a split job on an uploaded document, or on a PDF sent with it,
+        read for the job only and deleted 48 hours after it ends. The job is
+        kept 7 days, or until deleted with persist_results.
+
+        Args:
+            configuration (dict): {"types": [{"name", "description",
+                "identifier_key"}], "rules"}.
+            doc_id (str, optional): Document ID.
+            file_path (str, optional): A PDF's path, in place of doc_id.
+            persist_results (bool): Keep the job until it is deleted.
+
+        Returns:
+            dict: The job, pending: {"id", "status", "doc_id", "configuration",
+                "persist_results", "created_at", "updated_at"}; "doc_id" is
+                None for a PDF sent.
+        """
+        return self._start_job("split", configuration, doc_id, file_path,
+                               persist_results)
+
+    def get_split(self, job_id: str) -> Dict[str, Any]:
+        """
+        Get a split job, with its result once completed.
+
+        Returns:
+            dict: {"id", "status", "doc_id", "configuration", "created_at",
+                "updated_at"}; completed: "documents" and "usage" too;
+                failed: "error_message" too.
+        """
+        response = self._http.get(
+            f"{self.BASE_URL}/split/{_enc(job_id)}/",
+            headers=self._headers(),
+            timeout=60
+        )
+        if response.status_code != 200:
+            raise PageIndexAPIError(
+                f"Failed to get split job: {response.text}",
+                status_code=response.status_code)
+        return response.json()
+
+    def delete_split(self, job_id: str) -> Dict[str, Any]:
+        """
+        Delete a split job that has ended, its result and a PDF sent with it.
+
+        Returns:
+            dict: {"id": ..., "deleted": True}
+        """
+        return self._delete_job("split", job_id)
