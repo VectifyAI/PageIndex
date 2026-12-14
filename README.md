@@ -30,6 +30,7 @@
 <details open>
 <summary><h2>Updates</h2></summary>
 
+- [Dec '26] [**Page Split API**](https://pageindex.ai/split) splits a bundled PDF into separate documents (*#1 on PoliTax-Split*); [**Page Outline API**](https://pageindex.ai/outline) builds a document's outline; and [**Page Classify API**](https://pageindex.ai/classify) classifies a document or each of its pages.
 - [Nov '26] 🔥 [**PageIndex Agent**](https://pageindex.ai/blog/pageindex-agent): vectorless, OCR-free, multimodal RAG for complex documents, with line-level citations for every answer.
 - [Nov '26] 🔥 [**Page Extract API**](https://pageindex.ai/blog/page-extract-api): describe the fields you want in a JSON Schema and get them back from any PDF. *#1 on ExtractBench*, and its standard tier beats every other method at $0.03 a page.
 - [Nov '26] [**Do We Still Need OCR?**](https://pageindex.ai/blog/do-we-need-ocr): we removed OCR from every PageIndex product. Reading the original pages raised accuracy and lowered cost.
@@ -131,10 +132,10 @@ print(client.chat("What was the 2023 operating margin?", doc_id=doc_id))
 
 ### Citations you can see
 
-On Cloud, `citations="cite_with_boxes"` cites each claim with its page and a box around the evidence on that page, so you can show the reader exactly where the answer came from. On AMD's 2025 Form 10-K:
+On Cloud, `citations=True` cites each claim with its page and a box around the evidence on that page, so you can show the reader exactly where the answer came from. On AMD's 2025 Form 10-K:
 
 ```python
-answer = client.chat("What was total net revenue in fiscal 2025?", doc_id=doc_id, citations="cite_with_boxes")
+answer = client.chat("What was total net revenue in fiscal 2025?", doc_id=doc_id, citations=True)
 print(answer)
 ```
 
@@ -162,7 +163,11 @@ AMD’s total net revenue was **$34.639 billion in fiscal 2025**, up **$8.854 bi
 The same API key and SDK also work with:
 
 - [**Page Search API**](https://pageindex.ai/docs/search/quick-start): find the pages that answer a question.
+  - Cookbook: [**Vectorless, OCR-free RAG**](https://pageindex.ai/docs/cookbook/vectorless-rag) ([notebook](cookbook/vectorless-rag.ipynb)): upload a PDF, search its pages, and answer with any vision model, cited to a box on the page.
 - [**Page Extract API**](https://pageindex.ai/docs/extract/quick-start): extract fields and tables as JSON.
+- [**Page Classify API**](https://pageindex.ai/docs/classify/quick-start): name the type of a document or of each of its pages.
+- [**Page Split API**](https://pageindex.ai/docs/split/quick-start): split a PDF bundle into its documents.
+- [**Page Outline API**](https://pageindex.ai/docs/outline/quick-start): get a document's headings, each with its page.
 
 ### Ready to Try It?
 
@@ -313,7 +318,7 @@ cited = client.chat("Summarize this document.", doc_id=doc_id, citations=True)
 # Revenue increased during the reporting period. <cite doc="report.pdf" page="12"/>
 ```
 
-`citations="markdown"` writes `[report.pdf, p. 12]` instead. To show the citations, `resolve_citations()` turns the tags into numbered links and lists the sources:
+On Cloud, each tag also names the box around the evidence on the page; `citations="page"` leaves it out. `citations="markdown"` writes `[report.pdf, p. 12]` instead. To show the citations, `resolve_citations()` turns the tags into numbered links and lists the sources:
 
 ```python
 resolved = client.resolve_citations(cited)
@@ -474,7 +479,7 @@ These are plain Python functions for LangChain, PydanticAI, or any other framewo
 <summary>Citations:</summary>
 <br>
 
-Add the citation prompt to the instructions, and the agent cites each claim's page in the same tags as `chat(citations=True)`. Read them with `resolve_citations()`, as in Citations under With your LLM:
+Add the citation prompt to the instructions, and the agent cites each claim's page in the same tags as `chat(citations="page")`. Read them with `resolve_citations()`, as in Citations under With your LLM:
 
 ```python
 instructions = client.agent_instructions() + "\n\n" + client.citation_prompt()
