@@ -1050,9 +1050,9 @@ def _get_page_content(client, doc_name: str, pages: str,
             "INTERNAL_ERROR",
         )
 
-    by_index = {item["page_index"]: item for item in page_data
+    by_index = {item["page"]: item for item in page_data
                 if isinstance(item, dict)
-                and isinstance(item.get("page_index"), int)}
+                and isinstance(item.get("page"), int)}
     max_page = max(by_index, default=0)
 
     out_of_range = [page for page in requested if page > max_page]
@@ -1082,9 +1082,9 @@ def _get_page_content(client, doc_name: str, pages: str,
     budget = _CHAR_BUDGET
     for page in valid_pages:
         item = by_index.get(page)
-        markdown = item.get("markdown") if item else None
-        text = (markdown if isinstance(markdown, str)
-                else f"Page {page} content not available")
+        text = item.get("text") if item else None
+        if not isinstance(text, str):
+            text = f"Page {page} content not available"
         entry = {"page": page, "text": text}
         size = _serialized_size(entry) + 2  # +2: json ", " item separator
         if not included or budget - size >= 0:
@@ -1752,23 +1752,32 @@ CITATIONS
 }
 
 
+# The SDK's names for formats the server names otherwise; any other format
+# goes by the server's name.
+_SERVER_CITATION_FORMATS = {"page": "cite", "box": "cite_with_boxes"}
+
+
 def fetch_citation_prompt(client, format: str) -> str:
     """The MCP server's ``cited_answer`` prompt as system-prompt text;
-    ``format`` rides as its one argument: a frozen format, or another the
-    server completes. Local: the frozen copy, page-level."""
+    ``format`` rides as its one argument, by the server's name: a frozen
+    format, or another the server completes. Local: the frozen copy,
+    page-level."""
+    served = _SERVER_CITATION_FORMATS.get(format, format)
     known = list(LOCAL_CITATION_PROMPTS)
     bridge = None
     if getattr(client, "api_key", None):
         bridge = _cloud_bridge(client, gated=True)
-        if format not in known:
+        if served not in known:
             known = (bridge.prompt_argument_values("cited_answer", "format")
                      or known)
-    if format not in known:
+    if served not in known:
+        ours = {v: k for k, v in _SERVER_CITATION_FORMATS.items()}
         raise PageIndexAPIError(
-            f"citations format {format!r} is not one of {', '.join(known)}.")
+            f"citations format {format!r} is not one of "
+            f"{', '.join(ours.get(k, k) for k in known)}.")
     if bridge is None:
-        return LOCAL_CITATION_PROMPTS[format]
-    _, messages = bridge.get_prompt("cited_answer", {"format": format})
+        return LOCAL_CITATION_PROMPTS[served]
+    _, messages = bridge.get_prompt("cited_answer", {"format": served})
     text = render_prompt_text(messages)
     if not text.strip():
         raise PageIndexAPIError(
@@ -1813,8 +1822,8 @@ def doc_targeting_block(client, doc_id) -> Optional[str]:
         try:
             details.append(client.get_document(one_id))
         except PageIndexAPIError as exc:
-            # Batch only a definite not-found/denied (local raises carry no
-            # status); a cloud transport failure (429/5xx) propagates raw.
+            # Batch only a definite not-found/denied, or a raise that carries
+            # no status; a cloud transport failure (429/5xx) propagates raw.
             if exc.status_code not in (None, 403, 404):
                 raise
             missing.append(str(one_id))
@@ -1837,12 +1846,13 @@ def doc_targeting_block(client, doc_id) -> Optional[str]:
     )
 
 
-def folder_targeting_block(client, folder_id) -> Optional[str]:
+def folder_targeting_block(client, folder_id, caller="folder_id") -> Optional[str]:
     """The folder_id targeting text, rendered as the cloud's managed chat
     renders its own: the folder's name and metadata and the directive to
     discover its documents there. None for no folder — None, "", and
     "root", the library itself, which the managed chat leaves untargeted.
-    A folder proper is cloud-only: local libraries have none."""
+    A folder proper is cloud-only: local libraries have none, and the
+    error names ``caller``."""
     if folder_id is None:
         return None
     if not isinstance(folder_id, str):
@@ -1851,7 +1861,7 @@ def folder_targeting_block(client, folder_id) -> Optional[str]:
         return None
     if not getattr(client, "api_key", None):
         raise PageIndexAPIError(
-            "folder_id is cloud-only — folders are not supported in local "
+            f"{caller} is cloud-only — folders are not supported in local "
             "mode. Create the client with an api_key to use folders.")
     folders = client.list_folders().get("folders") or []
     folder = next((f for f in folders if f.get("id") == folder_id), None)
@@ -1870,17 +1880,18 @@ def folder_targeting_block(client, folder_id) -> Optional[str]:
     )
 
 
-def collection_targeting_block(client, collection_id,
+def collection_targeting_block(client, collection_id, caller="collection_id",
                                ) -> tuple[Optional[str], Optional[str]]:
     """The collection_id targeting text, in the folder block's shape, and
-    the collection's name, which the tools address it by. Cloud-only."""
+    the collection's name, which the tools address it by. Cloud-only: the
+    error names ``caller``."""
     if collection_id is None:
         return None, None
     if not isinstance(collection_id, str) or not collection_id:
         raise PageIndexAPIError("collection_id must be a non-empty string.")
     if not getattr(client, "api_key", None):
         raise PageIndexAPIError(
-            "collection_id is cloud-only — collections are not supported in "
+            f"{caller} is cloud-only — collections are not supported in "
             "local mode. Create the client with an api_key to use them.")
     collections = client.list_collections().get("collections") or []
     collection = next(

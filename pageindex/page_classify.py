@@ -1,95 +1,108 @@
-"""Page Classify: the type of a PDF, or of each of its pages, among the classes
+"""Page Classify: the type of a PDF, or of each of its pages, among the types
 you name."""
 import os
 import time
+from functools import partial
 from typing import Any, Iterable, Mapping, Optional, Union
 
-from .client import PageIndexClient, _cloud_client
+from .client import (PageIndexClient, _cloud_client, _page_range, _start_job,
+                     _warn_job_keeps_no_file)
 from .errors import PageIndexAPIError
-from .page_extract import PageExtractClient
 
-COLLECTION = "Page Classify"
+Types = Union[Mapping[str, Optional[str]], Iterable[Union[str, Mapping[str, Any]]]]
+_OPTIONS = ("granularity", "pages", "wait", "timeout", "persist_results",
+            "collection", "folder_id")
 
-Classes = Union[Mapping[str, Optional[str]], Iterable[Union[str, Mapping[str, Any]]]]
 
-
-def _classes(classes: Classes) -> list[dict]:
-    """The API's classes: [{"name", "description"}]."""
-    if isinstance(classes, str):
-        classes = [classes]
-    if isinstance(classes, Mapping):
+def _types(types: Types) -> list[dict]:
+    """The API's types: [{"name", "description"}]."""
+    if isinstance(types, str):
+        types = [types]
+    if isinstance(types, Mapping):
+        if types.keys() & {"name", "description"}:
+            raise PageIndexAPIError(
+                'types {"name": ...} could be one type or types named "name" '
+                'or "description": pass one type in a list, [{"name": ..., '
+                '"description": ...}], and a type with such a name as '
+                '[{"name": "name", "description": ...}].')
+        option = next((key for key in types if key in _OPTIONS), None)
+        if option:
+            raise PageIndexAPIError(
+                f'types has "{option}", an option of classify(): pass it as '
+                f'classify(document, types, {option}=...), and a type of that '
+                f'name as [{{"name": "{option}", "description": ...}}].')
         return [{"name": name, **({"description": about} if about else {})}
-                for name, about in classes.items()]
-    return [dict(c) if isinstance(c, Mapping) else {"name": c} for c in classes]
+                for name, about in types.items()]
+    return [dict(t) if isinstance(t, Mapping) else {"name": t} for t in types]
 
 
 class PageClassifyClient:
     """
-    Page Classify over your PageIndex cloud documents. Cloud-only.
+    Page Classify over your PDFs and PageIndex cloud documents. Cloud-only.
 
         client = PageClassifyClient()   # reads PAGEINDEX_API_KEY
         job = client.classify("invoice.pdf", {
             "invoice": "A bill asking for payment",
             "receipt": "Proof of a purchase already paid",
         })
-        job["class"]
+        job["type"]
 
-    A PDF given by its path is uploaded to the "Page Classify" collection,
-    with no outline built. The documents are the ones
-    ``PageIndexClient``, ``PageSearchClient`` and ``PageExtractClient`` see
-    with the same key; ``client.documents`` is that ``PageIndexClient``, for
-    listing and deleting them.
+    A PDF given by its path is sent with the job and read for it alone: it is
+    not kept as a document, and is deleted 48 hours after the job ends. The
+    job, with its result, is kept 7 days, or until you delete it with
+    ``persist_results=True``. ``client.documents`` is the ``PageIndexClient``
+    over your documents, the ones every other client sees with the same key.
 
     Args:
         api_key (str, optional): Your PageIndex API key. Defaults to the
             PAGEINDEX_API_KEY environment variable.
+        base_url (str, optional): The PageIndex API's address. Defaults to
+            https://api.pageindex.ai.
         client (PageIndexClient, optional): A cloud ``PageIndexClient`` to
-            work through, in place of ``api_key``.
+            work through, in place of ``api_key`` and ``base_url``.
     """
 
     def __init__(self, api_key: Optional[str] = None, *,
+                 base_url: Optional[str] = None,
                  client: Optional[PageIndexClient] = None):
-        self.documents = _cloud_client(api_key, client, "PageClassifyClient", None)
-        self._collections: dict[str, str] = {}
-
-    # Finds or makes the collection a file is kept in, as Page Extract does.
-    _collection = PageExtractClient._collection
+        self.documents = _cloud_client(api_key, client, "PageClassifyClient",
+                                       None, base_url)
 
     def classify(
         self,
         document: Union[str, os.PathLike],
-        classes: Classes,
+        types: Types,
         *,
         granularity: str = "document",
         pages: Union[str, int, tuple[int, int], None] = None,
         wait: bool = True,
         timeout: float = 1800.0,
-        collection: Optional[str] = COLLECTION,
+        persist_results: bool = False,
+        collection: Optional[str] = None,
+        folder_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """
-        Classify a PDF, or each of its pages, among ``classes``.
+        Classify a PDF, or each of its pages, among ``types``.
 
-            job = client.classify("packet.pdf", classes, granularity="page")
-            [(p["page"], p["class"]) for p in job["pages"]]
+            job = client.classify("packet.pdf", types, granularity="page")
+            [(p["page"], p["type"]) for p in job["pages"]]
 
         Args:
-            document (str): A PDF's path: the file is uploaded to
-                ``collection`` with the job, with no outline built, and
-                kept as a document from then on. Only the classification is
-                charged, once the job completes; a job that fails is not
-                charged, and leaves a file it uploaded as a failed document,
-                with its name and file but no pages, until you delete it.
-                Uploading the same file again uses the stored document. Or
-                the ``doc_id`` of an uploaded document: one still processing
-                is waited for first, and with ``wait=False`` raises
-                PageIndexAPIError (HTTP 409).
-            classes (dict | list | str): The classes, by name: {name:
+            document (str): A PDF's path: the file is sent with the job,
+                read for it alone and deleted 48 hours after it ends; it is
+                not kept as a document. Or the ``doc_id`` of an uploaded
+                document: one still processing is waited for first, and with
+                ``wait=False`` raises PageIndexAPIError (HTTP 409). Only the
+                classification is charged, once the job completes; a job
+                that fails is not charged.
+            types (dict | list | str): The types, by name: {name:
                 description} (a description may be None), a list of names,
-                or one name. 1 to 50; names and descriptions hold at most
-                8,000 characters, all told.
-            granularity (str): "document" (default): one class for the
+                one name, or a list of {"name", "description"}. 1 to 50;
+                names and descriptions hold at most 8,000 characters, all
+                told.
+            granularity (str): "document" (default): one type for the
                 document, from its first 5 pages unless ``pages`` names
-                others. "page": a class for each page, every page unless
+                others. "page": a type for each page, every page unless
                 ``pages`` names fewer.
             pages (str | int | tuple, optional): Read these pages only:
                 "3-9", (3, 9) or 3.
@@ -99,79 +112,47 @@ class PageClassifyClient:
                 goes on running). Read such a job with ``get_classify()``.
                 False returns it pending once it starts: ``wait_classify()``
                 waits for it later.
-            timeout (float): Seconds to wait, the document's upload and
-                processing included. Defaults to 30 minutes.
-            collection (str, optional): Where a file is uploaded: a
-                collection's name (any case) or ID, "Page Classify" by
-                default. A name none of your collections has makes one.
-                None stores the document outside any collection.
+            timeout (float): Seconds to wait, a document still processing
+                included. Defaults to 30 minutes.
+            persist_results (bool): Keep the job, with its result, until you
+                delete it with ``delete_classify()``, at no charge, and read
+                it any time with ``get_classify(job_id)``. False (default)
+                deletes it 7 days after it ends.
+            collection, folder_id: No longer used, with a FutureWarning:
+                they placed the document a PDF sent was kept as. To keep a
+                PDF, upload it with ``PageSearchClient.upload()`` and pass
+                its ``doc_id``; ``upload()`` takes a collection by ID, which
+                ``documents.get_collection_id(name)`` looks up.
 
         Returns:
             dict: The job: {'id', 'status', 'doc_id', 'configuration',
-            'created_at', 'updated_at'}. 'status' is "pending", "running",
-            "completed" or "failed". Completed, it also has 'class' and
-            'confidence' ("document"), or 'pages', each {'page', 'class',
-            'confidence'} ("page"); a class is None for a document or page of
-            none of the classes. And 'failed_pages' and 'usage' ({'pages',
-            'credits'}); failed, 'error_message'. Classifying costs $0.001 a
-            page read.
+            'persist_results', 'created_at', 'updated_at'}; 'doc_id' is None
+            for a PDF sent. 'status' is "pending", "running",
+            "completed" or "failed". Completed, it also has 'type' and
+            'confidence' ("document"), or 'pages', each {'page', 'type',
+            'confidence'} ("page"); a type is None for a document or page of
+            none of the types. And 'failed_pages' and 'usage' ({'pages',
+            'credits'}); failed, 'error_message'. Classifying costs $1 per
+            1,000 pages read.
         """
         api = self.documents._api
         configuration: dict[str, Any] = {
-            "classes": _classes(classes), "granularity": granularity}
+            "types": _types(types), "granularity": granularity}
         if isinstance(pages, tuple):
-            pages = f"{pages[0]}-{pages[1]}"
+            pages = "{}-{}".format(*_page_range(pages))
         if pages is not None:
             configuration["target_pages"] = str(pages)
-        document = os.fspath(document)
+        _warn_job_keeps_no_file("classify", collection, folder_id)
         deadline = time.monotonic() + timeout
-        if os.path.exists(document):
-            for last in (False, True):
-                job = self._send(document, collection, configuration)
-                if "id" in job:
-                    return self._done(job, deadline, timeout) if wait else job
-                # The file is stored already, and its document still processing.
-                try:
-                    self.documents._wait_until_ready(
-                        job["doc_id"], deadline - time.monotonic())
-                    break
-                except PageIndexAPIError as exc:
-                    # It failed or was deleted meanwhile: the file is sent again.
-                    if last or not (
-                            exc.status_code == 404
-                            or self.documents.get_document(
-                                job["doc_id"]).get("status") == "failed"):
-                        raise
-            document = job["doc_id"]
-        elif document.lower().endswith(".pdf"):
-            raise FileNotFoundError(document)
-        try:
-            job = api.create_classify(configuration, doc_id=document)
-        except PageIndexAPIError as exc:
-            if not wait or exc.status_code != 409:
-                raise
-            self.documents._wait_until_ready(document, deadline - time.monotonic())
-            job = api.create_classify(configuration, doc_id=document)
+        create = partial(api.create_classify, configuration,
+                         persist_results=persist_results)
+        job = _start_job(create, self.documents, os.fspath(document), wait, deadline)
         return self._done(job, deadline, timeout) if wait else job
-
-    def _send(self, file_path: str, collection: Optional[str],
-              configuration: dict) -> dict:
-        def send():
-            return self.documents._api.create_classify(
-                configuration, file_path=file_path,
-                collection_id=self._collection(collection))
-
-        try:
-            return send()
-        except PageIndexAPIError as exc:
-            # The collection found earlier is gone: find or make it again.
-            if exc.status_code != 404 or not self._collections.pop(collection, None):
-                raise
-            return send()
 
     def _done(self, job: dict, deadline: float, timeout: float) -> dict:
         import requests
         api = self.documents._api
+        poll_failures = 0
         while job["status"] in ("pending", "running"):
             if time.monotonic() > deadline:
                 raise PageIndexAPIError(
@@ -181,7 +162,12 @@ class PageClassifyClient:
             time.sleep(1)
             try:
                 job = api.get_classify(job["id"])
+                poll_failures = 0
             except (PageIndexAPIError, requests.RequestException) as exc:
+                poll_failures += 1
+                if poll_failures < 3 and getattr(
+                        exc, "status_code", None) not in (401, 403, 404):
+                    continue
                 raise PageIndexAPIError(
                     f"Could not read classify job {job['id']}: {exc}. It may "
                     "still be running in the cloud — read it with "
@@ -212,6 +198,20 @@ class PageClassifyClient:
     def get_classify(self, job_id: str) -> dict[str, Any]:
         """
         Get a classify job, with its result once it is completed: the dict
-        ``classify()`` returns.
+        ``classify()`` returns. A job is deleted 7 days after it ends, unless
+        it persists its results: then this raises PageIndexAPIError (HTTP
+        404).
         """
         return self.documents._api.get_classify(job_id=job_id)
+
+    def delete_classify(self, job_id: str) -> dict[str, Any]:
+        """
+        Delete a classify job that has ended, its result and a PDF sent with
+        it, before they are deleted on their own; a job that persists its
+        results goes only this way. One still pending or running raises
+        PageIndexAPIError (HTTP 409). A document it read stays.
+
+        Returns:
+            dict: {'id', 'deleted': True}.
+        """
+        return self.documents._api.delete_classify(job_id)
