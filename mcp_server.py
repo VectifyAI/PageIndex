@@ -232,7 +232,7 @@ def title_matches(title: str, terms: list[str]) -> bool:
     join to that token, such as Task Groups.
     """
     folded = [_fold_plural(tok) for tok in
-              re.findall(r"[a-z0-9]+", (title or "").lower())]
+              re.findall(r"[^\W_]+", (title or "").lower())]
     for term in terms:
         term_fold = _fold_plural(term)
         if not term_fold:

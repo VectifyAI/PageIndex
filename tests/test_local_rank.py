@@ -262,6 +262,17 @@ def test_title_matches_queue_skips_kqueue_and_handler():
     assert mcp_server.title_matches("asyncio", ["asyncio"])
 
 
+def test_title_matches_keeps_cyrillic_tokens():
+    """The ASCII-only title regex dropped every Cyrillic token."""
+    import mcp_server
+    terms = mcp_server._title_terms("кадровая ведомость")
+    assert terms == ["кадровая", "ведомость"]
+    assert mcp_server.title_matches("Кадровая ведомость", terms)
+    assert mcp_server.title_matches(
+        "Кадровая ведомость: порядок учёта", terms)
+    assert not mcp_server.title_matches("Ведомости по кадрам", terms)
+
+
 def test_list_folders_counts_follow_the_folders_dict(
         client, store_path, monkeypatch, tmp_path):
     """A stale counts key cannot add a folder or override a list length."""
@@ -1159,3 +1170,142 @@ def test_over_cap_rank_matches_a_full_parse(client, store_path, monkeypatch):
     assert [row["id"] for row in low] == [row["id"] for row in high]
     assert [row["relevance"] for row in low] == [row["relevance"] for row in high]
     assert low[0]["id"] == "pi-big"
+
+
+def test_cyrillic_query_matches_cyrillic_titles(client, store_path):
+    """The reviewer's regression: an exact Cyrillic title match returned
+    nothing because the tokenizer dropped every non-ASCII token."""
+    from pageindex import local_rank
+    seed(store_path, "pi-transfer", "Perevod-studentov.pdf",
+         description="University administration notes",
+         created_at="2026-08-01T10:00:00.123000",
+         tree=[{"title": "Перевод студентов", "node_id": "0000",
+                "start_index": 1, "end_index": 1,
+                "summary": "зачётная книжка", "nodes": []}])
+    seed(store_path, "pi-sheet", "Kadrovaia-vedomost.pdf",
+         description="Payroll records",
+         created_at="2026-08-02T10:00:00.123000",
+         tree=[{"title": "Кадровая ведомость", "node_id": "0000",
+                "start_index": 1, "end_index": 1,
+                "summary": "оклад", "nodes": []}])
+    seed(store_path, "pi-en", "Python-Manual.pdf",
+         description="The Python Library Reference",
+         created_at="2026-08-03T10:00:00.123000",
+         tree=[{"title": "Queues", "node_id": "0000",
+                "start_index": 1, "end_index": 1,
+                "summary": "queue", "nodes": []}])
+    docs = client.list_documents(limit=10)["documents"]
+    local_rank.clear_cache()
+    assert local_rank.tokenize_query("перевод студентов") == [
+        "перевод", "студентов"]
+    page, total = rank_documents(client, "перевод студентов", docs)
+    assert total == 1
+    assert page[0]["id"] == "pi-transfer"
+    page, total = rank_documents(client, "кадровая ведомость", docs)
+    assert total == 1
+    assert page[0]["id"] == "pi-sheet"
+    # English and no-match controls are unchanged.
+    page, total = rank_documents(client, "python queues", docs)
+    assert total == 1
+    assert page[0]["id"] == "pi-en"
+    assert rank_documents(client, "весёлый слон", docs) == ([], 0)
+
+
+def test_cyrillic_body_only_hit_in_oversized_book(
+        client, store_path, monkeypatch):
+    """The reviewer's second case: a Cyrillic headword that only appears
+    in an oversized book's body still ranks, from page_terms.json."""
+    from pageindex import local_rank
+    seed(store_path, "pi-ru-big", "Encyclopedia-Tom.pdf",
+         description="A large reference",
+         created_at="2026-08-01T10:00:00.123000",
+         tree=[{"title": "Содержание", "node_id": "0000",
+                "start_index": 1, "end_index": 1,
+                "summary": "разделы", "nodes": []}],
+         pages=[{"page_index": 7,
+                 "markdown": "кадровая ведомость учёта "
+                 + ("alpha " * 80)}])
+    seed(store_path, "pi-en", "Design.pdf",
+         description="A recent design book",
+         created_at="2026-12-01T10:00:00.123000",
+         tree=[{"title": "Layout", "node_id": "0000",
+                "start_index": 1, "end_index": 1,
+                "summary": "grids", "nodes": []}],
+         pages=[{"page_index": 1, "markdown": "typography and color"}])
+    big_pages = Path(store_path) / "docs" / "pi-ru-big" / "pages.json"
+    small_pages = Path(store_path) / "docs" / "pi-en" / "pages.json"
+    assert small_pages.stat().st_size < big_pages.stat().st_size
+    monkeypatch.setattr(local_rank, "_PAGE_JSON_MAX_BYTES",
+                        small_pages.stat().st_size)
+
+    def fail_get_pages(doc_id):
+        raise AssertionError(f"pages.json should not be parsed for {doc_id}")
+
+    monkeypatch.setattr(client._api._store, "get_pages", fail_get_pages)
+    docs = client.list_documents(limit=10)["documents"]
+    local_rank.clear_cache()
+    ranked, total = rank_documents(client, "кадровая ведомость", docs)
+    assert [row["id"] for row in ranked] == ["pi-ru-big"]
+    assert total == 1
+    sidecar = json.loads(
+        big_pages.with_name("page_terms.json").read_text(encoding="utf-8"))
+    assert sidecar["version"] == local_rank._PAGE_TERMS_VERSION
+    assert "кадровая" in sidecar["terms"]
+    assert "ведомость" in sidecar["terms"]
+
+
+def test_stale_sidecar_from_ascii_tokenizer_is_rebuilt(client, store_path):
+    """A sidecar cached by the old ASCII tokenizer must not be reused.
+
+    The reviewer's cached-metadata case: hits stayed missing after the
+    tokenizer change until the sidecar version was bumped, because the
+    stale term maps held no Cyrillic terms.
+    """
+    from pageindex import local_rank
+    seed(store_path, "pi-ru", "Spisok-studentov.pdf",
+         description="Student records",
+         tree=[{"title": "Список студентов", "node_id": "0000",
+                "start_index": 1, "end_index": 1,
+                "summary": "группа", "nodes": []}],
+         pages=[{"page_index": 1, "markdown": "список студентов"}])
+    store = DocStore(store_path)
+    sidecar_path = store._docs / "pi-ru" / "tokens.json"
+    # Shape an ASCII-tokenizer cache: the maps are empty because the old
+    # pattern dropped every Cyrillic word, and the raw fields kept text.
+    sidecar_path.write_text(json.dumps({
+        "version": local_rank._SIDECAR_VERSION - 1,
+        "src_stamp": 0.0,
+        "fields": {"name": {}, "description": {}, "titles": {},
+                   "titles_deep": {}, "summaries": {}},
+        "raw_name": "spisok-studentov.pdf",
+        "raw_blob": "spisok-studentov.pdf student records "
+                    "список студентов",
+        "raw_titles": ["список студентов"],
+        "page_count": 1,
+    }), encoding="utf-8")
+    docs = client.list_documents(limit=10)["documents"]
+    local_rank.clear_cache()
+    page, total = rank_documents(client, "список студентов", docs)
+    assert total == 1
+    assert page[0]["id"] == "pi-ru"
+    data = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    assert data["version"] == local_rank._SIDECAR_VERSION
+    assert "список" in data["fields"]["titles"]
+    assert "студентов" in data["fields"]["titles"]
+
+
+def test_mcp_search_hits_cyrillic(client, store_path, monkeypatch):
+    """The MCP search path keeps Cyrillic titles end to end."""
+    seed(store_path, "pi-ru", "Kadrovaia-vedomost.pdf",
+         description="Payroll records",
+         tree=[{"title": "Кадровая ведомость", "node_id": "0000",
+                "start_index": 1, "end_index": 1,
+                "summary": "оклад", "nodes": []}],
+         pages=[{"page_index": 1, "markdown": "ведомость оклад учёта"}])
+    import mcp_server
+    monkeypatch.setattr(mcp_server, "_client", client)
+    hits = mcp_server.search_hits("кадровая ведомость", folder="all")
+    assert "error" not in hits
+    assert hits["results"][0]["id"] == "pi-ru"
+    titles = [row["title"] for row in hits["results"][0]["sections"]]
+    assert "Кадровая ведомость" in titles

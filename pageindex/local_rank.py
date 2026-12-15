@@ -37,7 +37,9 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-_TOKEN = re.compile(r"[a-z0-9]+")
+# Unicode word characters minus underscore: keeps Cyrillic and accented
+# Latin in tokens. CJK has no spaces, so a CJK run stays one token.
+_TOKEN = re.compile(r"[^\W_]+")
 _CAMEL = re.compile(r"([a-z])([A-Z])")
 # A whole camelCase word, so a query can keep ``TaskGroup`` intact.
 _CAMEL_WORD = re.compile(r"[A-Za-z0-9]*[a-z][A-Z][A-Za-z0-9]*")
@@ -67,7 +69,9 @@ _PAGE_RESTAGE = 8
 # Above this size, do not json.loads pages.json. A page_terms.json count
 # map is built once and reused. The cap itself stays put.
 _PAGE_JSON_MAX_BYTES = 1_500_000
-_PAGE_TERMS_VERSION = 1
+# 2: Unicode tokenizer. Version-1 maps were built by the ASCII-only
+# pattern and hold no non-Latin terms, so they must not be reused.
+_PAGE_TERMS_VERSION = 2
 _K1 = 1.4
 _B = 0.75
 # A headword that matches no title is a body-only hit. The usual length
@@ -77,7 +81,9 @@ _BODY_ONLY_B = 0.0
 # Sidecar format version. Bump when the tokens.json shape changes so a
 # stale sidecar is rebuilt rather than misread.
 # 2: shallow vs deep titles, prefix_summary in the summary bag, raw_titles.
-_SIDECAR_VERSION = 2
+# 3: Unicode tokenizer. Version-2 maps were built by the ASCII-only
+# pattern and hold no non-Latin terms, so they must not be reused.
+_SIDECAR_VERSION = 3
 # Cap matched_pages per hit so a broad query does not hand the agent a
 # 150-page range; the top 5-8 highest-scoring pages are the useful hint.
 _MATCHED_PAGES_CAP = 8
@@ -107,7 +113,8 @@ def _fold_plural(token: str) -> str:
 
 
 def tokenize(text: str) -> list[str]:
-    """Lowercased alphanumerics, camelCase split, stopwords dropped."""
+    """Lowercased word tokens of any script, camelCase split, stopwords
+    dropped."""
     if not text:
         return []
     spaced = _CAMEL.sub(r"\1 \2", str(text))
