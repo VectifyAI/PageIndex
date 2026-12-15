@@ -243,3 +243,62 @@ def test_a_spawned_worker_inherits_the_no_fetch_default_as_the_sdks():
                                             if chosen else {})},
                              capture_output=True, text=True, check=True)
         assert out.stdout.split() == expected, chosen
+
+
+def test_get_page_tokens_pymupdf_handles_pathlike_closes_doc_and_validates(
+    tmp_path, monkeypatch
+):
+    from io import BytesIO
+    from types import SimpleNamespace
+    from pageindex.utils import get_page_tokens
+
+    closed = []
+    opened = []
+
+    class FakePage:
+        def __init__(self, text):
+            self._text = text
+
+        def get_text(self):
+            return self._text
+
+    class FakeDoc:
+        def __init__(self, pages):
+            self._pages = pages
+
+        def __iter__(self):
+            return iter(self._pages)
+
+        def close(self):
+            closed.append(True)
+
+    def fake_open(*args, **kwargs):
+        opened.append((args, kwargs))
+        return FakeDoc([FakePage("hello world")])
+
+    monkeypatch.setitem(sys.modules, "pymupdf", SimpleNamespace(open=fake_open))
+
+    pdf_file = tmp_path / "doc.pdf"
+    pdf_file.write_bytes(b"%PDF-1.4")
+    tokens = get_page_tokens(pdf_file, pdf_parser="PyMuPDF")
+    assert len(tokens) == 1 and tokens[0][0] == "hello world"
+    assert opened[-1] == ((str(pdf_file),), {})
+    assert len(closed) == 1
+
+    stream = BytesIO(b"%PDF-1.4")
+    tokens = get_page_tokens(stream, pdf_parser="PyMuPDF")
+    assert len(tokens) == 1 and tokens[0][0] == "hello world"
+    assert opened[-1] == ((), {"stream": stream, "filetype": "pdf"})
+    assert len(closed) == 2
+
+    with pytest.raises(FileNotFoundError):
+        get_page_tokens(tmp_path / "missing.pdf", pdf_parser="PyMuPDF")
+
+    txt_file = tmp_path / "notes.txt"
+    txt_file.write_text("hi", encoding="utf-8")
+    with pytest.raises(ValueError, match="\\.pdf"):
+        get_page_tokens(txt_file, pdf_parser="PyMuPDF")
+
+    with pytest.raises(TypeError):
+        get_page_tokens(123, pdf_parser="PyMuPDF")
+
