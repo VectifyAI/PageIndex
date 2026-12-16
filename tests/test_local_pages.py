@@ -129,6 +129,21 @@ def test_get_page_content_attaches_picture_pages(submit, monkeypatch):
     assert "could not be attached" in result["next_steps"]["options"][0]
 
 
+def test_only_the_pages_that_are_pictures_are_stored_drawn(submit, tmp_path):
+    pytest.importorskip("pagedb")
+
+    def stored():
+        files = (tmp_path / "store" / "pagedb").rglob("*")
+        return [path for path in files if path.suffix in (".png", ".jpeg", ".jpg")]
+    client, doc_id = submit([TEXT, "A chart", TEXT])
+    picture, = stored()
+    _, pictures, _ = _invoke(client, "view_pages", doc_name="report.pdf", pages="1-3")
+    assert base64.b64decode(pictures[3]["data"]) == picture.read_bytes()
+    assert stored() == [picture]
+    client.delete_document(doc_id)
+    assert not stored()
+
+
 def test_view_pages(submit):
     pytest.importorskip("pagedb")
     client, _ = submit([TEXT, "A chart"])

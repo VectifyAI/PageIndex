@@ -8,6 +8,9 @@ from pathlib import Path
 from .errors import PageIndexAPIError
 
 _COLLECTION = "documents"
+# The cloud's sizes: a page as its chat sees it, and the most it draws a part at.
+_PAGE_SIDE = 1320
+LARGE = {"dpi": 400, "max_side": 1568}
 
 
 def installed() -> bool:
@@ -31,9 +34,11 @@ class LocalPages:
         return pagedb.PageDB(self._root).create_collection(_COLLECTION, exist_ok=True)
 
     def add(self, doc_id: str, file_path: str, page_count: int) -> None:
+        """Keeps the PDF, and the picture of each page that reads as one."""
         pages = self._collection()
-        found = pages.add_document(file_path, id=doc_id, path=f"{doc_id}.pdf",
-                                   prerender="none").page_count
+        pages.configure(max_side=_PAGE_SIDE)
+        found = pages.add_document(file_path, id=doc_id,
+                                   path=f"{doc_id}.pdf").page_count
         if found != page_count:
             pages.delete_document(doc_id)
             raise PageIndexAPIError(

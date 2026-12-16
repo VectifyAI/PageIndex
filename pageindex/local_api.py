@@ -429,7 +429,8 @@ class LocalAPI:
         import pagedb
         try:
             return document.get_page(page).render(
-                region=None if box is None else tuple(box), format="jpeg").data
+                region=None if box is None else tuple(box), format="jpeg",
+                **local_pages.LARGE).data
         except (pagedb.PageDBError, TypeError, ValueError) as e:
             raise PageIndexAPIError(f"{prefix}: {e}") from e
 

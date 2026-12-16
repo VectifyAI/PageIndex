@@ -236,7 +236,7 @@ doc_id = client.submit_document("report.pdf")["doc_id"]
 
 Local mode works with text-based PDFs. For scanned files, use [PageIndex Cloud](#pageindex-cloud).
 
-**Charts, tables and figures:** install `pip install -U "pageindex[pagedb]"` before you index, and the chat model can look at the pages themselves, not only their text. A copy of each PDF is kept with its index, and the pages are drawn on your machine. The chat model must accept images.
+**Charts, tables and figures:** install `pip install -U "pageindex[pagedb]"` before you index, and the chat model can look at the pages themselves, not only their text. A copy of each PDF is kept with its index, along with pictures of its chart pages, all on your machine. The chat model must accept images.
 
 <details>
 <summary>Read and manage your documents:</summary>

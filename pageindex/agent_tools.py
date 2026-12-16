@@ -1219,13 +1219,14 @@ _PICTURE_NOT_SEEN_NOTE = (
 
 def _draw(document, doc_name: str, page: int, box=None) -> list:
     """A label and the picture of a page or, with ``box``, of that part."""
+    row = document.get_page(page)
     if box is None:
         part = ""
-        # the cloud's size: a US Letter page at 120 dpi
-        picture = document.get_page(page).render(max_side=1320)
+        # As on the cloud, only the pages that read as pictures are stored.
+        picture = row.image if row.read_as == "image" else row.render()
     else:
         part = ", x0 {:g}, y0 {:g}, x1 {:g}, y1 {:g}".format(*box)
-        picture = document.get_page(page).render(region=box)
+        picture = row.render(region=box, **local_pages.LARGE)
     return [{"type": "text", "text": f"Page {page} of {doc_name}{part}:"},
             {"type": "image", "mimeType": picture.media_type,
              "data": base64.b64encode(picture.data).decode("ascii")}]
