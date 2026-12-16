@@ -23,6 +23,7 @@ from pageindex import (PageClassifyClient, PageExtractClient, PageIndexAPIError,
                        PageSplitClient)
 
 page_index_module = importlib.import_module("pageindex.page_index_classic")
+pytestmark = pytest.mark.usefixtures("without_pagedb")
 
 
 STRUCTURE = [

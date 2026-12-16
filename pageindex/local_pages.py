@@ -26,28 +26,26 @@ class LocalPages:
     def __init__(self, storage_path: str):
         self._root = Path(storage_path).expanduser() / "pagedb"
 
-    def _exists(self) -> bool:
-        return (self._root / _COLLECTION).is_dir()
-
     def _collection(self):
         import pagedb
         return pagedb.PageDB(self._root).create_collection(_COLLECTION, exist_ok=True)
 
-    def add(self, doc_id: str, file_path: str, page_count: int) -> None:
-        """Keeps the PDF, and the picture of each page that reads as one."""
+    def add(self, doc_id: str, file_path: str, page_count: int) -> "list[str | None]":
+        """Keeps the PDF, and the picture of each page that reads as one.
+        Returns the pages' texts as the cloud has them: tables are Markdown."""
         pages = self._collection()
         pages.configure(max_side=_PAGE_SIDE)
-        found = pages.add_document(file_path, id=doc_id,
-                                   path=f"{doc_id}.pdf").page_count
-        if found != page_count:
+        document = pages.add_document(file_path, id=doc_id, path=f"{doc_id}.pdf")
+        if document.page_count != page_count:
             pages.delete_document(doc_id)
-            raise PageIndexAPIError(
-                f"PageDB reads {found} pages where the index has {page_count}")
+            raise PageIndexAPIError(f"PageDB reads {document.page_count} pages "
+                                    f"where the index has {page_count}")
+        return [page.text for page in document]
 
     def get(self, doc_id: str):
         """The document in PageDB, or None when its pages have no pictures:
         pagedb is not installed, or was not when the document was submitted."""
-        if not (installed() and self._exists()):
+        if not (installed() and (self._root / _COLLECTION).is_dir()):
             return None
         import pagedb
         try:
@@ -56,11 +54,9 @@ class LocalPages:
             return None
 
     def delete(self, doc_id: str) -> None:
-        if not self._exists():
-            return
         if not installed():
             raise PageIndexAPIError(
-                f"Failed to delete document: its PDF may be in {self._root}, "
+                f"Failed to delete document: its PDF is in {self._root}, "
                 'which only pagedb can open. pip install "pageindex[pagedb]" '
                 "and delete it again.")
         self._collection().delete_document(doc_id)

@@ -196,32 +196,39 @@ class LocalAPI:
         self._check_page_bounds(structure, len(page_texts))
 
         doc_id = "pi-" + uuid.uuid4().hex
-        pages = [{"page_index": i + 1, "markdown": text}
-                 for i, text in enumerate(page_texts)]
-        from .utils import remove_fields
-        # Check-then-write under the store lock; the early pre-check above
-        # is advisory only.
-        with self._store.lock():
-            meta = {
-                "id": doc_id,
-                "name": self._unique_doc_name(doc_name),
-                "description": description,
-                "status": "completed",
-                "createdAt": _now_iso(),
-                "pageNum": len(page_texts),
-                "folderId": None,
-                "metadata": metadata,
-                "mode": mode,
-            }
-            self._store.save_document(
-                doc_id, meta, remove_fields(structure, fields=["text"]), pages)
+        kept: list = []
         if local_pages.installed():
             try:
-                self.pages.add(doc_id, file_path, len(page_texts))
+                kept = self.pages.add(doc_id, file_path, len(page_texts))
             except Exception as e:
                 # The index is paid for and complete without them.
-                warnings.warn(f"{meta['name']} is indexed, but its pages have "
-                              f"no pictures: {e}", stacklevel=3)
+                warnings.warn(f"{doc_name} is indexed without page pictures: {e}",
+                              stacklevel=3)
+        pages = [{"page_index": i + 1, "markdown": (kept and kept[i]) or text}
+                 for i, text in enumerate(page_texts)]
+        from .utils import remove_fields
+        try:
+            # Check-then-write under the store lock; the early pre-check above
+            # is advisory only.
+            with self._store.lock():
+                meta = {
+                    "id": doc_id,
+                    "name": self._unique_doc_name(doc_name),
+                    "description": description,
+                    "status": "completed",
+                    "createdAt": _now_iso(),
+                    "pageNum": len(page_texts),
+                    "folderId": None,
+                    "metadata": metadata,
+                    "mode": mode,
+                    "pagedb": bool(kept),
+                }
+                self._store.save_document(
+                    doc_id, meta, remove_fields(structure, fields=["text"]), pages)
+        except BaseException:
+            if kept:
+                self.pages.delete(doc_id)
+            raise
         return {"doc_id": doc_id, "name": meta["name"], "usage": usage}
 
     def _unique_doc_name(self, name: str) -> str:
@@ -435,7 +442,7 @@ class LocalAPI:
             raise PageIndexAPIError(f"{prefix}: {e}") from e
 
     def delete_document(self, doc_id: str) -> dict[str, Any]:
-        if self._store.get_meta(doc_id) is not None:
+        if (self._store.get_meta(doc_id) or {}).get("pagedb"):
             self.pages.delete(doc_id)
         if not self._store.delete_document(doc_id):
             raise PageIndexAPIError(

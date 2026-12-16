@@ -29,11 +29,6 @@ def _invoke(client, name, **arguments):
 
 
 @pytest.fixture
-def without_pagedb(monkeypatch):
-    monkeypatch.setattr(local_pages, "installed", lambda: False)
-
-
-@pytest.fixture
 def submit(tmp_path, monkeypatch):
     """Submits a PDF of ``pages`` (see build_pdf) and gives (client, doc_id)."""
     _indexed(monkeypatch)
@@ -72,6 +67,8 @@ def test_a_pdf_kept_by_pagedb_is_not_left_behind(submit, monkeypatch, tmp_path):
         patch.setattr(local_pages, "installed", lambda: False)
         with pytest.raises(PageIndexAPIError, match="only pagedb can open"):
             client.delete_document(doc_id)
+        # a document that pagedb holds nothing of does not need it
+        client.delete_document(submit([TEXT])[1])
     assert client.get_document(doc_id)["id"] == doc_id
     client.delete_document(doc_id)
     assert not list((tmp_path / "store" / "pagedb").rglob("*.pdf"))
@@ -97,7 +94,7 @@ def test_a_document_pagedb_cannot_take_is_indexed(submit, monkeypatch):
     def refuse(self, *args):
         raise OSError("disk full")
     monkeypatch.setattr(local_pages.LocalPages, "add", refuse)
-    with pytest.warns(UserWarning, match="report.pdf is indexed, but .* disk full"):
+    with pytest.warns(UserWarning, match="report.pdf is indexed without .* disk full"):
         client, doc_id = submit([TEXT])
     assert client.get_document(doc_id)["status"] == "completed"
     result, pictures, is_error = _invoke(
@@ -127,6 +124,30 @@ def test_get_page_content_attaches_picture_pages(submit, monkeypatch):
     assert not is_error and not pictures
     assert result["picture_pages"] == "2" and "attached_picture_pages" not in result
     assert "could not be attached" in result["next_steps"]["options"][0]
+
+
+def test_pages_have_the_text_pagedb_reads(submit, monkeypatch):
+    pytest.importorskip("pagedb")
+    add = local_pages.LocalPages.add
+
+    def two_texts(*args):
+        assert len(add(*args)) == 2
+        return ["|a|b|", None]
+    monkeypatch.setattr(local_pages.LocalPages, "add", two_texts)
+    client, doc_id = submit([TEXT, "A chart"])
+    first, second = client.get_page_content(doc_id, "1-2")
+    assert first["text"] == "|a|b|" and second["text"] == "A chart"
+
+
+def test_a_submission_that_fails_to_save_keeps_no_pdf(submit, monkeypatch, tmp_path):
+    pytest.importorskip("pagedb")
+
+    def fail(*args):
+        raise OSError("disk full")
+    monkeypatch.setattr("pageindex.local_store.DocStore.save_document", fail)
+    with pytest.raises(OSError, match="disk full"):
+        submit([TEXT])
+    assert not list((tmp_path / "store" / "pagedb").rglob("*.pdf"))
 
 
 def test_only_the_pages_that_are_pictures_are_stored_drawn(submit, tmp_path):
