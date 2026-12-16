@@ -1,0 +1,22 @@
+{
+  "name": "pageindex",
+  "version": "1.0.0",
+  "description": "Index PDFs as hierarchical tree structures with PageIndex and answer questions about them with reasoning-based, cited retrieval, locally or on PageIndex Cloud.",
+  "author": {
+    "name": "VectifyAI",
+    "url": "https://github.com/VectifyAI"
+  },
+  "homepage": "https://pageindex.ai",
+  "repository": "https://github.com/VectifyAI/PageIndex",
+  "license": "MIT",
+  "keywords": [
+    "pageindex",
+    "rag",
+    "vectorless",
+    "document-qa",
+    "pdf",
+    "tree-index",
+    "retrieval",
+    "agent-skills"
+  ]
+}

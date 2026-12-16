@@ -510,6 +510,25 @@ options = ClaudeAgentOptions(**client.claude_agent_config(model="claude-opus-5-5
 </details>
 
 
+# Agent Skills
+
+This repository ships an agent-agnostic skills marketplace at [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json). The `pageindex` plugin lives under [`plugins/pageindex/`](plugins/pageindex/) and bundles three skills for coding agents: `pageindex-indexing`, `pageindex-document-qa` and `pageindex-agent-tools`.
+
+```bash
+# Any agent that reads .agents marketplaces: point it at this repo and install pageindex
+
+# Codex
+codex plugin marketplace add VectifyAI/PageIndex
+codex plugin add pageindex@pageindex
+
+# Claude Code
+claude plugin marketplace add VectifyAI/PageIndex
+claude plugin install pageindex@pageindex
+```
+
+Agents without a plugin system can read the skill files directly from [`plugins/pageindex/skills/`](plugins/pageindex/skills/).
+
+
 # Benchmarks
 
 ### Local indexing cost and time

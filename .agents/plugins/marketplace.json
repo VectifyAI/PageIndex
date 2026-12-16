@@ -1,0 +1,20 @@
+{
+  "name": "pageindex",
+  "interface": {
+    "displayName": "PageIndex"
+  },
+  "plugins": [
+    {
+      "name": "pageindex",
+      "source": {
+        "source": "local",
+        "path": "./plugins/pageindex"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

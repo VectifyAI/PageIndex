@@ -1,0 +1,42 @@
+{
+  "name": "pageindex",
+  "version": "1.0.0",
+  "description": "Index PDFs as hierarchical tree structures with PageIndex and answer questions about them with reasoning-based, cited retrieval, locally or on PageIndex Cloud.",
+  "author": {
+    "name": "VectifyAI",
+    "url": "https://github.com/VectifyAI"
+  },
+  "homepage": "https://pageindex.ai",
+  "repository": "https://github.com/VectifyAI/PageIndex",
+  "license": "MIT",
+  "keywords": [
+    "pageindex",
+    "rag",
+    "vectorless",
+    "document-qa",
+    "pdf",
+    "tree-index",
+    "retrieval",
+    "agent-skills"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "PageIndex",
+    "shortDescription": "Vectorless, reasoning-based RAG over long documents",
+    "longDescription": "PageIndex turns a PDF into a hierarchical tree index and lets an LLM reason its way through the tree, with no vector database or chunking. This plugin gives coding agents guidance grounded in the PageIndex Python SDK in this repository: building tree indexes with PageIndexClient or the run_pageindex.py command line (Flash and standard modes, Markdown input), asking questions with chat() and resolving page citations, and handing PageIndex's agent tools to the OpenAI Agents SDK, the Anthropic SDK or the Claude Agent SDK. The cloud-only Page Search, Page Extract, Page Classify, Page Split and Page Outline clients are covered too.",
+    "developerName": "VectifyAI",
+    "category": "Productivity",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://pageindex.ai",
+    "supportURL": "https://github.com/VectifyAI/PageIndex/issues",
+    "logo": "./.claude-plugin/icon.png",
+    "defaultPrompt": [
+      "Index report.pdf locally with PageIndex and show me its tree structure.",
+      "Answer a question about my indexed PDF with PageIndex and cite the pages.",
+      "Give my OpenAI Agents SDK agent PageIndex's tools for my indexed documents."
+    ]
+  }
+}
