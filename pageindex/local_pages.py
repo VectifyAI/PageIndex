@@ -1,0 +1,61 @@
+"""Pictures of local documents' pages, drawn from the PDFs kept in a PageDB
+folder beside the document store: ``pip install "pageindex[pagedb]"``."""
+from __future__ import annotations
+
+from importlib.util import find_spec
+from pathlib import Path
+
+from .errors import PageIndexAPIError
+
+_COLLECTION = "documents"
+
+
+def installed() -> bool:
+    spec = find_spec("pagedb")
+    # A folder of that name, as under storage_path=".", imports with no origin.
+    return spec is not None and spec.origin is not None
+
+
+class LocalPages:
+    """Opens the folder for each call, which takes under a millisecond, so a
+    client stays picklable and safe to fork."""
+
+    def __init__(self, storage_path: str):
+        self._root = Path(storage_path).expanduser() / "pagedb"
+
+    def _exists(self) -> bool:
+        return (self._root / _COLLECTION).is_dir()
+
+    def _collection(self):
+        import pagedb
+        return pagedb.PageDB(self._root).create_collection(_COLLECTION, exist_ok=True)
+
+    def add(self, doc_id: str, file_path: str, page_count: int) -> None:
+        pages = self._collection()
+        found = pages.add_document(file_path, id=doc_id, path=f"{doc_id}.pdf",
+                                   prerender="none").page_count
+        if found != page_count:
+            pages.delete_document(doc_id)
+            raise PageIndexAPIError(
+                f"PageDB reads {found} pages where the index has {page_count}")
+
+    def get(self, doc_id: str):
+        """The document in PageDB, or None when its pages have no pictures:
+        pagedb is not installed, or was not when the document was submitted."""
+        if not (installed() and self._exists()):
+            return None
+        import pagedb
+        try:
+            return self._collection().get_document(doc_id)
+        except pagedb.NotFoundError:
+            return None
+
+    def delete(self, doc_id: str) -> None:
+        if not self._exists():
+            return
+        if not installed():
+            raise PageIndexAPIError(
+                f"Failed to delete document: its PDF may be in {self._root}, "
+                'which only pagedb can open. pip install "pageindex[pagedb]" '
+                "and delete it again.")
+        self._collection().delete_document(doc_id)

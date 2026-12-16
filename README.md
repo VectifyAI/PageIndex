@@ -153,7 +153,7 @@ AMD’s total net revenue was **$34.639 billion in fiscal 2025**, up **$8.854 bi
 | Indexing | On your machine | Managed by PageIndex |
 | Storage | Local directory | Cloud storage |
 | Citations | Page-level | Page, with a box around the evidence |
-| Multimodal understanding | — | ✓ |
+| Multimodal understanding | Charts, tables and figures, with `pageindex[pagedb]` | ✓ |
 | [Collections & metadata](https://pageindex.ai/docs/documents/collections) | — | ✓ |
 | [Folders](https://pageindex.ai/docs/documents/folders) | — | ✓ |
 | [MCP server](https://pageindex.ai/docs/sdk/agents#connect-over-mcp) | — | ✓ |
@@ -234,7 +234,9 @@ doc_id = client.submit_document("report.pdf")["doc_id"]
 
 `submit_document` builds the tree on your machine: the structure comes from the PDF's own layout, without an LLM, and the index model only writes node summaries and refines the tree.
 
-Local mode works with text-based PDFs. For scanned files and image understanding, use [PageIndex Cloud](#pageindex-cloud).
+Local mode works with text-based PDFs. For scanned files, use [PageIndex Cloud](#pageindex-cloud).
+
+**Charts, tables and figures:** install `pip install -U "pageindex[pagedb]"` before you index, and the chat model can look at the pages themselves, not only their text. A copy of each PDF is kept with its index, and the pages are drawn on your machine. The chat model must accept images.
 
 <details>
 <summary>Read and manage your documents:</summary>
@@ -245,6 +247,7 @@ Read what you indexed:
 ```python
 tree = client.get_document_structure(doc_id)    # titles, page ranges, summaries; no text
 pages = client.get_page_content(doc_id, "5-7")  # the text of pages 5 to 7
+image = client.page_image(doc_id, 5)            # page 5 as a JPEG; needs pageindex[pagedb]
 docs = client.list_documents()                  # every indexed document
 ```
 

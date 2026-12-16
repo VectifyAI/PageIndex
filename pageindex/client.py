@@ -1119,8 +1119,8 @@ class PageIndexClient:
 
     def page_image_url(self, doc_id: str, page: int) -> str:
         """
-        A short-lived URL to one page, rendered as a JPEG. Cloud-only:
-        local mode renders no page images.
+        A short-lived URL to one page, rendered as a JPEG. Cloud-only: a
+        local page has no URL, and ``page_image()`` gives its bytes.
 
         Args:
             doc_id (str): Document ID.
@@ -1131,8 +1131,8 @@ class PageIndexClient:
             or pass it to a vision model that takes image URLs.
         """
         return self._require_cloud(
-            "page_image_url is cloud-only — local mode has no page-image "
-            "rendering. Create the client with an api_key to get page images."
+            "page_image_url is cloud-only: a local page has no URL. "
+            "page_image() gives its bytes."
         ).page_image_url(doc_id=doc_id, page=page)
 
     def get_page_image(self, doc_id: str, page: int) -> str:
@@ -1148,8 +1148,8 @@ class PageIndexClient:
         """
         One page as JPEG bytes: the image itself, where ``page_image_url()``
         gives a link to it. With ``box``, only that part of the page, drawn
-        sharper, to read small print. Cloud-only: local mode renders no page
-        images.
+        sharper, to read small print. In local mode this takes
+        ``pip install "pageindex[pagedb]"`` before the document is submitted.
 
             crop = client.page_image(doc_id, 12, box=(0.1, 0.4, 0.9, 0.7))
 
@@ -1158,16 +1158,13 @@ class PageIndexClient:
             page (int): 1-based page number.
             box (sequence of 4 floats, optional): (x0, y0, x1, y1) as
                 fractions of the page's width and height from its top left,
-                each from 0 to 1, with x0 < x1 and y0 < y1. A box the cloud
-                cannot read raises PageIndexAPIError (HTTP 422).
+                each from 0 to 1, with x0 < x1 and y0 < y1. Any other box
+                raises PageIndexAPIError (HTTP 422 on the cloud).
 
         Returns:
             bytes: The JPEG.
         """
-        return self._require_cloud(
-            "page_image is cloud-only — local mode has no page-image "
-            "rendering. Create the client with an api_key to get page images."
-        ).page_image(doc_id=doc_id, page=page, box=box)
+        return self._api.page_image(doc_id=doc_id, page=page, box=box)
 
     def get_document_image(self, doc_id: str, img_id: str) -> str:
         """

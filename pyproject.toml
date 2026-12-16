@@ -49,12 +49,14 @@ claude-agent-sdk = { version = ">=0.2.166", optional = true }
 # Pre-0.122 lacks the Bedrock/Vertex tool runner; pre-0.108 executes a
 # refusal turn's tool_use blocks.
 anthropic = { version = ">=0.122.0", optional = true }
+pagedb = { version = ">=0.1.0a2", optional = true }
 
 [tool.poetry.extras]
 claude = ["claude-agent-sdk"]
 # Empty on purpose: keeps pip install "pageindex[openai]" valid.
 openai = []
 anthropic = ["anthropic"]
+pagedb = ["pagedb"]
 
 [tool.poetry.group.dev.dependencies]
 pytest = ">=7.0"

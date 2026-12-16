@@ -7,9 +7,11 @@ import multiprocessing
 import os
 import re
 import uuid
+import warnings
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Sequence
 
+from . import local_pages
 from .errors import PageIndexAPIError
 from .local_store import DocStore
 from .naming import sanitize_filename, truncate_filename
@@ -46,6 +48,7 @@ class LocalAPI:
                  optimize: str = "full",
                  summary_reasoning_effort: str | None = None):
         self._store = DocStore(storage_path)
+        self.pages = local_pages.LocalPages(storage_path)
         self._model = model
         self._summary_model = summary_model
         self._index_backend = index_backend
@@ -162,7 +165,8 @@ class LocalAPI:
             ) from e
         if not any(text.strip() for text in page_texts):
             raise PageIndexAPIError(
-                "Failed to submit document: PDF has no content. All pages are blank."
+                "Failed to submit document: the PDF has no text. All pages are "
+                "blank or scans, and scans need PageIndex Cloud."
             )
         self._unique_doc_name(doc_name)
 
@@ -211,6 +215,13 @@ class LocalAPI:
             }
             self._store.save_document(
                 doc_id, meta, remove_fields(structure, fields=["text"]), pages)
+        if local_pages.installed():
+            try:
+                self.pages.add(doc_id, file_path, len(page_texts))
+            except Exception as e:
+                # The index is paid for and complete without them.
+                warnings.warn(f"{meta['name']} is indexed, but its pages have "
+                              f"no pictures: {e}", stacklevel=3)
         return {"doc_id": doc_id, "name": meta["name"], "usage": usage}
 
     def _unique_doc_name(self, name: str) -> str:
@@ -406,7 +417,25 @@ class LocalAPI:
                 ("id", "name", "description", "status", "createdAt", "pageNum",
                  "folderId", "metadata")}
 
+    def page_image(self, doc_id: str, page: int,
+                   box: Sequence[float] | None = None) -> bytes:
+        prefix = "Failed to get page image"
+        self._require_doc(doc_id, prefix)
+        document = self.pages.get(doc_id)
+        if document is None:
+            raise PageIndexAPIError(
+                f"{prefix}: this document has no page pictures. "
+                'pip install "pageindex[pagedb]" and submit it again.')
+        import pagedb
+        try:
+            return document.get_page(page).render(
+                region=None if box is None else tuple(box), format="jpeg").data
+        except (pagedb.PageDBError, TypeError, ValueError) as e:
+            raise PageIndexAPIError(f"{prefix}: {e}") from e
+
     def delete_document(self, doc_id: str) -> dict[str, Any]:
+        if self._store.get_meta(doc_id) is not None:
+            self.pages.delete(doc_id)
         if not self._store.delete_document(doc_id):
             raise PageIndexAPIError(
                 "Failed to delete document: Document not found.", status_code=404)
