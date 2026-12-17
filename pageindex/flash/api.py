@@ -155,13 +155,15 @@ def _add_intros(structure: list[dict], lines: list[list[str]]) -> None:
 
 
 def _add_preface(structure: list[dict], lines: list[list[str]]) -> None:
-    """The pages before a hierarchy that starts late become a Preface node, as in
-    standard mode. It runs onto the first section's page unless that heading opens it."""
+    """The pages before a hierarchy that starts late become a front-matter node.
+    It runs onto the first section's page unless that heading opens it."""
     from ..tree_optimize import heading_at_page_start
     first = structure[0]
     opens = first["start_index"] <= len(lines) and heading_at_page_start(
         lines, first["start_index"], first["title"])
-    structure.insert(0, {"title": "Preface", "start_index": 1,
+    title = ("Front matter"
+             if first["title"].strip().casefold() == "preface" else "Preface")
+    structure.insert(0, {"title": title, "start_index": 1,
                          "end_index": first["start_index"] - (1 if opens else 0)})
 
 
