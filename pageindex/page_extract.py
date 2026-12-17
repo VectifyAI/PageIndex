@@ -75,8 +75,9 @@ class PageExtractClient:
             schema (dict | type): A JSON Schema whose top is an object or an
                 array, or a Pydantic model class.
             model (str, optional): The version of Page Extract that runs the
-                job: "page-extract-2" (default), the most accurate, which has
-                no tiers, or "page-extract-1", which has.
+                job: "page-extract-2" (default), for most documents;
+                "page-extract-2-pro", stronger, for the hardest documents, at
+                a higher price; or "page-extract-1", which has tiers.
             tier (str, optional): page-extract-1's tier: "standard" (its
                 default, $0.03 a page), "pro" ($0.05) or "max" ($0.10, the
                 most accurate). It needs ``model="page-extract-1"``.
@@ -85,12 +86,12 @@ class PageExtractClient:
                 alone.
             cite_sources (bool | str): True or "page" gives the page each
                 value was read on, under 'extract_metadata'. "box" also gives
-                its box on that page, as in chat citations; it needs
-                page-extract-2, the default.
+                its box on that page, as in chat citations;
+                page-extract-1 does not take it.
             confidence_scores (bool): Give each value a score from 0 to 1,
                 under 'extract_metadata'. The scores rank a job's values for
-                review, the lowest first; they are not probabilities. It
-                needs page-extract-2, the default.
+                review, the lowest first; they are not probabilities.
+                page-extract-1 does not take it.
             system_prompt (str, optional): Your own instructions for the
                 extraction.
             wait (bool): Return the job once it is completed (default), up to
