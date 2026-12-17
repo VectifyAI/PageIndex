@@ -4936,6 +4936,8 @@ def test_llm_retry_follows_the_official_sdk_rule(make, retry):
     ({"retry-after": "7"}, 7),
     ({"retry-after-ms": "1500", "retry-after": "7"}, 1.5),
     ({"retry-after": "120"}, None),
+    ({"retry-after-ms": "120000", "retry-after": "7"}, 7),
+    ({"retry-after-ms": "0", "retry-after": "7"}, 7),
     ({"retry-after": "Wed, 21 Oct 2015 07:28:00 GMT"}, None),
     ({}, None),
 ])

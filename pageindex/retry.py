@@ -45,7 +45,8 @@ def retry_after(headers):
             seconds = float((headers or {}).get(key, "")) / per_second
         except (TypeError, ValueError):
             continue
-        return seconds if 0 < seconds <= 60 else None
+        if 0 < seconds <= 60:
+            return seconds
     return None
 
 
