@@ -980,15 +980,26 @@ def get_page_tokens(pdf_path, model=None, pdf_parser="PyPDF2"):
     elif pdf_parser == "PyMuPDF":
         import pymupdf
         if isinstance(pdf_path, BytesIO):
-            pdf_stream = pdf_path
-            doc = pymupdf.open(stream=pdf_stream, filetype="pdf")
-        elif isinstance(pdf_path, str) and os.path.isfile(pdf_path) and pdf_path.lower().endswith(".pdf"):
-            doc = pymupdf.open(pdf_path)
+            doc = pymupdf.open(stream=pdf_path, filetype="pdf")
+        elif isinstance(pdf_path, (str, os.PathLike)):
+            path = os.fspath(pdf_path)
+            if not os.path.isfile(path):
+                raise FileNotFoundError(f"PDF file not found: {path}")
+            if not path.lower().endswith(".pdf"):
+                raise ValueError(f"PDF file must have .pdf extension: {path}")
+            doc = pymupdf.open(path)
+        else:
+            raise TypeError(
+                f"Expected a PDF file path or BytesIO object, got {type(pdf_path).__name__}"
+            )
         page_list = []
-        for page in doc:
-            page_text = page.get_text()
-            token_length = count_tokens(page_text, model=model)
-            page_list.append((page_text, token_length))
+        try:
+            for page in doc:
+                page_text = page.get_text()
+                token_length = count_tokens(page_text, model=model)
+                page_list.append((page_text, token_length))
+        finally:
+            doc.close()
         return page_list
     else:
         raise ValueError(f"Unsupported PDF parser: {pdf_parser}")
