@@ -1405,27 +1405,32 @@ class PageIndexClient:
                           format: str = "json") -> dict[str, Any]:
         import requests
         api = self._require_cloud("An outline is cloud-only.")
-        if index_status is None:
-            read = api.get_outline(doc_id, format)
-            index_status = read["index_status"]
         if deadline is None:
             deadline = time.monotonic() + timeout
         poll_failures = 0
         started = time.monotonic()
-        while index_status in ("queued", "processing"):
-            if time.monotonic() >= deadline:
-                raise PageIndexAPIError(
-                    f"Timed out after {int(timeout)}s waiting for the outline "
-                    f"(doc_id: {doc_id}, index_status: {index_status}). It "
-                    "goes on being built in the cloud — read "
-                    "get_outline(doc_id)['index_status'].")
-            time.sleep(_read_gap(started))
+        # Uploads and immediately completed builds still need their first
+        # outline read. Retry that GET like any poll, never the submission.
+        first_read = index_status is None or (index_status == "completed" and read is None)
+        while first_read or poll_failures or index_status in ("queued", "processing"):
+            if not first_read:
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(remaining, _read_gap(started)))
+                if time.monotonic() >= deadline:
+                    raise PageIndexAPIError(
+                        f"Timed out after {int(timeout)}s waiting for the outline "
+                        f"(doc_id: {doc_id}, index_status: {index_status}). It "
+                        "goes on being built in the cloud — read "
+                        "get_outline(doc_id)['index_status'].")
+            first_read = False
             try:
                 read = api.get_outline(doc_id, format)
                 poll_failures = 0
             except (PageIndexAPIError, requests.RequestException) as exc:
                 status = getattr(exc, "status_code", None)
-                if status in (401, 403, 404):
+                if (status is not None and status not in (408, 429)
+                        and not 500 <= status < 600):
                     raise
                 poll_failures += 1
                 if poll_failures < 3:
@@ -1440,7 +1445,7 @@ class PageIndexClient:
             raise PageIndexAPIError(
                 f"The outline could not be built (doc_id: {doc_id}, "
                 f"index_status: {index_status}).")
-        read = read or api.get_outline(doc_id, format)
+        assert read is not None
         if outline_structure or tier:
             tiers = ("lite", "standard", "pro")
             built_tier = read.get("tier")

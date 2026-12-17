@@ -2342,6 +2342,39 @@ def test_build_outline_reads_the_outline_again_after_a_failed_read(serving):
     assert "read the outline" not in str(raised.value)
 
 
+def test_completed_build_retries_only_the_outline_read(serving):
+    client, calls, serve = serving
+    complete = {"index_status": "completed", "result": {"outline": "Intro"}}
+    serve({"doc_id": "pi/1", "index_status": "completed", "usage": {"credits": 1}},
+          (503, {"detail": "Unavailable"}), dict(complete))
+
+    assert client.build_outline("pi/1", format="text") == {**complete, "usage": {"credits": 1}}
+    assert [call["method"] for call in calls] == ["POST", "GET", "GET"]
+    assert calls[1]["path"] == calls[2]["path"] == "/doc/pi%2F1/?type=outline&format=text"
+
+
+def test_outline_poll_does_not_retry_a_conflict(serving):
+    client, calls, serve = serving
+    serve({"doc_id": "pi/1", "index_status": "queued"}, (409, {"detail": "Conflict"}))
+    with pytest.raises(PageIndexAPIError, match="Conflict") as error:
+        client.build_outline("pi/1")
+    assert error.value.status_code == 409
+    assert len(calls) == 2
+
+
+def test_outline_poll_does_not_retry_past_the_deadline(serving, monkeypatch):
+    client, calls, serve = serving
+    sleeps = []
+    monkeypatch.setattr("pageindex.client.time", types.SimpleNamespace(
+        monotonic=lambda: sum(sleeps), sleep=sleeps.append))
+    serve({"doc_id": "pi/1", "index_status": "queued"}, (502, {"detail": "Bad gateway"}))
+
+    with pytest.raises(PageIndexAPIError, match="Timed out"):
+        client.build_outline("pi/1", timeout=0.75)
+    assert sleeps == [0.5, 0.25]
+    assert [call["method"] for call in calls] == ["POST", "GET"]
+
+
 def test_a_wait_names_what_it_waited_for_when_reading_it_fails(served, monkeypatch):
     import requests
     client, _, answers = served
@@ -2509,14 +2542,15 @@ def test_an_upload_that_names_its_outline_waits_for_it_too(serving, sample_pdf):
     stored = {"doc_id": "pi-1", "name": "sample.pdf"}
     ready = {"id": "pi-1", "status": "completed"}
 
-    serve(dict(stored), dict(ready), {"index_status": "processing"},
+    serve(dict(stored), dict(ready), (502, {"detail": "Bad gateway"}),
+          {"index_status": "processing"},
           {"index_status": "completed", "outline_structure": "hierarchical",
            "tier": "standard"})
     assert client.submit_document(
         sample_pdf, outline_structure="hierarchical", wait=True) == {**stored, **ready}
     assert calls[0]["data"] == {"if_retrieval": True,
                                 "outline_structure": "hierarchical"}
-    assert [c["path"] for c in calls[2:]] == ["/doc/pi-1/?type=outline"] * 2
+    assert [c["path"] for c in calls[2:]] == ["/doc/pi-1/?type=outline"] * 3
 
     serve(dict(stored), dict(ready), {"index_status": "failed"})
     with pytest.raises(PageIndexAPIError, match="could not be built"):
