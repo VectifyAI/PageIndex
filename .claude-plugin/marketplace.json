@@ -1,0 +1,27 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "pageindex",
+  "description": "Agent skills marketplace for PageIndex",
+  "owner": {
+    "name": "VectifyAI",
+    "url": "https://github.com/VectifyAI"
+  },
+  "plugins": [
+    {
+      "name": "pageindex",
+      "source": "./plugins/pageindex",
+      "description": "Index PDFs as hierarchical tree structures with PageIndex and answer questions about them with reasoning-based, cited retrieval, locally or on PageIndex Cloud.",
+      "category": "productivity",
+      "keywords": [
+        "pageindex",
+        "rag",
+        "vectorless",
+        "document-qa",
+        "pdf",
+        "tree-index",
+        "retrieval",
+        "agent-skills"
+      ]
+    }
+  ]
+}
