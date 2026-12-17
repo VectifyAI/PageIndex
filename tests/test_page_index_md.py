@@ -20,6 +20,65 @@ class ExtractNodesFromMarkdownTest(unittest.TestCase):
 
 
 class MarkdownCliTest(unittest.TestCase):
+    def test_cli_yes_no_flags_reject_invalid_values(self):
+        import contextlib
+        import io
+        import runpy
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        script = Path(__file__).resolve().parent.parent / "run_pageindex.py"
+        flags = (
+            "--if-add-node-id",
+            "--if-add-node-summary",
+            "--if-add-doc-description",
+            "--if-add-node-text",
+            "--if-thinning",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            original_argv = sys.argv
+            try:
+                for flag in flags:
+                    with self.subTest(flag=flag):
+                        sys.argv = [str(script), "--md_path",
+                                    str(Path(tmp) / "missing.md"), flag, "true"]
+                        stderr = io.StringIO()
+                        with contextlib.redirect_stderr(stderr):
+                            with self.assertRaises(SystemExit) as raised:
+                                runpy.run_path(str(script), run_name="__main__")
+                        self.assertEqual(raised.exception.code, 2)
+                        self.assertIn(
+                            f"argument {flag}: invalid choice: 'true'",
+                            stderr.getvalue(),
+                        )
+                        self.assertIn("choose from yes, no", stderr.getvalue())
+            finally:
+                sys.argv = original_argv
+
+    def test_md_cli_add_node_text_yes(self):
+        import json
+        import os
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        script = Path(__file__).resolve().parent.parent / "run_pageindex.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            md = Path(tmp) / "notes.md"
+            md.write_text("# Title\n\nBody.\n")
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(script.parent)
+            res = subprocess.run(
+                [sys.executable, str(script), "--md_path", str(md),
+                 "--if-add-node-text", "yes"],
+                capture_output=True, cwd=tmp, env=env, timeout=180)
+            self.assertEqual(res.returncode, 0, res.stderr.decode())
+            tree = json.loads(
+                (Path(tmp) / "results" / "notes_structure.json").read_text())
+            self.assertTrue(any("text" in node for node in tree["structure"]))
+
     def test_md_cli_runs_without_llm_or_key(self):
         """--md_path with no flags makes zero LLM calls: config.yaml's PDF
         summary default must not leak in, so the run completes without any

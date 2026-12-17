@@ -45,17 +45,17 @@ if __name__ == "__main__":
     parser.add_argument('--max-tokens-per-node', type=int, default=None,
                       help='Maximum number of tokens per node (PDF only)')
 
-    parser.add_argument('--if-add-node-id', type=str, default=None,
+    parser.add_argument('--if-add-node-id', type=str.lower, choices=('yes', 'no'), default=None,
                       help='Whether to add node id to the node')
-    parser.add_argument('--if-add-node-summary', type=str, default=None,
+    parser.add_argument('--if-add-node-summary', type=str.lower, choices=('yes', 'no'), default=None,
                       help='Whether to add summary to the node')
-    parser.add_argument('--if-add-doc-description', type=str, default=None,
+    parser.add_argument('--if-add-doc-description', type=str.lower, choices=('yes', 'no'), default=None,
                       help='Whether to add doc description to the doc')
-    parser.add_argument('--if-add-node-text', type=str, default=None,
+    parser.add_argument('--if-add-node-text', type=str.lower, choices=('yes', 'no'), default=None,
                       help='Whether to add text to the node')
                       
     # Markdown specific arguments
-    parser.add_argument('--if-thinning', type=str, default='no',
+    parser.add_argument('--if-thinning', type=str.lower, choices=('yes', 'no'), default='no',
                       help='Whether to apply tree thinning for markdown (markdown only)')
     parser.add_argument('--thinning-threshold', type=int, default=5000,
                       help='Minimum token threshold for thinning (markdown only)')
