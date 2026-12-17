@@ -37,8 +37,11 @@ def _validate_path(path: Path) -> str:
 def _validate_stream(stream: BinaryIO) -> BinaryIO:
     try:
         pos = stream.tell()
-        head = stream.read(5)
-        stream.seek(pos)
+        try:
+            stream.seek(0)
+            head = stream.read(5)
+        finally:
+            stream.seek(pos)
     except Exception as exc:  # noqa: BLE001 - normalize stream capability errors
         raise TypeError("PDF stream must be seekable and readable") from exc
     if head != b"%PDF-":
@@ -258,7 +261,13 @@ def _page_index_flash(pdf, summary, summary_model, optimize, optimize_expand,
     if summary and not effort and not is_claude_code(summary_model):
         from ..utils import start_learning_if_effort_dropped
         start_learning_if_effort_dropped(summary_model)  # downloads while the PDF is read
-    result = extract_toc(_validate_pdf(pdf), use_embedded_toc=use_embedded_toc)
+    handle = _validate_pdf(pdf)
+    restore = handle.tell() if isinstance(handle, BytesIO) else None
+    try:
+        result = extract_toc(handle, use_embedded_toc=use_embedded_toc)
+    finally:
+        if restore is not None:
+            handle.seek(restore)
     structure = result.get("structure", [])
     if not structure:
         # the layout yields no hierarchy; the pages themselves are the tree

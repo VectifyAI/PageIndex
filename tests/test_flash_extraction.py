@@ -13,6 +13,26 @@ import pytest
 PDF = Path(__file__).parent.parent / "examples" / "documents" / "earthmover.pdf"
 
 
+@pytest.mark.parametrize("position", ["body", "end"])
+def test_flash_reads_pdf_stream_from_start(position):
+    from io import BytesIO
+    from conftest import build_pdf
+    from pageindex import page_index_flash
+
+    data = build_pdf(["A short report.", "Income rose."])
+    expected = page_index_flash(BytesIO(data), summary=False, optimize=False)
+    assert expected["structure"]
+
+    stream = BytesIO()
+    stream.write(data)
+    if position == "body":
+        stream.seek(12)
+    offset = stream.tell()
+
+    assert page_index_flash(stream, summary=False, optimize=False) == expected
+    assert stream.tell() == offset
+
+
 def test_read_bookmarks_same_on_pdfium_4_and_5():
     """Users may install pypdfium2 4.x or 5.x (floor >=4.30) — the bookmark
     reader has one branch per major and both must yield the same entries.
