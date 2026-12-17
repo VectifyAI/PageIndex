@@ -3262,8 +3262,8 @@ class PageIndexClient:
         data from ``get_citations()`` plus an anchor and index.
 
         Tags (``<cite doc= page= block=/>`` and ``<doc=…;page=…>``)
-        become ``[[1]](#pageindex-citation-01)``, one number per distinct
-        citation, so a repeated citation reuses its number. The host
+        become ``[[1]](#pageindex-citation-01)``, numbered by first appearance
+        in the answer, so a repeated citation reuses its number. The host
         renders the anchor targets from the ``anchor`` field.
 
         Args:
@@ -3280,22 +3280,31 @@ class PageIndexClient:
             ``'text'``).
         """
         entries = self.get_citations(answer, doc_id=doc_id)
-        index: dict[Any, int] = {
+        entry_indices: dict[_CitationKey, int] = {
             (c["document"], c["page"], c.get("block_id"),
              tuple(c["box"]) if "box" in c else None): i
-            for i, c in enumerate(_parse_citations(answer), 1)}
+            for i, c in enumerate(_parse_citations(answer))}
 
-        def link(m: re.Match) -> str:
-            i = index.get(_citation_key(m))
-            if not i:
-                return m.group(0)
-            return (f"[[{i}]](#pageindex-citation-{i:02d})"
-                    f"{m.groupdict().get('inner') or ''}")
-
+        matches = sorted(
+            [*_OLD_CITATION_RE.finditer(answer), *_CITE_TAG_RE.finditer(answer)],
+            key=lambda match: match.start())
+        numbers: dict[int, int] = {}
+        parts = []
+        end = 0
+        for match in matches:
+            entry = entry_indices.get(_citation_key(match))
+            if entry is None:
+                continue
+            number = numbers.setdefault(entry, len(numbers) + 1)
+            parts.append(answer[end:match.start()])
+            parts.append(f"[[{number}]](#pageindex-citation-{number:02d})")
+            parts.append(match.groupdict().get("inner") or "")
+            end = match.end()
+        parts.append(answer[end:])
         return {
-            "answer": _CITE_TAG_RE.sub(link, _OLD_CITATION_RE.sub(link, answer)),
+            "answer": "".join(parts),
             "citations": [{"anchor": f"pageindex-citation-{i:02d}", "index": i,
-                           **entry} for i, entry in enumerate(entries, 1)],
+                           **entries[entry]} for entry, i in numbers.items()],
         }
 
     def folder_context(self, folder_id: str) -> str:
