@@ -23,6 +23,7 @@ from pageindex import (PageClassifyClient, PageExtractClient, PageIndexAPIError,
                        PageSplitClient)
 
 page_index_module = importlib.import_module("pageindex.page_index_classic")
+pytestmark = pytest.mark.usefixtures("without_pagedb")
 
 
 STRUCTURE = [
@@ -1110,7 +1111,7 @@ def test_blank_pdf_rejected(local_client, tmp_path):
     from conftest import build_pdf
     blank = tmp_path / "blank.pdf"
     blank.write_bytes(build_pdf(["", ""]))
-    with pytest.raises(PageIndexAPIError, match="All pages are blank"):
+    with pytest.raises(PageIndexAPIError, match="blank or scans"):
         local_client.submit_document(str(blank))
 
 
@@ -3670,8 +3671,8 @@ def test_get_collection(served):
     assert raised.value.status_code == 404
 
 
-def test_page_image_and_metadata_are_cloud_only(local_client):
-    for call in (lambda: local_client.page_image("d", 1),
+def test_page_image_url_and_metadata_are_cloud_only(local_client):
+    for call in (lambda: local_client.page_image_url("d", 1),
                  lambda: local_client.update_document("d", metadata={"year": 2025}),
                  lambda: local_client.get_collection("c"),
                  lambda: local_client.get_collection_id("c")):
