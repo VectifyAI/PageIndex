@@ -1380,7 +1380,11 @@ def summary_effort_ladder(model):
         rungs = _claude_ladder(model)
     else:
         flags, rungs = _effort_flags(model), []
-        for level in SUMMARY_EFFORT_LADDER:
+        # M4 accepts low as its lightest effort. Neither none nor minimal is valid.
+        levels = SUMMARY_EFFORT_LADDER
+        if model in {"minimax/MiniMax-M4", "openai/MiniMax-M4", "anthropic/MiniMax-M4"}:
+            levels = ("low",)
+        for level in levels:
             if flags[level] is False or (level == "minimal" and flags[level] is not True):
                 continue
             rung: dict = {"reasoning_effort": level}
@@ -1408,6 +1412,21 @@ def default_summary_reasoning_effort(model):
     if is_claude_code(model):
         return SUMMARY_REASONING_EFFORT
     if {"reasoning_effort", "thinking"} & (_llm_backend.get() or {}).keys():
+        return None
+    # MiniMax M3.1-Flash uses adaptive thinking only, and M3 ignores
+    # effort fields. Omit the generic summary default before LiteLLM's
+    # model metadata catches up.
+    wire = _strip_prefix(model or "", "litellm/")
+    if wire in {
+        "MiniMax-M3.1-Flash",
+        "minimax/MiniMax-M3.1-Flash",
+        "openai/MiniMax-M3.1-Flash",
+        "anthropic/MiniMax-M3.1-Flash",
+        "MiniMax-M3",
+        "minimax/MiniMax-M3",
+        "openai/MiniMax-M3",
+        "anthropic/MiniMax-M3",
+    }:
         return None
     ladder = summary_effort_ladder(model)
     return ladder[0].get("reasoning_effort", SUMMARY_REASONING_EFFORT) if ladder else None
