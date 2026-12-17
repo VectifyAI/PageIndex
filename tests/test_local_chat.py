@@ -5201,6 +5201,18 @@ def test_messages_thinking_passes_through(client, fake_anthropic):
 
 
 @needs_anthropic
+def test_messages_explicit_thinking_uses_the_default_claude_effort(client, fake_anthropic):
+    calls = fake_anthropic([
+        _anthropic_message([{"type": "text", "text": "ok"}], "end_turn")])
+
+    client.chat("q", protocol="messages", model="anthropic/claude-haiku-5-5",
+                reasoning_effort="none", extra_body={"thinking": {"type": "adaptive"}})
+
+    assert calls[0]["thinking"] == {"type": "adaptive"}
+    assert "output_config" not in calls[0]
+
+
+@needs_anthropic
 def test_messages_extra_body_merges_into_the_wire_body(client, fake_anthropic):
     """The anthropic SDK merges extra_body keys into the request JSON —
     asserted on the captured wire body, not the SDK call."""
@@ -6947,8 +6959,8 @@ def test_chat_protocol_messages_none_turns_claude_thinking_off(client, monkeypat
     """Anthropic's effort takes no "none": a Claude model gets its own
     thinking switch instead, as the LiteLLM lane sends it (disabled where
     the table lacks the model), one that can't turn thinking off raises, and
-    a caller's own thinking or a model that isn't Claude keeps the effort
-    field."""
+    explicit Claude thinking takes precedence. Non-Claude models keep
+    their own effort semantics."""
     seen = []
     monkeypatch.setattr(local_chat, "run_messages",
                         lambda c, messages, **kw: seen.append(kw) or "door")
@@ -6960,10 +6972,17 @@ def test_chat_protocol_messages_none_turns_claude_thinking_off(client, monkeypat
                         ("kimi-k2-test", {"output_config": {"effort": "none"}})):
         client.chat("q", protocol="messages", model=model, reasoning_effort="none")
         assert seen[-1]["extra_body"] == body, model
-    client.chat("q", protocol="messages", model="claude-haiku-5-5",
-                reasoning_effort="none", extra_body={"thinking": {"type": "adaptive"}})
-    assert seen[-1]["extra_body"] == {"thinking": {"type": "adaptive"},
-                                      "output_config": {"effort": "none"}}
+    for explicit in (
+        {"thinking": {"type": "adaptive"}},
+        {"thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}},
+    ):
+        client.chat("q", protocol="messages", model="claude-haiku-5-5",
+                    reasoning_effort="none", extra_body=explicit)
+        assert seen[-1]["extra_body"] == explicit
+    client.chat("q", protocol="messages", model="kimi-k2-test",
+                reasoning_effort="none", extra_body={"thinking": {"type": "disabled"}})
+    assert seen[-1]["extra_body"] == {
+        "thinking": {"type": "disabled"}, "output_config": {"effort": "none"}}
     with pytest.raises(PageIndexAPIError, match="can't turn thinking off"):
         client.chat("q", protocol="messages", model="claude-opus-5-5",
                     reasoning_effort="none")
