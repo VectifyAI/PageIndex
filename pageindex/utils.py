@@ -52,6 +52,11 @@ _llm_usage: contextvars.ContextVar = contextvars.ContextVar(
 _llm_priority: contextvars.ContextVar = contextvars.ContextVar(
     "pageindex_llm_priority", default=0)
 
+# Node summaries have a deterministic fallback; other async callers keep the
+# original reply, and the Claude Code path handles its own completion errors.
+_summary_complete_only: contextvars.ContextVar = contextvars.ContextVar(
+    "pageindex_summary_complete_only", default=False)
+
 
 @contextmanager
 def llm_priority(prio):
@@ -647,7 +652,10 @@ async def _acompletion(model, messages, sent):
                 **sent,
             }))
             _add_usage(response)
-            return response.choices[0].message.content
+            choice = response.choices[0]
+            if _summary_complete_only.get() and getattr(choice, "finish_reason", None) == "length":
+                return ""
+            return choice.message.content
         except Exception as e:
             if getattr(e, "status_code", None) in _NO_RETRY_STATUS:
                 raise
@@ -1689,7 +1697,11 @@ class SummaryScheduler:
         self._asked = True
         async with self._gate.slot(prio):
             with llm_priority(prio):
-                reply = await self._complete(prompt)
+                token = _summary_complete_only.set(True)
+                try:
+                    reply = await self._complete(prompt)
+                finally:
+                    _summary_complete_only.reset(token)
         if parse_summary(reply):
             self._answered = True
         return reply
