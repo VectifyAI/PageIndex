@@ -1,6 +1,19 @@
+import asyncio
 import unittest
 
-from pageindex.page_index_md import extract_nodes_from_markdown
+from pageindex.page_index_md import extract_nodes_from_markdown, md_to_tree
+
+
+def test_markdown_utf8_bom_preserves_the_first_heading(tmp_path):
+    markdown = tmp_path / "notes.md"
+    content = "# Report\n\nIntroduction.\n\n## Income\n\nNet income rose.\n"
+    markdown.write_text(content, encoding="utf-8")
+    expected = asyncio.run(md_to_tree(markdown, if_add_node_text="yes"))
+
+    markdown.write_text(content, encoding="utf-8-sig")
+    actual = asyncio.run(md_to_tree(markdown, if_add_node_text="yes"))
+
+    assert actual == expected
 
 
 class ExtractNodesFromMarkdownTest(unittest.TestCase):
