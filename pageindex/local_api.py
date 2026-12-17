@@ -230,8 +230,8 @@ class LocalAPI:
 
     @staticmethod
     def _check_page_bounds(structure: list, page_count: int) -> None:
-        """The tree (pdfium) and stored pages (PyPDF2) come from different
-        parsers; a span outside 1..page_count IndexErrors every later read."""
+        """The outline and the stored page texts are read separately; a span
+        outside 1..page_count IndexErrors every later read."""
         stack = list(structure)
         while stack:
             node = stack.pop()
@@ -247,13 +247,26 @@ class LocalAPI:
 
     @staticmethod
     def _extract_page_texts(file_path: str) -> list[str]:
-        import PyPDF2
-        with open(file_path, "rb") as f:
-            reader = PyPDF2.PdfReader(f)
-            # PyPDF2 decodes broken ToUnicode maps with surrogatepass; lone
-            # surrogates would crash every utf-8 JSON save downstream.
-            return [_scrub_surrogates(page.extract_text() or "")
-                    for page in reader.pages]
+        """Page text for a newly stored document.
+
+        pypdfium2 keeps spaces on tightly kerned runs that PyPDF2's
+        extract_text glues together. Existing pages.json files are left
+        as they were.
+        """
+        import pypdfium2 as pdfium
+        texts = []
+        with pdfium.PdfDocument(file_path) as pdf:
+            for index in range(len(pdf)):
+                page = pdf[index]
+                textpage = page.get_textpage()
+                try:
+                    text = textpage.get_text_bounded(errors="replace") or ""
+                finally:
+                    textpage.close()
+                    page.close()
+                text = text.replace("\r\n", "\n").replace("\r", "\n")
+                texts.append(_scrub_surrogates(text))
+        return texts
 
     def _index_standard(self, file_path: str, page_texts: list[str]) -> tuple[list, str | None]:
         from .page_index_classic import page_index_main
@@ -363,6 +376,21 @@ class LocalAPI:
             else:  # raw
                 result = "\n\n".join(p.get("markdown", "") for p in pages)
         return self._completed_envelope(doc_id, result, meta)
+
+    def get_page_slice(self, doc_id: str, page_indexes: list[int]) -> list:
+        """Pages in the requested set. Does not parse the rest of pages.json."""
+        self._require_doc(doc_id, "Failed to get page content")
+        found = self._store.get_page_slice(doc_id, list(page_indexes))
+        if found is None:
+            raise PageIndexAPIError(
+                "Failed to get page content: stored document data is unreadable."
+            )
+        pages, total = found
+        if total == 0:
+            raise PageIndexAPIError(
+                "Failed to get page content: stored document has no page content."
+            )
+        return pages
 
     @staticmethod
     def _require_data(data, error_prefix: str):

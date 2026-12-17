@@ -1079,10 +1079,14 @@ class PageIndexClient:
                 (5, 7) or 12.
 
         Returns:
-            list: Matching entries from get_ocr (format='page'), each
-            {'page', 'text', ...}.
+            list: Page entries for the requested indexes, in file order.
+            Local stores keep ``page_index`` and ``markdown`` and also set
+            upstream ``page`` and ``text`` to the same values.
         """
-        wanted = set(_parse_pages(pages))
+        wanted = _parse_pages(pages)
+        slicer = getattr(self._api, "get_page_slice", None)
+        if slicer is not None:
+            return [_with_both_page_fields(entry) for entry in slicer(doc_id, wanted)]
         result = self.get_ocr(doc_id, format="page")
         all_pages = result["result"]
         if all_pages is None:
@@ -1090,7 +1094,8 @@ class PageIndexClient:
                 f"Document '{doc_id}' is not ready "
                 f"(status: {result.get('status', 'unknown')})"
             )
-        return [p for p in all_pages if p["page"] in wanted]
+        wanted_set = set(wanted)
+        return [p for p in all_pages if p["page"] in wanted_set]
 
     def get_block(self, doc_id: str, block_id: str) -> dict[str, Any]:
         """
@@ -3787,6 +3792,25 @@ def _renamed(method: str, name: str, value: Any, **earlier: Any) -> Any:
 
 
 _EARLIER_PAGE_KEYS = {"page_index": "page", "markdown": "text"}
+
+
+def _with_both_page_fields(entry: dict) -> dict[str, Any]:
+    """Keep store keys and upstream keys on one page entry.
+
+    Local pages.json uses page_index and markdown. Upstream callers read
+    page and text. Copy whichever side is present onto the other so a JSON
+    response still has the fields a local MCP caller already expects.
+    """
+    item = dict(entry)
+    page = item.get("page_index", item.get("page"))
+    text = item.get("markdown", item.get("text"))
+    if page is not None:
+        item.setdefault("page_index", page)
+        item.setdefault("page", page)
+    if text is not None:
+        item.setdefault("markdown", text)
+        item.setdefault("text", text)
+    return item
 
 
 class _PageEntry(dict):

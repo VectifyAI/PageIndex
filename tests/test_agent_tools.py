@@ -151,8 +151,10 @@ def test_local_guidance_points_cloud_only_capabilities_at_cloud(client):
         for phrase in ("shared-with-me", "sub-folder", "get_folder_structure",
                        "search_documents", "get_document_image"):
             assert phrase not in doc, (tool.__name__, phrase)
-        expected = 1 if tool.__name__ == "browse_documents" else 0
-        assert doc.count('sort="relevance"') == expected, tool.__name__
+        if tool.__name__ == "browse_documents":
+            assert doc.count('sort="relevance"') >= 1, tool.__name__
+        else:
+            assert 'sort="relevance"' not in doc, tool.__name__
 
 
 # ── browse_documents ──
@@ -195,23 +197,65 @@ def test_browse_documents_pagination(client, store_path):
     assert "page through the rest" not in json.dumps(second["next_steps"])
 
 
-def test_browse_documents_relevance_unsupported(client, store_path):
-    """Semantic ranking is cloud-side; like folders, local answers with an
-    honest error instead of a keyword imitation."""
-    seed_doc(store_path, "pi-a", "attention.pdf",
-             description="Transformers and attention mechanisms")
-    payload, is_error = run(client, "browse_documents", sort="relevance",
-                            query="attention transformers")
-    assert is_error and payload["errorCode"] == "INVALID_INPUT"
-    assert "not supported in local mode" in payload["error"]
+def test_browse_documents_relevance_ranks_local_library(client, store_path):
+    """Local relevance ranks name, outline titles, and filename substrings."""
+    seed_doc(
+        store_path, "pi-iot", "Programming-The-Internet-of-Things.pdf",
+        description="Programming the Internet of Things",
+        tree=[{
+            "title": "MQTT Integration", "node_id": "0000",
+            "start_index": 1, "end_index": 2, "summary": "MQTT broker",
+            "nodes": [{"title": "CoAP Server", "node_id": "0001",
+                       "start_index": 2, "end_index": 2,
+                       "summary": "constrained application protocol"}],
+        }],
+        pages=[
+            {"page_index": 1, "markdown": "MQTT topics and brokers"},
+            {"page_index": 2, "markdown": "CoAP GET PUT OBSERVE"},
+        ],
+    )
+    seed_doc(
+        store_path, "pi-py", "ImmediatePythonclass.pdf",
+        description="Classroom etiquette for in-person learning",
+        tree=[{
+            "title": "Network Programming", "node_id": "0000",
+            "start_index": 1, "end_index": 2,
+            "summary": "queues, JSON, HTTP clients",
+            "nodes": [
+                {"title": "Queues and Multiprogramming", "node_id": "0001",
+                 "start_index": 1, "end_index": 1,
+                 "summary": "async queues"},
+                {"title": "JSON serialization", "node_id": "0002",
+                 "start_index": 2, "end_index": 2,
+                 "summary": "json dumps loads"},
+            ],
+        }],
+        pages=[
+            {"page_index": 1, "markdown": "asyncio queues and backoff"},
+            {"page_index": 2, "markdown": "json.dumps aiohttp scraper"},
+        ],
+        created_at="2026-08-02T10:00:00.000000",
+    )
+    payload, is_error = run(
+        client, "browse_documents", sort="relevance",
+        query="async python scraper queues json aiohttp")
+    assert not is_error
+    names = [doc["name"] for doc in payload["documents"]]
+    assert names[0] == "ImmediatePythonclass.pdf"
+    assert payload["documents"][0]["id"] == "pi-py"
+    assert payload["documents"][0]["relevance"] == 1.0
+    assert payload["sort"] == "relevance"
+    assert "local relevance" in json.dumps(payload["next_steps"])
 
-    stray_query, is_error = run(client, "browse_documents", query="x")
-    assert is_error and "not supported in local mode" in stray_query["error"]
+    missing_query, is_error = run(client, "browse_documents",
+                                  sort="relevance")
+    assert is_error and missing_query["errorCode"] == "INVALID_INPUT"
+    assert "query is required" in missing_query["error"]
+
     bad_sort, is_error = run(client, "browse_documents", sort="banana")
     assert is_error and bad_sort["errorCode"] == "INVALID_INPUT"
-    # The invalid-sort guidance must not prescribe the cloud-only value.
-    assert 'Use sort="relevance"' not in json.dumps(bad_sort)
-    assert "local mode" in bad_sort["error"]
+    assert any('sort="relevance"' in option
+               for option in bad_sort["next_steps"]["options"])
 
 
 def test_expand_pages_enforces_contract_pattern():
@@ -2706,13 +2750,14 @@ _LOCAL_ONLY_LINES = (
     "- browse_documents() — DEFAULT discovery tool, first choice for any "
     "document-related question. The bare call returns your documents newest "
     "first with names and descriptions; match them against the user's intent.",
+    '- For a content question with no filename, call browse_documents(sort="relevance", query=the user\'s question). Local relevance ranks name, description, section titles, summaries, and page text.',
     '- "What do I have / list / recent" → browse_documents()',
     '- ANY question that needs a document to answer (including "find THE '
     'paper about Y") → browse_documents(), then pick the documents whose '
     "name/description matches the question",
-    "1. browse_documents() and compare every returned name/description "
-    "against the user's intent",
-    "2. Rephrase the query with synonyms or alternative terms and browse again",
+    "- Content search without a filename → browse_documents(sort=\"relevance\", query=the question), then read the top match with get_document_structure() and get_page_content() on a tight page range (do not omit pages)",
+    "1. browse_documents(sort=\"relevance\", query=the question) and compare every returned name/description against the user's intent",
+    "2. Rephrase the query with synonyms or alternative terms and browse again with sort=\"relevance\"",
     "3. Page through the ENTIRE library with `limit: 50` and `offset: "
     "next_offset` until has_more is false — MANDATORY, must be completed "
     'before concluding "not found"',
@@ -2804,7 +2849,7 @@ def test_agent_instructions_default(client):
     assert "browse_documents" in text
     assert "search_documents" not in text
     assert "get_folder_structure" not in text
-    assert 'sort="relevance"' not in text  # cloud-side capability
+    assert 'sort="relevance"' in text
 
 
 def test_document_context(client, store_path):
