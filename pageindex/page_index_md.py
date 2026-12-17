@@ -7,7 +7,11 @@ try:
 except:
     from utils import *
 
-async def get_node_summary(node, summary_token_threshold=200, model=None):
+DEFAULT_THINNING_THRESHOLD = 5000
+DEFAULT_SUMMARY_TOKEN_THRESHOLD = 200
+
+
+async def get_node_summary(node, summary_token_threshold=DEFAULT_SUMMARY_TOKEN_THRESHOLD, model=None):
     node_text = node.get('text')
     num_tokens = count_tokens(node_text, model=model)
     if num_tokens < summary_token_threshold:
@@ -254,6 +258,8 @@ async def md_to_tree(md_path, if_thinning=False, min_token_threshold=None, if_ad
     nodes_with_content = extract_node_text_content(node_list, markdown_lines)
     
     if if_thinning:
+        if min_token_threshold is None:
+            min_token_threshold = DEFAULT_THINNING_THRESHOLD
         nodes_with_content = update_node_list_with_text_token_count(nodes_with_content, model=model)
         print(f"Thinning nodes...")
         nodes_with_content = tree_thinning_for_index(nodes_with_content, min_token_threshold, model=model)
@@ -267,6 +273,8 @@ async def md_to_tree(md_path, if_thinning=False, min_token_threshold=None, if_ad
     print(f"Formatting tree structure...")
     
     if if_add_node_summary == 'yes':
+        if summary_token_threshold is None:
+            summary_token_threshold = DEFAULT_SUMMARY_TOKEN_THRESHOLD
         summary_model = summary_model or model
         # Always include text for summary generation
         tree_structure = format_structure(tree_structure, order = ['title', 'node_id', 'line_num', 'summary', 'prefix_summary', 'text', 'nodes'])
