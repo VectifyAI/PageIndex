@@ -263,6 +263,8 @@ async def md_to_tree(md_path, if_thinning=False, min_token_threshold=None, if_ad
 
     if if_add_node_id == 'yes':
         write_node_id(tree_structure)
+    elif if_add_node_id == 'no':
+        tree_structure = remove_fields(tree_structure, fields=['node_id'])
 
     print(f"Formatting tree structure...")
     
