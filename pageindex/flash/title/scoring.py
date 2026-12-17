@@ -198,6 +198,15 @@ def score_title_candidate(zp_state, page, index: int) -> None:
     # degenerate input from raising and still yields the minimum density factor.
     page_density_ratio = page.primary_slot.secondary_slot / max(1e-6, doc_state.secondary_slot.secondary_slot)
     density_factor = max(0.5, 1 - page_density_ratio * page_density_ratio) * (1 + clamp_value((0.25 - page_density_ratio) / 0.15, 0, 1))
+    body_font_size = doc_state.secondary_slot.primary_slot
+    title_font_size = max(result_value.avg_font_size() for result_value in group)
+    group_line_count = sum(result_value.line_count() for result_value in group)
+    body_prose_factor = 1.0
+    if (
+        total_tokens >= 20 and group_line_count >= 3
+        and title_font_size <= 1.25 * body_font_size
+    ):
+        body_prose_factor = 1.0 / group_line_count
     # Page top/height is positive in normal inputs. Degenerate pages take the
     # minimum top-position factor instead of raising.
 
@@ -248,8 +257,8 @@ def score_title_candidate(zp_state, page, index: int) -> None:
 
     score = (
         max_heading_score * len_value * width_ratio_sq * right_pen * bracket_factor * page_pos
-        * density_factor * top * factor * recurrence_factor * institution * label
-        * email
+        * density_factor * body_prose_factor * top * factor * recurrence_factor
+        * institution * label * email
     )
 
     if zp_state.secondary_slot is None or score > zp_state.secondary_slot.score:

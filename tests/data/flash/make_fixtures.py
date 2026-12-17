@@ -30,23 +30,36 @@ AR = ["تلتزم الشركة بتقديم منتجات وخدمات عالية
       "ستواصل الإدارة تحسين توزيع الموارد وتعزيز إدارة المخاطر لرفع الكفاءة التشغيلية.",
       "في المستقبل ستعمق الشركة التحول الرقمي وفق أهدافها الاستراتيجية وتستكشف أسواقا جديدة.",
       "يتقدم مجلس الإدارة بخالص الشكر لجميع الموظفين على جهودهم ويثق بمستقبل الشركة."]
+EN = ["The project provides a focused account of the methods and their evaluation.",
+      "Each section presents evidence and discusses the implications of the results.",
+      "The analysis uses consistent measurements across all reported experiments.",
+      "Further details describe the implementation and the evaluation procedure.",
+      "The conclusion summarizes the findings and identifies future research."]
 
 FIXTURES = {
     "zh_body_en_headings.pdf": ("china-s", ["公司年度报告", "Financial Review", "Risk Factors", "Business Outlook"], ZH),
     "ja_report.pdf": ("japan", ["年次報告書", "財務ハイライト", "リスク要因", "今後の見通し"], JA),
     "hi_report.pdf": ("figo", ["वार्षिक रिपोर्ट", "वित्तीय समीक्षा", "जोखिम कारक", "भविष्य की दिशा"], HI),
     "ar_report.pdf": ("figo", ["التقرير السنوي", "المراجعة المالية", "عوامل المخاطر", "التوقعات المستقبلية"], AR),
+    "permission_above_title.pdf": ("figo", ["A Short Research Title", "Methods", "Results", "Conclusion"], EN),
+}
+
+NOTICES = {
+    "permission_above_title.pdf": "Provided proper attribution is given, permission is granted to reproduce the tables and figures in this paper for journalistic or scholarly works."
 }
 
 
-def build(font, headings, body):
+def build(font, headings, body, notice=None):
     doc = pymupdf.Document()
     buffer = pymupdf.Font(font).buffer
-    for heading in headings:
+    for page_index, heading in enumerate(headings):
         page = doc.new_page(width=595, height=842)
         page.insert_font(fontname="f", fontbuffer=buffer)
+        if page_index == 0 and notice:
+            page.insert_textbox((120, 30, 475, 75), notice, fontsize=11,
+                                fontname="f", align=pymupdf.TEXT_ALIGN_JUSTIFY)
         page.insert_text((72, 90), heading, fontsize=20, fontname="f")
-        for row, line in enumerate(body):
+        for row, line in enumerate(body if page_index or not notice else ()):
             page.insert_text((72, 130 + 16 * row), line, fontsize=11, fontname="f")
     doc.subset_fonts()
     return doc.tobytes(garbage=4, deflate=True, no_new_id=True)
@@ -54,5 +67,5 @@ def build(font, headings, body):
 
 if __name__ == "__main__":
     for name, (font, headings, body) in FIXTURES.items():
-        (HERE / name).write_bytes(build(font, headings, body))
+        (HERE / name).write_bytes(build(font, headings, body, NOTICES.get(name)))
         print(name)
