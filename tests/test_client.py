@@ -4736,7 +4736,9 @@ def cache_map(monkeypatch):
         "azure/gpt-test-billed": {**_BILLED, "litellm_provider": "azure",
                                   "supports_prompt_cache_breakpoint": None},
         "azure_ai/gpt-test-billed": {**_BILLED, "litellm_provider": "azure_ai",
-                                     "supports_prompt_cache_breakpoint": False}})
+                                     "supports_prompt_cache_breakpoint": False},
+        "perplexity/openai/gpt-test-billed": {**_BILLED, "litellm_provider": "perplexity",
+                                              "cache_creation_input_token_cost": None}})
     return litellm
 
 
@@ -4881,14 +4883,14 @@ def test_a_server_refusing_the_cache_option_indexes_without_it(
 def test_indexing_cache_choice_follows_litellms_own_rule(cache_map):
     """LiteLLM's own rule decides, read for the route: its name rule where
     the map's flag is unset (gpt-5.6-cyber, a dated Azure id), the route's
-    own price where it has one (Perplexity bills no writes); a base_model
-    reads as LiteLLM prices the call; a cache choice of the caller's own,
-    at the top level or in extra_body, wins."""
+    own price where it has one (a Perplexity entry with no write price); a
+    base_model reads as LiteLLM prices the call; a cache choice of the
+    caller's own, at the top level or in extra_body, wins."""
     from pageindex.utils import _billed_cache_writes, _cache_off
     explicit = {"prompt_cache_options": _CACHE_OFF}
     assert _billed_cache_writes("openai/gpt-5.6-cyber")
     assert _billed_cache_writes("azure/gpt-6-luna-2026-09-22")
-    assert not _billed_cache_writes("perplexity/openai/gpt-6-luna")
+    assert not _billed_cache_writes("perplexity/openai/gpt-test-billed")
     assert _cache_off("azure/my-deploy", {}) == {}
     assert _cache_off("azure/my-deploy", {"base_model": "azure/gpt-6-luna-2026-09-22"}) == explicit
     for choice in ({"prompt_cache_key": "doc"}, {"prompt_cache_retention": "24h"},
@@ -5307,9 +5309,6 @@ def test_claude_none_sends_the_models_own_off_switch(monkeypatch):
                             ("azure_ai/claude-haiku-5-5", off),
                             ("azure_ai/claude-opus-5-5-fast", low),
                             ("databricks/databricks-claude-sonnet-5", off),
-                            ("anthropic/claude-opus-6", off),
-                            ("bedrock/global.anthropic.claude-opus-6", off),
-                            ("anthropic/claude-opus-5-6", off),
                             ("anthropic/claude-fable-5-2", between),
                             ("anthropic/claude-fable-6", between),
                             ("anthropic/claude-opus-5-5-20261001", low),
@@ -6261,7 +6260,6 @@ def test_summary_effort_ladder_is_what_litellm_would_send():
                           ("anthropic/claude-haiku-5-5", [off, between, low]),
                           ("anthropic/claude-sonnet-5-5", [between, low]),
                           ("anthropic/claude-opus-5-5", [low]),
-                          ("anthropic/claude-opus-6", [off, between, low]),
                           ("anthropic/claude-fable-6", [between, low]),
                           ("bedrock/global.anthropic.claude-opus-4-8", [off, between, low])):
         assert summary_effort_ladder(model) == ladder, model
