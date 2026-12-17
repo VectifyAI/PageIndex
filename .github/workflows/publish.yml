@@ -53,7 +53,7 @@ jobs:
       - run: pip install -r requirements.txt pytest
       # mirror tests.yml's install shapes
       - if: matrix.agent-frameworks == 'with'
-        run: pip install claude-agent-sdk anthropic
+        run: pip install claude-agent-sdk anthropic "pagedb>=0.1.0a2"
       - if: matrix.pdfium == '4'
         run: pip install "pypdfium2<5"
       - run: python -m pytest -q
