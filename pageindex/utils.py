@@ -1546,7 +1546,14 @@ def _reply_json(reply):
         return None
     text = reply.strip()
     if '```' in text:
-        text = re.sub(r'^.*?```(?:json)?\s*', '', text, flags=re.S).split('```')[0]
+        # A summary can quote fenced code. Let the JSON decoder find the end
+        # of the object before treating backticks in its strings as delimiters.
+        if not text.startswith('{'):
+            text = re.sub(r'^.*?```(?:json)?\s*', '', text, flags=re.S)
+        try:
+            return json.JSONDecoder().raw_decode(text)[0]
+        except json.JSONDecodeError:
+            text = text.split('```')[0]
     start, end = text.find('{'), text.rfind('}')
     if start == -1 or end <= start:
         return None
