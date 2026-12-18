@@ -7,3 +7,5 @@ logs/
 .pageindex/
 dist/
 /results/
+# docucode local state (index/cache; regenerate with `docucode init`)
+.docucode/
