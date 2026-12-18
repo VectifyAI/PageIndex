@@ -6762,3 +6762,28 @@ def test_count_tokens_falls_back_to_the_default_tokenizer(monkeypatch):
 
     monkeypatch.setattr(litellm, "token_counter", lambda model=None, text=None, **_: 3 if model else 7)
     assert pageindex.utils.count_tokens("x", model="m") == 3  # the model's own count wins when it works
+
+
+def test_count_tokens_local_models_need_no_network(monkeypatch):
+    """#195: indexing counts tokens once per page, so a local model's counts
+    must not depend on a remote tokenizer API — litellm.token_counter resolves
+    an Ollama-style model to a local encoding, and every call after the first
+    runs from the in-process cache."""
+    import socket
+
+    text = "The quick brown fox jumps over the lazy dog. " * 20
+    # Warm the tokenizer the way the first page does…
+    assert pageindex.utils.count_tokens(text, model="ollama/qwen2.5:7b") > 0
+
+    # …then block every connection: the remaining pages must still count,
+    # and nothing may even try to open a socket.
+    attempts = []
+
+    def _blocked(*args, **kwargs):
+        attempts.append((args, kwargs))
+        raise OSError("network blocked in test")
+
+    monkeypatch.setattr(socket.socket, "connect", _blocked)
+    monkeypatch.setattr(socket.socket, "connect_ex", _blocked)
+    assert pageindex.utils.count_tokens(text, model="ollama/qwen2.5:7b") > 0
+    assert not attempts, f"count_tokens opened {len(attempts)} connection(s) for a local model"
