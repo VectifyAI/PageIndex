@@ -4,6 +4,7 @@ splitting, and summaries every node gets, a parent's built from its children's."
 import asyncio
 import copy
 import importlib
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -19,6 +20,17 @@ classic = importlib.import_module("pageindex.page_index_classic")
 
 def shape(nodes):
     return [(n["title"], n["start_index"], n["end_index"]) for n in utils._subtree(nodes)]
+
+
+@pytest.mark.parametrize("fenced", [False, True])
+def test_summary_keeps_code_fences_inside_json_strings(fenced):
+    summary = "Example:\n```python\nprint('hello')\n```"
+    reply = json.dumps({"title": "Examples", "summary": summary})
+    if fenced:
+        reply = f"Example of {{}} response:\n```json\n{reply}\n```"
+
+    assert utils.parse_summary(reply) == summary
+    assert utils.parse_title(reply) == "Examples"
 
 
 def test_intro_node_holds_the_pages_a_parent_opens_with():
