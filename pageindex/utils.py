@@ -679,6 +679,14 @@ def get_json_content(response):
     return json_content
          
 
+def _drop_trailing_commas(json_content):
+    """Remove commas that sit before a closing bracket or brace, with or
+    without whitespace between the comma and the closer. Small local models
+    (e.g. qwen2.5:7b behind Ollama) emit `…, }` and `…, ]` next to the bare
+    `…,}` / `…,]` forms the old replace() pair missed (#195)."""
+    return re.sub(r',\s*([}\]])', r'\1', json_content)
+
+
 def extract_json(content):
     try:
         # First, try to extract JSON enclosed within ```json and ```
@@ -703,7 +711,7 @@ def extract_json(content):
         # Try to clean up the content further if initial parsing fails
         try:
             # Remove any trailing commas before closing brackets/braces
-            json_content = json_content.replace(',]', ']').replace(',}', '}')
+            json_content = _drop_trailing_commas(json_content)
             return json.loads(json_content)
         except Exception:
             logging.error("Failed to parse JSON even after cleanup")
@@ -1553,7 +1561,7 @@ def _reply_json(reply):
     obj = text[start:end + 1]
     collapsed = ' '.join(obj.split())
     # repairs, tried only once the reply fails to parse as written
-    for candidate in (obj, collapsed, collapsed.replace(',]', ']').replace(',}', '}')):
+    for candidate in (obj, collapsed, _drop_trailing_commas(collapsed)):
         try:
             return json.loads(candidate)
         except json.JSONDecodeError:
