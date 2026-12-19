@@ -812,6 +812,20 @@ def test_local_resolve_citations(local_client, indexed_doc):
     }
 
 
+def test_resolve_citations_accepts_spaces_around_equals(local_client, monkeypatch):
+    monkeypatch.setattr(local_client, "get_document",
+                        lambda doc_id: {"name": "sample.pdf"})
+    answer = ('<cite doc = "sample.pdf" page= "1" box ="0.1,0.2,0.5,0.4">Figure</cite> '
+              '<cite doc="sample.pdf" page="1" box="0.1,0.2,0.5,0.4"/>')
+    result = local_client.resolve_citations(answer, doc_id="d-1")
+    assert result["answer"] == ("[[1]](#pageindex-citation-01)Figure "
+                                "[[1]](#pageindex-citation-01)")
+    assert result["citations"] == [
+        {"anchor": "pageindex-citation-01", "index": 1,
+         "document": "sample.pdf", "doc_id": "d-1", "page": 1,
+         "box": [0.1, 0.2, 0.5, 0.4]}]
+
+
 def test_local_paths_and_images(local_client, indexed_doc):
     """Local documents have no folders and no stored images: a document's
     path is its name, and the folder and image lookups refuse."""
