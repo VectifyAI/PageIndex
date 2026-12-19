@@ -65,7 +65,7 @@ def _parse_pages(pages: Union[str, int, tuple[int, int]]) -> list[int]:
 _OLD_CITATION_RE = re.compile(
     r"<doc=([^;<>]+);page=(\d+)(?:;block(?:_id)?=([^;<>]+))?>")
 _CITE_TAG_RE = re.compile(r"<cite\s([^<>]*)>(?:(?P<inner>[^<>]*)</cite>)?")
-_CITE_ATTR_RE = re.compile(r"""\b(\w+)=(["'])(.*?)\2""", re.S)
+_CITE_ATTR_RE = re.compile(r"""\b(\w+)\s*=\s*(["'])(.*?)\2""", re.S)
 
 
 _CitationKey = tuple[str, int, Optional[str], Optional[tuple[float, ...]]]
