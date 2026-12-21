@@ -880,6 +880,16 @@ def _refuse_skeleton(extra_body) -> None:
             f"{' / '.join(use)} instead.")
 
 
+def _takes_pictures(model_name: str) -> bool:
+    """False for a model LiteLLM's map holds and does not mark as taking
+    pictures: sent one, it would refuse the whole request. One the map lacks
+    is taken to be new, and new models see."""
+    import litellm
+    entries = [entry for entry in map(litellm.model_cost.get, (
+        model_name, model_name.rsplit("/", 1)[-1])) if entry]
+    return not entries or any(entry.get("supports_vision") for entry in entries)
+
+
 def _openai_agent(client, protocol: str, model_name: str, instructions: str,
                   temperature, top_p, doc_ids=None, cache_key=None,
                   reasoning=None, reasoning_effort=None, extra_body=None,
@@ -972,7 +982,9 @@ def _openai_agent(client, protocol: str, model_name: str, instructions: str,
         name="PageIndex",
         instructions=instructions,
         tools=build_openai_tools(client, doc_ids=doc_ids,
-                                 collection=collection, seen=seen),
+                                 collection=collection, seen=seen,
+                                 pictures=(protocol != "chat"
+                                           or _takes_pictures(model_name))),
         model=model,
         model_settings=settings,
     )

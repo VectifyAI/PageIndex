@@ -1,33 +1,49 @@
-"""An MCP server over stdio for a library: `pageindex mcp`."""
+"""An MCP server over stdio for a local library: `pageindex mcp`. Its tools are the
+ones a local chat has (agent_tools), those that only read."""
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from ._version import sdk_version
-from .library import TOOLS, Library
-
-INSTRUCTIONS = (
-    "PageIndex reads the user's local PDF library. A document is addressed by its "
-    "`path`: copy it as a tool gave it. Read pages before you answer from them, and "
-    "cite the document's path and the page number."
-)
+from .agent_tools import AGENT_INSTRUCTIONS, _tool_specs
+from .client import PageIndexLocalClient
 
 
-def server(library: Library):
-    """The library's tools as a server of the installed mcp, 1.x or 2.x: the two
+class _Reader(PageIndexLocalClient):
+    """A client to read a store with: without the settings of the models that
+    index and answer, whose libraries a server need not load."""
+
+    def __init__(self, store):
+        from .local_api import LocalAPI
+        self._api = LocalAPI("", store=store)
+
+
+def server(store):
+    """The store's tools as a server of the installed mcp, 1.x or 2.x: the two
     take their handlers differently."""
     import anyio.to_thread
     from mcp import types
     from mcp.server.lowlevel import Server
 
-    tools = types.ListToolsResult.model_validate({"tools": TOOLS})
+    annotations: "dict[str, Any]" = {}
+    specs = _tool_specs(_Reader(store), annotations=annotations)
+    invoke = {name: call for name, _, _, call in specs}
+    tools = types.ListToolsResult.model_validate({"tools": [
+        {"name": name, "description": description, "inputSchema": schema,
+         "annotations": annotations.get(name)}
+        for name, description, schema, _ in specs]})
 
     async def call(name: str, arguments: "dict[str, Any] | None"):
-        content, is_error = await anyio.to_thread.run_sync(library.call, name, arguments)
+        if name in invoke:
+            content, is_error = await anyio.to_thread.run_sync(invoke[name], arguments or {})
+        else:
+            content, is_error = [{"type": "text", "text": json.dumps(
+                {"error": f"Unknown tool: {name}", "available_tools": list(invoke)})}], True
         return types.CallToolResult.model_validate(
             {"content": content, "isError": is_error})
 
-    about = {"version": sdk_version(), "instructions": INSTRUCTIONS}
+    about = {"version": sdk_version(), "instructions": AGENT_INSTRUCTIONS}
     if hasattr(Server, "call_tool"):  # 1.x
         made = Server("pageindex", **about)
 
@@ -50,13 +66,13 @@ def server(library: Library):
     return Server("pageindex", on_list_tools=list_v2, on_call_tool=call_v2, **about)
 
 
-def serve(library: Library) -> None:
-    """Serves the library on stdin and stdout until stdin closes."""
+def serve(store) -> None:
+    """Serves the store on stdin and stdout until stdin closes."""
     import anyio
     from mcp.server.stdio import stdio_server
 
     async def run():
-        made = server(library)
+        made = server(store)
         async with stdio_server() as (read, write):
             await made.run(read, write, made.create_initialization_options())
     anyio.run(run)

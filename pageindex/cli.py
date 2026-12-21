@@ -9,21 +9,18 @@ from .errors import PageIndexAPIError
 
 
 def _mcp(arguments) -> None:
-    from .library import Library
     from .library_mcp import serve
-    from .local_pages import library_path
+    from .local_store import open_store
+    from .pagedb_store import open_library
     if arguments.library:
-        library = Library.open(arguments.library)
+        store = open_library(arguments.library)
     else:
-        folder = library_path(arguments.storage_path)
-        try:
-            library = Library.open(folder)
-        except PageIndexAPIError as e:
+        store = open_store(arguments.storage_path)
+        if not store.exists():
             raise PageIndexAPIError(
-                f"{e}. Submit a document with pageindex[pagedb] installed first, or "
-                "pass --storage-path with the full path of the client's storage_path."
-                if not folder.exists() else str(e)) from e
-    serve(library)
+                f"No documents at {arguments.storage_path}. Submit one first, or pass "
+                "--storage-path with the full path of the client's storage_path.")
+    serve(store)
 
 
 def main(argv: "list[str] | None" = None) -> int:

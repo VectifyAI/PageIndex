@@ -1,0 +1,220 @@
+"""Local documents kept in PageDB, a collection of PDFs in one folder:
+``pip install "pageindex[pagedb]"``. The methods are those of local_store's DocStore.
+
+The collection may also be one that another program keeps, whose documents may be
+waiting to be processed, or have an outline still being built."""
+from __future__ import annotations
+
+import json
+from importlib.util import find_spec
+from pathlib import Path
+
+from .errors import PageIndexAPIError
+from .local_search import is_unspaced, search
+from .local_store import PAGE_SIDE, locked
+
+#: The key in a PageDB document's metadata for what this SDK keeps of its own. It
+#: is there and empty while the document is being submitted.
+_OURS = "pageindex"
+#: The stage in which a program that builds outlines records how far it is.
+_OUTLINE_STAGE = "outline"
+#: The most pages one question is given, best first, of all that have its words.
+_MOST_HITS = 10_000
+
+
+def installed() -> bool:
+    spec = find_spec("pagedb")
+    # A folder of that name, as under storage_path=".", imports with no origin.
+    return spec is not None and spec.origin is not None
+
+
+def library_path(storage_path) -> Path:
+    """The collection's folder, for local mode's ``storage_path``."""
+    return Path(storage_path).expanduser() / "pagedb" / "documents"
+
+
+class PageDBStore:
+    """Opens the collection for each call, which takes under a millisecond, so a
+    client stays picklable and safe to fork."""
+
+    def __init__(self, folder: Path):
+        self._folder = folder
+
+    def exists(self) -> bool:
+        return (self._folder / "collection.db").is_file()
+
+    def _collection(self):
+        import pagedb
+        return pagedb.PageDB(self._folder.parent).create_collection(
+            self._folder.name, exist_ok=True)
+
+    def _document(self, doc_id: str):
+        """The document, or None when there is none, or none yet."""
+        if not (self.exists() and isinstance(doc_id, str)):
+            return None
+        import pagedb
+        try:
+            document = self._collection().get_document(doc_id)
+        except pagedb.NotFoundError:
+            return None
+        return None if document.metadata.get(_OURS) == {} else document
+
+    def lock(self):
+        return locked(self._folder.parent)
+
+    # ── documents ──
+    def add_pdf(self, doc_id: str, pdf: str) -> "list[str] | None":
+        collection = self._collection()
+        collection.configure(max_side=PAGE_SIDE)
+        document = collection.add_document(
+            pdf, id=doc_id, path=f"{doc_id}.pdf", metadata={_OURS: {}})
+        return [page.text or "" for page in document]
+
+    def save_document(self, doc_id: str, meta: dict, tree: list, pages: list) -> None:
+        """Of the document ``add_pdf`` left: PageDB has the pages already."""
+        document = self._collection().get_document(doc_id)
+        document.set_outline(_encodable(tree))
+        document.move(_path(meta))
+        document.update_metadata({_OURS: _encodable({
+            key: meta[key] for key in ("description", "createdAt", "metadata", "mode")})})
+
+    def update_meta(self, doc_id: str, **changes) -> None:
+        document = self._document(doc_id)
+        if "metadata" in changes:
+            document.update_metadata({_OURS: _encodable({
+                **document.metadata[_OURS], "metadata": changes["metadata"]})})
+        if "folderId" in changes:
+            document.move(_path({"name": document.filename, **changes}))
+
+    def get_meta(self, doc_id: str) -> "dict | None":
+        document = self._document(doc_id)
+        return None if document is None else _meta(document)
+
+    def get_tree(self, doc_id: str) -> "list | None":
+        document = self._document(doc_id)
+        if document is None:
+            return None
+        if _OURS in document.metadata:
+            return document.get_outline("json") or []
+        # Another program's outline may have any shape: PageDB finds the headings.
+        return _nested(document.get_outline("headings") or [])
+
+    def outline_building(self, doc_id: str) -> bool:
+        document = self._document(doc_id)
+        return document is not None and any(
+            stage["name"] == _OUTLINE_STAGE and stage["status"] in ("pending", "running")
+            for stage in document.get_stages())
+
+    def get_pages(self, doc_id: str) -> "list | None":
+        document = self._document(doc_id)
+        return None if document is None else [
+            {"page_index": page.number, "markdown": page.text or ""} for page in document]
+
+    def list_metas(self) -> "list[dict]":
+        if not self.exists():
+            return []
+        # Last added first: another program's may have been added in the same second.
+        return [_meta(document) for document in reversed(self._collection().list_documents())
+                if document.metadata.get(_OURS) != {}]
+
+    def delete_document(self, doc_id: str) -> bool:
+        return self.exists() and self._collection().delete_document(doc_id)
+
+    # ── folders ──
+    def folders(self) -> "list[str]":
+        def paths(tree):
+            for folder in tree["folders"].values():
+                yield folder["path"]
+                yield from paths(folder)
+        return sorted(paths(self._collection().get_folder_tree())) if self.exists() else []
+
+    def create_folder(self, path: str) -> None:
+        self._collection().create_folder(path)
+
+    def delete_folder(self, path: str) -> None:
+        self._collection().delete_folder(path, recursive=True)
+
+    # ── search and pictures ──
+    def search(self, questions: "list[str]", doc_ids: "list[str]") -> list:
+        if not doc_ids:
+            return [[] for _ in questions]
+        collection = self._collection()
+        if any(map(is_unspaced, questions)):
+            return search(questions, (
+                (doc_id, page.number, page.text or "")
+                for doc_id in doc_ids for page in collection.get_document(doc_id)))
+        import pagedb
+        within = collection.get_document(doc_ids[0]) if len(doc_ids) == 1 else collection
+        wanted = set(doc_ids)
+        return [[(hit.doc_id, hit.page_number, hit.score, " ".join(
+                  hit.snippet.replace(pagedb.MATCH_START, "")
+                  .replace(pagedb.MATCH_END, "").split()))
+                 for hit in within.search_pages(question, limit=_MOST_HITS)
+                 if hit.doc_id in wanted] for question in questions]
+
+    def picture_pages(self, doc_id: str) -> "list[int]":
+        return [page.number for page in self._document(doc_id) if page.read_as == "image"]
+
+    def draw(self, doc_id: str, page: int, box=None, max_side: int = PAGE_SIDE,
+             dpi: "int | None" = None) -> "tuple[bytes, str]":
+        row = self._document(doc_id).get_page(page)
+        if box is None and dpi is None and row.read_as == "image":
+            picture = row.image  # stored when the document was added
+        else:
+            picture = row.render(region=box, max_side=max_side, dpi=dpi, format="jpeg")
+        return picture.data, picture.media_type
+
+
+def open_library(path) -> PageDBStore:
+    """The library in a collection's folder, which must be there: a mistyped path
+    is an error, never a new, empty library."""
+    store = PageDBStore(Path(path).expanduser().absolute())
+    if not store.exists():
+        raise PageIndexAPIError(f"No library at {store._folder}")
+    if not installed():
+        raise PageIndexAPIError(
+            'Reading a library needs PageDB: pip install "pageindex[pagedb]"')
+    import pagedb
+    try:
+        store._collection()
+    except (pagedb.PageDBError, ValueError) as e:
+        raise PageIndexAPIError(f"Cannot open the library at {store._folder}: {e}") from e
+    return store
+
+
+def _path(meta: dict) -> str:
+    return "/".join(filter(None, (meta.get("folderId"), meta["name"])))
+
+
+def _meta(document) -> dict:
+    ours = document.metadata.get(_OURS)
+    status = document.status
+    return {
+        "id": document.id,
+        "name": document.filename,
+        "description": None,
+        "status": "completed" if status == "ready" else status,
+        "error": document.error,
+        "createdAt": document.created_at,
+        "pageNum": document.page_count or 0,
+        "folderId": document.path.rpartition("/")[0] or None,
+        **(ours or {"metadata": document.metadata or None}),
+    }
+
+
+def _encodable(value):
+    """``value`` with each lone surrogate replaced, which PageDB refuses."""
+    return json.loads(json.dumps(value, ensure_ascii=False).encode("utf-8", "replace"))
+
+
+def _nested(headings: "list[dict]") -> list:
+    """PageDB's {title, level, page} headings as a tree."""
+    tree: list = []
+    above: "list[tuple[int, list]]" = []
+    for heading in headings:
+        while above and above[-1][0] >= heading["level"]:
+            above.pop()
+        node = {"title": heading["title"], "start_index": heading["page"], "nodes": []}
+        (above[-1][1] if above else tree).append(node)
+        above.append((heading["level"], node["nodes"]))
+    return tree

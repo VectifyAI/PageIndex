@@ -103,6 +103,6 @@ def sample_pdf(tmp_path):
 
 @pytest.fixture
 def without_pagedb(monkeypatch):
-    """The default install, whose page text is PyPDF2's."""
-    from pageindex import local_pages
-    monkeypatch.setattr(local_pages, "installed", lambda: False)
+    """The default install: documents kept as JSON, their page text PyPDF2's."""
+    from pageindex import pagedb_store
+    monkeypatch.setattr(pagedb_store, "installed", lambda: False)
