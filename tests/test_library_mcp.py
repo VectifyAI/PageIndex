@@ -3,6 +3,7 @@ PageDB library that another program keeps."""
 import json
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -82,6 +83,18 @@ def test_another_programs_library(call):
                            ("get_page_content", {"pages": "1"}),
                            ("view_pages", {"pages": "1"}), ("get_document_structure", {})):
             assert "Current status" in call(name, path=path, **more)["error"]
+
+
+def test_better_matches_elsewhere_do_not_hide_a_folders_documents(collection, call,
+                                                                  monkeypatch):
+    ours = type(collection).search_pages
+
+    def search_pages(self, text, *, limit):
+        elsewhere = SimpleNamespace(doc_id="doc_big", page_number=1, score=9.0, snippet="")
+        return ([elsewhere] * 100_000 + ours(self, text))[:limit]
+    monkeypatch.setattr(type(collection), "search_pages", search_pages)
+    found = call("search_documents", questions=["pears"], path="Research")
+    assert len(_paths(found["results"][0])) == 3
 
 
 def test_an_outline_is_waited_for(collection, call, monkeypatch):

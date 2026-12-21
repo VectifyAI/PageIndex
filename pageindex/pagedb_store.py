@@ -6,6 +6,7 @@ waiting to be processed, or have an outline still being built."""
 from __future__ import annotations
 
 import json
+import sys
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -18,8 +19,6 @@ from .local_store import PAGE_SIDE, locked
 _OURS = "pageindex"
 #: The stage in which a program that builds outlines records how far it is.
 _OUTLINE_STAGE = "outline"
-#: The most pages one question is given, best first, of all that have its words.
-_MOST_HITS = 10_000
 
 
 def installed() -> bool:
@@ -146,10 +145,11 @@ class PageDBStore:
         import pagedb
         within = collection.get_document(doc_ids[0]) if len(doc_ids) == 1 else collection
         wanted = set(doc_ids)
+        # No limit: the best pages of the library may all be of documents not wanted.
         return [[(hit.doc_id, hit.page_number, hit.score, " ".join(
                   hit.snippet.replace(pagedb.MATCH_START, "")
                   .replace(pagedb.MATCH_END, "").split()))
-                 for hit in within.search_pages(question, limit=_MOST_HITS)
+                 for hit in within.search_pages(question, limit=sys.maxsize)
                  if hit.doc_id in wanted] for question in questions]
 
     def picture_pages(self, doc_id: str) -> "list[int]":
