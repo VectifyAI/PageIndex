@@ -15,7 +15,8 @@ import re
 from pathlib import Path
 from typing import Any, Callable
 
-from .agent_tools import _MAX_PAGES_VIEWED, _VIEW_PAGES
+from .agent_tools import (_MAX_PAGES_VIEWED, _PICTURE_NOT_SEEN_NOTE, _VIEW_PAGES,
+                          _format_page_spec, _picture_option)
 from .errors import PageIndexAPIError
 from .local_pages import draw
 
@@ -113,8 +114,10 @@ TOOLS: "list[dict[str, Any]]" = [
     _tool(
         "get_page_content",
         f"The text of some pages of a document, at most {_MAX_PAGES} pages a call. "
-        "A scan or a chart has little or no text here: see it with view_pages. Cite "
-        "what you use by the document's path and the page number.",
+        "A page that is a picture (a scan or a chart, whose text may be incomplete) "
+        f"comes with its picture, at most {_MAX_PAGES_VIEWED} pictures a call: the "
+        "answer names any further picture pages for view_pages. Cite what you use by "
+        "the document's path and the page number.",
         ("path", "pages"),
         path=_DOCUMENT_PATH,
         pages={"type": "string",
@@ -266,7 +269,20 @@ class Library:
 
     def _get_page_content(self, path: str, pages: str) -> dict:
         document = self._readable(path)
-        return _texts(document, _page_numbers(pages, document.page_count, _MAX_PAGES))
+        numbers = _page_numbers(pages, document.page_count, _MAX_PAGES)
+        result = _texts(document, numbers)
+        pictured = [page.number for page in document.get_page(numbers)
+                    if page.read_as == "image"]
+        if not pictured:
+            return result
+        attached, unattached = pictured[:_MAX_PAGES_VIEWED], pictured[_MAX_PAGES_VIEWED:]
+        for page in result["pages"]:
+            if page["page"] in unattached:
+                page["note"] = _PICTURE_NOT_SEEN_NOTE
+        return {**result, "picture_pages": _format_page_spec(pictured),
+                "next_steps": _picture_option(pictured, attached, unattached),
+                "_pictures": [block for page in attached
+                              for block in draw(document, document.path, page)]}
 
     def _view_pages(self, path: str, pages: str, box: "dict | None" = None) -> dict:
         document = self._readable(path)

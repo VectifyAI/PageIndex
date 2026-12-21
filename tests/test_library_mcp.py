@@ -114,6 +114,23 @@ def test_view_pages(call):
     assert "Research/plain.pdf" in label["text"] and zoomed["data"] != pictures[1]["data"]
 
 
+def test_picture_pages_come_with_their_pictures(collection):
+    collection.add_document(build_pdf([LINES] + ["A chart of pears"] * 6), path="charts.pdf")
+    library = Library.open(collection.path)
+
+    def read(pages):
+        (first, *pictures), _ = library.call(
+            "get_page_content", {"path": "charts.pdf", "pages": pages})
+        return json.loads(first["text"]), pictures
+    answer, pictures = read("1-7")
+    assert answer["picture_pages"] == "2-7" and "view_pages" in answer["next_steps"]
+    assert [block["text"] for block in pictures[::2]] == [
+        f"Page {page} of charts.pdf:" for page in range(2, 7)]
+    assert ["note" in page for page in answer["pages"]] == [False] * 6 + [True]
+    answer, pictures = read("1")
+    assert "picture_pages" not in answer and not pictures
+
+
 @pytest.mark.parametrize("name, arguments, code", [
     ("browse_documents", {"path": "Nowhere"}, "NOT_FOUND"),
     ("browse_documents", {"recursive": "yes"}, "INVALID_INPUT"),
