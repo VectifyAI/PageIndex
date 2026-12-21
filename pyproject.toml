@@ -20,6 +20,7 @@ keywords = ["rag", "document", "retrieval", "llm", "pageindex", "vectorless"]
 packages = [{ include = "pageindex" }]
 include = [
     { path = "pageindex/config.yaml", format = ["sdist", "wheel"] },
+    { path = "pageindex/cloud_mcp.json", format = ["sdist", "wheel"] },
     { path = "pageindex/flash/data/*.json", format = ["sdist", "wheel"] },
 ]
 exclude = ["pageindex/flash/assets"]
