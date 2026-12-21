@@ -841,13 +841,13 @@ def _get_document_structure(client, path: str, part: int = 1,
         return error
     assert entry is not None
     waited = wait_for_completion and entry.get("status") not in ("completed", "failed")
+    deadline = time.monotonic() + _TOOL_WAIT_TIMEOUT  # for the document and its outline
     entry = _await_completion(client, entry, wait_for_completion)
     if entry.get("status") != "completed":
         return _not_ready_error(path, entry.get("status"),
                                 "structure retrieval",
                                 waited and entry.get("status") != "failed")
 
-    deadline = time.monotonic() + _TOOL_WAIT_TIMEOUT
     try:
         while True:
             # Asked before the outline is read: one finished in between is read.

@@ -109,6 +109,22 @@ def test_an_outline_is_waited_for(collection, call, monkeypatch):
     assert "Pears" in answer["structure"]
 
 
+def test_a_document_and_its_outline_are_waited_for_3_minutes_in_all(collection, call,
+                                                                    monkeypatch):
+    queued, waited = collection.get_document_at("queued.pdf"), [0.0]
+
+    def sleep(seconds):
+        waited[0] += seconds
+        if waited[0] == 100:
+            queued.process()
+            queued.set_stage("outline", "pending")
+    monkeypatch.setattr("pageindex.agent_tools.time", SimpleNamespace(
+        monotonic=lambda: waited[0], sleep=sleep))
+    answer = call("get_document_structure", path="queued.pdf", wait_for_completion=True)
+    assert answer["outline_status"] == "building"
+    assert waited[0] == 180
+
+
 def test_a_library_that_is_not_there_is_not_made(tmp_path, capsys):
     assert cli.main(["mcp", "--library", str(tmp_path / "lib" / "library")]) == 1
     assert "No library at" in capsys.readouterr().err
