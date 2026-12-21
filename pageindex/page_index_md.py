@@ -54,7 +54,8 @@ def extract_nodes_from_markdown(markdown_content):
         if not in_code_block:
             match = re.match(header_pattern, stripped_line)
             if match:
-                title = match.group(2).strip()
+                # Only a space- or tab-separated closing sequence is markup (keep C#).
+                title = re.sub(r'(?:^|[ \t])#+$', '', match.group(2)).strip()
                 level = len(match.group(1))
                 node_list.append({'node_title': title, 'line_num': line_num, 'level': level})
                 continue
