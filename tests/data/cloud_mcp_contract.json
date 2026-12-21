@@ -60,10 +60,10 @@
       "schema": {
         "type": "object",
         "properties": {
-          "doc_name": {
+          "path": {
             "type": "string",
             "minLength": 1,
-            "description": "Copy the `name` field verbatim from a browse_documents() or search_documents() response (case-sensitive, include extension). Example: \"Q3 Report.pdf\". If the response shows two documents with the same name, pass `folder_id` alongside to disambiguate."
+            "description": "The document's `path`, copied verbatim from a browse_documents(), search_documents() or get_document() response (case-sensitive, includes folders and the extension). Example: \"Research/2024/Q3 Report.pdf\". A document at the library root is just its file name."
           },
           "folder_id": {
             "anyOf": [
@@ -74,7 +74,7 @@
                 "type": "null"
               }
             ],
-            "description": "Disambiguator for same-name documents. Copy the `folder_id` from the intended browse/search result; use \"root\" for root-level documents, or \"shared-with-me\"/\"following\" for the read-only folders at the library root; omit if `doc_name` is unique. Copy any folder_id verbatim from a browse_documents()/get_folder_structure() response, never construct one."
+            "description": "Disambiguator for same-name documents. Copy the `folder_id` from the intended browse/search result; use \"root\" for root-level documents, or \"shared-with-me\"/\"following\" for the read-only folders at the library root; omit if `path` is unique. Copy any folder_id verbatim from a browse_documents()/get_folder_structure() response, never construct one."
           },
           "wait_for_completion": {
             "type": "boolean",
@@ -83,7 +83,7 @@
           }
         },
         "required": [
-          "doc_name"
+          "path"
         ]
       }
     },
@@ -96,10 +96,10 @@
       "schema": {
         "type": "object",
         "properties": {
-          "doc_name": {
+          "path": {
             "type": "string",
             "minLength": 1,
-            "description": "Copy the `name` field verbatim from a browse_documents() or search_documents() response (case-sensitive, include extension). Example: \"Q3 Report.pdf\". If the response shows two documents with the same name, pass `folder_id` alongside to disambiguate."
+            "description": "The document's `path`, copied verbatim from a browse_documents(), search_documents() or get_document() response (case-sensitive, includes folders and the extension). Example: \"Research/2024/Q3 Report.pdf\". A document at the library root is just its file name."
           },
           "folder_id": {
             "anyOf": [
@@ -110,7 +110,7 @@
                 "type": "null"
               }
             ],
-            "description": "Disambiguator for same-name documents. Copy the `folder_id` from the intended browse/search result; use \"root\" for root-level documents, or \"shared-with-me\"/\"following\" for the read-only folders at the library root; omit if `doc_name` is unique. Copy any folder_id verbatim from a browse_documents()/get_folder_structure() response, never construct one."
+            "description": "Disambiguator for same-name documents. Copy the `folder_id` from the intended browse/search result; use \"root\" for root-level documents, or \"shared-with-me\"/\"following\" for the read-only folders at the library root; omit if `path` is unique. Copy any folder_id verbatim from a browse_documents()/get_folder_structure() response, never construct one."
           },
           "part": {
             "type": "integer",
@@ -126,7 +126,7 @@
           }
         },
         "required": [
-          "doc_name"
+          "path"
         ]
       }
     },
@@ -139,10 +139,10 @@
       "schema": {
         "type": "object",
         "properties": {
-          "doc_name": {
+          "path": {
             "type": "string",
             "minLength": 1,
-            "description": "Copy the `name` field verbatim from a browse_documents() or search_documents() response (case-sensitive, include extension). Example: \"Q3 Report.pdf\". If the response shows two documents with the same name, pass `folder_id` alongside to disambiguate."
+            "description": "The document's `path`, copied verbatim from a browse_documents(), search_documents() or get_document() response (case-sensitive, includes folders and the extension). Example: \"Research/2024/Q3 Report.pdf\". A document at the library root is just its file name."
           },
           "folder_id": {
             "anyOf": [
@@ -153,7 +153,7 @@
                 "type": "null"
               }
             ],
-            "description": "Disambiguator for same-name documents. Copy the `folder_id` from the intended browse/search result; use \"root\" for root-level documents, or \"shared-with-me\"/\"following\" for the read-only folders at the library root; omit if `doc_name` is unique. Copy any folder_id verbatim from a browse_documents()/get_folder_structure() response, never construct one."
+            "description": "Disambiguator for same-name documents. Copy the `folder_id` from the intended browse/search result; use \"root\" for root-level documents, or \"shared-with-me\"/\"following\" for the read-only folders at the library root; omit if `path` is unique. Copy any folder_id verbatim from a browse_documents()/get_folder_structure() response, never construct one."
           },
           "pages": {
             "type": "string",
@@ -168,7 +168,7 @@
           }
         },
         "required": [
-          "doc_name",
+          "path",
           "pages"
         ]
       }
@@ -180,11 +180,11 @@
         "idempotentHint": true,
         "openWorldHint": false
       },
-      "description": "Permanently delete documents and all associated data. Only invoke when the user explicitly names the documents AND confirms deletion. Returns `results` — one entry per requested document: `{ doc_name, status: \"deleted\" | \"not_found\" | \"failed\", error? }`. Inspect each entry for per-document failures. This action is irreversible.",
+      "description": "Permanently delete documents and all associated data. Only invoke when the user explicitly names the documents AND confirms deletion. Returns `results` — one entry per requested document: `{ path, status: \"deleted\" | \"not_found\" | \"failed\", error? }`. Inspect each entry for per-document failures. This action is irreversible.",
       "schema": {
         "type": "object",
         "properties": {
-          "doc_names": {
+          "paths": {
             "type": "array",
             "items": {
               "type": "string",
@@ -192,7 +192,7 @@
             },
             "minItems": 1,
             "maxItems": 10,
-            "description": "Array of document names to delete. Each name must be copied verbatim from the `name` field of a browse_documents() or search_documents() response (case-sensitive, include extension). Example: [\"Q3 Report.pdf\", \"draft.pdf\"]. Max 10 per call."
+            "description": "Array of document paths to delete. Each must be copied verbatim from the `path` field of a browse_documents() or search_documents() response (case-sensitive, include extension). Example: [\"Q3 Report.pdf\", \"draft.pdf\"]. Max 10 per call."
           },
           "folder_id": {
             "anyOf": [
@@ -203,11 +203,11 @@
                 "type": "null"
               }
             ],
-            "description": "Disambiguator for same-name documents. Copy the `folder_id` from the intended browse/search result; use \"root\" for root-level documents, or \"shared-with-me\"/\"following\" for the read-only folders at the library root; omit if `doc_name` is unique. Copy any folder_id verbatim from a browse_documents()/get_folder_structure() response, never construct one."
+            "description": "Disambiguator for same-name documents. Copy the `folder_id` from the intended browse/search result; use \"root\" for root-level documents, or \"shared-with-me\"/\"following\" for the read-only folders at the library root; omit if `path` is unique. Copy any folder_id verbatim from a browse_documents()/get_folder_structure() response, never construct one."
           }
         },
         "required": [
-          "doc_names"
+          "paths"
         ]
       }
     }

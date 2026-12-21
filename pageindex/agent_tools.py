@@ -51,17 +51,17 @@ _SIMILAR_NAMES_LIMIT = 3
 _TOOL_WAIT_TIMEOUT = 180.0  # "up to 3 minutes", per the wait_for_completion schema
 _TOOL_WAIT_INTERVAL = 5.0
 
-_DOC_NAME_DESCRIPTION = (
-    'Copy the `name` field verbatim from a browse_documents() or '
-    'search_documents() response (case-sensitive, include extension). '
-    'Example: "Q3 Report.pdf". If the response shows two documents with the '
-    'same name, pass `folder_id` alongside to disambiguate.'
+_PATH_DESCRIPTION = (
+    "The document's `path`, copied verbatim from a browse_documents(), "
+    "search_documents() or get_document() response (case-sensitive, includes "
+    'folders and the extension). Example: "Research/2024/Q3 Report.pdf". A '
+    "document at the library root is just its file name."
 )
 _FOLDER_ID_DISAMBIGUATOR_DESCRIPTION = (
     'Disambiguator for same-name documents. Copy the `folder_id` from the '
     'intended browse/search result; use "root" for root-level documents, or '
     '"shared-with-me"/"following" for the read-only folders at the library '
-    'root; omit if `doc_name` is unique. Copy any folder_id verbatim from a '
+    'root; omit if `path` is unique. Copy any folder_id verbatim from a '
     'browse_documents()/get_folder_structure() response, never construct one.'
 )
 _WAIT_FOR_COMPLETION_DESCRIPTION = (
@@ -176,10 +176,10 @@ TOOL_CONTRACT: dict[str, dict[str, Any]] = {
         "schema": {
             "type": "object",
             "properties": {
-                "doc_name": {
+                "path": {
                     "type": "string",
                     "minLength": 1,
-                    "description": _DOC_NAME_DESCRIPTION,
+                    "description": _PATH_DESCRIPTION,
                 },
                 "folder_id": {
                     "anyOf": [{"type": "string"}, {"type": "null"}],
@@ -191,7 +191,7 @@ TOOL_CONTRACT: dict[str, dict[str, Any]] = {
                     "description": _WAIT_FOR_COMPLETION_DESCRIPTION,
                 },
             },
-            "required": ["doc_name"],
+            "required": ["path"],
         },
     },
     "get_document_structure": {
@@ -207,10 +207,10 @@ TOOL_CONTRACT: dict[str, dict[str, Any]] = {
         "schema": {
             "type": "object",
             "properties": {
-                "doc_name": {
+                "path": {
                     "type": "string",
                     "minLength": 1,
-                    "description": _DOC_NAME_DESCRIPTION,
+                    "description": _PATH_DESCRIPTION,
                 },
                 "folder_id": {
                     "anyOf": [{"type": "string"}, {"type": "null"}],
@@ -233,7 +233,7 @@ TOOL_CONTRACT: dict[str, dict[str, Any]] = {
                     "description": _WAIT_FOR_COMPLETION_DESCRIPTION,
                 },
             },
-            "required": ["doc_name"],
+            "required": ["path"],
         },
     },
     "get_page_content": {
@@ -249,10 +249,10 @@ TOOL_CONTRACT: dict[str, dict[str, Any]] = {
         "schema": {
             "type": "object",
             "properties": {
-                "doc_name": {
+                "path": {
                     "type": "string",
                     "minLength": 1,
-                    "description": _DOC_NAME_DESCRIPTION,
+                    "description": _PATH_DESCRIPTION,
                 },
                 "folder_id": {
                     "anyOf": [{"type": "string"}, {"type": "null"}],
@@ -273,7 +273,7 @@ TOOL_CONTRACT: dict[str, dict[str, Any]] = {
                     "description": _WAIT_FOR_COMPLETION_DESCRIPTION,
                 },
             },
-            "required": ["doc_name", "pages"],
+            "required": ["path", "pages"],
         },
     },
     "remove_document": {
@@ -283,21 +283,21 @@ TOOL_CONTRACT: dict[str, dict[str, Any]] = {
             "Permanently delete documents and all associated data. Only invoke "
             "when the user explicitly names the documents AND confirms "
             "deletion. Returns `results` — one entry per requested document: "
-            '`{ doc_name, status: "deleted" | "not_found" | "failed", '
+            '`{ path, status: "deleted" | "not_found" | "failed", '
             "error? }`. Inspect each entry for per-document failures. This "
             "action is irreversible."
         ),
         "schema": {
             "type": "object",
             "properties": {
-                "doc_names": {
+                "paths": {
                     "type": "array",
                     "items": {"type": "string", "minLength": 1},
                     "minItems": 1,
                     "maxItems": 10,
                     "description": (
-                        "Array of document names to delete. Each name must be "
-                        "copied verbatim from the `name` field of a "
+                        "Array of document paths to delete. Each must be "
+                        "copied verbatim from the `path` field of a "
                         "browse_documents() or search_documents() response "
                         "(case-sensitive, include extension). Example: "
                         '["Q3 Report.pdf", "draft.pdf"]. Max 10 per call.'
@@ -308,7 +308,7 @@ TOOL_CONTRACT: dict[str, dict[str, Any]] = {
                     "description": _FOLDER_ID_DISAMBIGUATOR_DESCRIPTION,
                 },
             },
-            "required": ["doc_names"],
+            "required": ["paths"],
         },
     },
 }
@@ -318,7 +318,7 @@ _READ_TOOLS = ("browse_documents", "get_document", "get_document_structure",
 _MANAGEMENT_TOOLS = ("remove_document",)
 
 _MAX_PAGES_VIEWED = 5
-#: The cloud's view_pages, addressed by doc_name: local mode offers it when
+#: The cloud's view_pages, addressed by path: local mode offers it when
 #: pagedb, which draws the pictures, is installed.
 _VIEW_PAGES: dict[str, Any] = {
     "annotations": {"readOnlyHint": True, "openWorldHint": False},
@@ -334,10 +334,10 @@ _VIEW_PAGES: dict[str, Any] = {
     "schema": {
         "type": "object",
         "properties": {
-            "doc_name": {
+            "path": {
                 "type": "string",
                 "minLength": 1,
-                "description": _DOC_NAME_DESCRIPTION,
+                "description": _PATH_DESCRIPTION,
             },
             "pages": {
                 "type": "string",
@@ -371,7 +371,7 @@ _VIEW_PAGES: dict[str, Any] = {
                 ),
             },
         },
-        "required": ["doc_name", "pages"],
+        "required": ["path", "pages"],
     },
 }
 
@@ -467,20 +467,20 @@ def _scope_documents(documents: list[dict[str, Any]],
 
 
 def _resolve_document(
-    client, doc_name: str,
+    client, path: str,
     documents: Optional[list[dict[str, Any]]] = None,
     allowed_ids: Optional[frozenset] = None,
 ) -> "tuple[Optional[dict[str, Any]], Optional[_ToolResult]]":
-    """Resolve doc_name to a list entry. Same-name duplicates resolve to the
+    """Resolve path to a list entry. Same-name duplicates resolve to the
     newest match. Returns (entry, None) or (None, error_payload_pair)."""
     if documents is None:
         documents = _all_documents(client, stop_ids=allowed_ids)
     documents = _scope_documents(documents, allowed_ids)
-    matches = [doc for doc in documents if doc.get("name") == doc_name]
+    matches = [doc for doc in documents if doc.get("name") == path]
     if matches:
         return max(matches, key=lambda d: d.get("createdAt") or ""), None
     names = [str(doc.get("name")) for doc in documents if doc.get("name")]
-    similar = difflib.get_close_matches(str(doc_name), names,
+    similar = difflib.get_close_matches(str(path), names,
                                         n=_SIMILAR_NAMES_LIMIT, cutoff=0.5)
     message = (
         "Document not found. Did you mean: "
@@ -489,11 +489,11 @@ def _resolve_document(
     )
     return None, _failure(
         message,
-        {"doc_name": doc_name, "similar_files": similar},
+        {"doc_name": path, "similar_files": similar},
         {
             "summary": "The requested document does not exist or is not accessible",
             "options": [
-                "Verify the document name is correct",
+                "Verify the document path is correct",
                 "Use browse_documents() to see your recent documents",
                 "Check if the document was deleted",
             ],
@@ -533,12 +533,12 @@ def _await_completion(client, entry: dict[str, Any], wait: bool) -> dict[str, An
     return current
 
 
-def _not_ready_error(doc_name: str, status: Any, operation: str,
+def _not_ready_error(path: str, status: Any, operation: str,
                      timed_out: bool) -> tuple[dict, bool]:
     if status == "failed":
         return _failure(
             f"Document processing failed. Current status: {status}",
-            {"doc_name": doc_name},
+            {"doc_name": path},
             {
                 "summary": "Document processing has failed",
                 "options": [
@@ -552,7 +552,7 @@ def _not_ready_error(doc_name: str, status: Any, operation: str,
     if timed_out:
         return _failure(
             f"Document is still processing. Current status: {status}",
-            {"doc_name": doc_name},
+            {"doc_name": path},
             {
                 "summary": "Document processing timeout",
                 "options": [
@@ -564,7 +564,7 @@ def _not_ready_error(doc_name: str, status: Any, operation: str,
         )
     return _failure(
         f"Document is not ready for {operation}. Current status: {status}",
-        {"doc_name": doc_name},
+        {"doc_name": path},
         {
             "summary": "Document is still processing",
             "options": [
@@ -654,7 +654,7 @@ def _expand_pages(pages) -> list[int]:
 
 
 def _parse_page_spec(
-    pages: str, doc_name: str,
+    pages: str, path: str,
 ) -> "tuple[Optional[list[int]], Optional[_ToolResult]]":
     """Expand '1-3,7' into a sorted, deduplicated page list, or an error."""
     try:
@@ -663,7 +663,7 @@ def _parse_page_spec(
         if exc.code == "too_many":
             return None, _failure(
                 f"Too many pages requested (over {_MAX_REQUESTED_PAGES})",
-                {"doc_name": doc_name},
+                {"doc_name": path},
                 {
                     "summary": "The page specification spans too many pages",
                     "options": [
@@ -676,7 +676,7 @@ def _parse_page_spec(
         if exc.code == "nonpositive":
             return None, _failure(
                 "Invalid page numbers. Page numbers must be positive integers",
-                {"doc_name": doc_name},
+                {"doc_name": path},
                 {
                     "summary": "Invalid page numbers provided",
                     "options": [
@@ -688,7 +688,7 @@ def _parse_page_spec(
             )
         return None, _failure(
             "Invalid page specification format",
-            {"doc_name": doc_name},
+            {"doc_name": path},
             {
                 "summary": "Failed to parse the pages parameter",
                 "options": [
@@ -853,6 +853,7 @@ def _browse_documents(client, folder_id: str = "root", recursive: bool = False,
             page_has_processing = True
         item = {
             "name": doc.get("name") or "Unknown Document",
+            "path": doc.get("name"),
             "description": doc.get("description") or "No description provided",
             "status": status,
             "created_at": _normalize_created_at(doc.get("createdAt")),
@@ -883,7 +884,7 @@ def _browse_documents(client, folder_id: str = "root", recursive: bool = False,
 
     options = []
     if items:
-        options.append("Use get_document() with a document name to view details")
+        options.append("Use get_document() with a document's path to view details")
         options.append(
             "Results returned ≠ correct results. Verify these documents match "
             "the user's actual intent (topic, time period, document type) "
@@ -907,12 +908,12 @@ def _browse_documents(client, folder_id: str = "root", recursive: bool = False,
     return _success(data, {"summary": summary, "options": options})
 
 
-def _get_document(client, doc_name: str, folder_id: Optional[str] = None,
+def _get_document(client, path: str, folder_id: Optional[str] = None,
                   wait_for_completion: bool = False,
                   _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
     if folder_id not in (None, "root"):
         return _folder_unsupported("folder_id")
-    entry, error = _resolve_document(client, doc_name, allowed_ids=_allowed_ids)
+    entry, error = _resolve_document(client, path, allowed_ids=_allowed_ids)
     if error is not None:
         return error
     assert entry is not None
@@ -934,20 +935,20 @@ def _get_document(client, doc_name: str, folder_id: Optional[str] = None,
             if page_num <= 5:
                 suggestions.extend([
                     f"This is a short document with {page_num} pages.",
-                    f'First explore structure: get_document_structure(doc_name: "{name}")',
-                    f'Then extract all content: get_page_content(doc_name: "{name}", pages: "1-{page_num}")',
+                    f'First explore structure: get_document_structure(path: "{name}")',
+                    f'Then extract all content: get_page_content(path: "{name}", pages: "1-{page_num}")',
                 ])
             elif page_num <= STRUCTURE_FIRST_PAGE_THRESHOLD:
                 suggestions.extend([
                     f"This document has {page_num} pages.",
-                    f'First explore structure: get_document_structure(doc_name: "{name}")',
-                    f'Then extract key pages: get_page_content(doc_name: "{name}", pages: "1,5,10")',
+                    f'First explore structure: get_document_structure(path: "{name}")',
+                    f'Then extract key pages: get_page_content(path: "{name}", pages: "1,5,10")',
                 ])
             else:
                 suggestions.extend([
                     f"This is a large document with {page_num} pages.",
-                    f'First explore structure: get_document_structure(doc_name: "{name}")',
-                    f'Then target specific sections: get_page_content(doc_name: "{name}", pages: "1-3")',
+                    f'First explore structure: get_document_structure(path: "{name}")',
+                    f'Then target specific sections: get_page_content(path: "{name}", pages: "1-3")',
                 ])
     else:
         suggestions.append("Document processing failed. Index the document "
@@ -955,6 +956,7 @@ def _get_document(client, doc_name: str, folder_id: Optional[str] = None,
 
     data: dict[str, Any] = {
         "name": name,
+        "path": entry.get("name"),
         "description": entry.get("description") or "No description provided",
         "status": status,
         "created_at": _normalize_created_at(entry.get("createdAt")),
@@ -975,20 +977,20 @@ def _get_document(client, doc_name: str, folder_id: Optional[str] = None,
     })
 
 
-def _get_document_structure(client, doc_name: str,
+def _get_document_structure(client, path: str,
                             folder_id: Optional[str] = None, part: int = 1,
                             wait_for_completion: bool = False,
                             _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
     if folder_id not in (None, "root"):
         return _folder_unsupported("folder_id")
-    entry, error = _resolve_document(client, doc_name, allowed_ids=_allowed_ids)
+    entry, error = _resolve_document(client, path, allowed_ids=_allowed_ids)
     if error is not None:
         return error
     assert entry is not None
     waited = wait_for_completion and entry.get("status") not in ("completed", "failed")
     entry = _await_completion(client, entry, wait_for_completion)
     if entry.get("status") != "completed":
-        return _not_ready_error(doc_name, entry.get("status"),
+        return _not_ready_error(path, entry.get("status"),
                                 "structure retrieval",
                                 waited and entry.get("status") != "failed")
 
@@ -999,12 +1001,12 @@ def _get_document_structure(client, doc_name: str,
     except PageIndexAPIError as exc:
         return _failure(
             f"Failed to retrieve document structure: {exc}",
-            {"doc_name": doc_name},
+            {"doc_name": path},
             {
                 "summary": "Failed to retrieve document structure due to an error",
                 "options": [
                     "The document may not exist or is not accessible",
-                    "Check if the document name is correct",
+                    "Check if the document path is correct",
                     "Try again in a few moments",
                 ],
             },
@@ -1013,7 +1015,7 @@ def _get_document_structure(client, doc_name: str,
     if tree is None:
         return _failure(
             "Structure not available for this document",
-            {"doc_name": doc_name},
+            {"doc_name": path},
             {
                 "summary": "Structure not available for this document",
                 "options": [
@@ -1035,7 +1037,7 @@ def _get_document_structure(client, doc_name: str,
 
     if total_parts == 1:
         return _success(
-            {"doc_name": doc_name, "structure": chunks[0]},
+            {"doc_name": path, "path": path, "structure": chunks[0]},
             {
                 "summary": "Document structure retrieved successfully.",
                 "options": [
@@ -1063,7 +1065,8 @@ def _get_document_structure(client, doc_name: str,
     )
     return _success(
         {
-            "doc_name": doc_name,
+            "doc_name": path,
+            "path": path,
             "total_parts": total_parts,
             "structure": chunks[current - 1],
             "pagination": {
@@ -1076,25 +1079,25 @@ def _get_document_structure(client, doc_name: str,
     )
 
 
-def _get_page_content(client, doc_name: str, pages: str,
+def _get_page_content(client, path: str, pages: str,
                       folder_id: Optional[str] = None,
                       wait_for_completion: bool = False,
                       _allowed_ids: Optional[frozenset] = None,
                       _pictures: bool = True) -> tuple[dict, bool]:
     if folder_id not in (None, "root"):
         return _folder_unsupported("folder_id")
-    entry, error = _resolve_document(client, doc_name, allowed_ids=_allowed_ids)
+    entry, error = _resolve_document(client, path, allowed_ids=_allowed_ids)
     if error is not None:
         return error
     assert entry is not None
     waited = wait_for_completion and entry.get("status") not in ("completed", "failed")
     entry = _await_completion(client, entry, wait_for_completion)
     if entry.get("status") != "completed":
-        return _not_ready_error(doc_name, entry.get("status"),
+        return _not_ready_error(path, entry.get("status"),
                                 "page content retrieval",
                                 waited and entry.get("status") != "failed")
 
-    requested, error = _parse_page_spec(pages, doc_name)
+    requested, error = _parse_page_spec(pages, path)
     if error is not None:
         return error
     assert requested is not None
@@ -1105,11 +1108,11 @@ def _get_page_content(client, doc_name: str, pages: str,
     except PageIndexAPIError as exc:
         return _failure(
             f"Failed to retrieve page content: {exc}",
-            {"doc_name": doc_name},
+            {"doc_name": path},
             {
                 "summary": "Unable to retrieve page content due to a service issue.",
                 "options": [
-                    "Verify the document name is correct using browse_documents()",
+                    "Verify the document path is correct using browse_documents()",
                     "Check if the document processing is complete with get_document()",
                     "Ensure the requested page numbers are valid",
                 ],
@@ -1131,7 +1134,7 @@ def _get_page_content(client, doc_name: str, pages: str,
             f"All requested pages are out of range. Document has {max_page} "
             f"pages, but you requested pages: {_format_page_spec(out_of_range)}",
             {
-                "doc_name": doc_name,
+                "doc_name": path,
                 "max_pages": max_page,
                 "requested_pages": _format_page_spec(out_of_range),
             },
@@ -1170,7 +1173,7 @@ def _get_page_content(client, doc_name: str, pages: str,
     extra: dict[str, Any] = {}
     if _pictures:
         picture_pages, attached, pictures = _picture_pages(
-            client, doc_id, doc_name, included)
+            client, doc_id, path, included)
         if picture_pages:
             unattached = [page for page in picture_pages if page not in attached]
             for item in content:
@@ -1201,7 +1204,8 @@ def _get_page_content(client, doc_name: str, pages: str,
                    f"page{'' if len(content) == 1 else 's'}.")
     return _success(
         {
-            "doc_name": doc_name,
+            "doc_name": path,
+            "path": path,
             "total_pages": max_page,
             "requested_pages": _format_page_spec(requested),
             "returned_pages": _format_page_spec(included),
@@ -1217,7 +1221,7 @@ _PICTURE_NOT_SEEN_NOTE = (
     "before answering from it.")
 
 
-def _picture_pages(client, doc_id: str, doc_name: str, pages: list[int],
+def _picture_pages(client, doc_id: str, path: str, pages: list[int],
                    ) -> "tuple[list[int], list[int], list]":
     """Those of ``pages`` that are pictures, those whose pictures are attached,
     and the pictures. A failure here must not cost the caller the text."""
@@ -1230,7 +1234,7 @@ def _picture_pages(client, doc_id: str, doc_name: str, pages: list[int],
                     if page.read_as == "image"]
         attached = pictured[:_MAX_PAGES_VIEWED]
         return pictured, attached, [block for page in attached
-                                    for block in _draw(document, doc_name, page)]
+                                    for block in _draw(document, path, page)]
     except Exception:
         logger.warning("Page pictures failed for %s", doc_id, exc_info=True)
         return pictured, [], []
@@ -1253,16 +1257,16 @@ def _picture_option(pictured: list[int], attached: list[int],
             "view_pages() before answering from them.")
 
 
-def _view_pages(client, doc_name: str, pages: str, box: Optional[dict] = None,
+def _view_pages(client, path: str, pages: str, box: Optional[dict] = None,
                 _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
-    requested, error = _parse_page_spec(pages, doc_name)
+    requested, error = _parse_page_spec(pages, path)
     if error is not None:
         return error
     assert requested is not None
     if len(requested) > _MAX_PAGES_VIEWED:
         return _failure(
             f"view_pages() takes at most {_MAX_PAGES_VIEWED} pages at a time, "
-            f"and {len(requested)} were requested", {"doc_name": doc_name},
+            f"and {len(requested)} were requested", {"doc_name": path},
             {"summary": "Too many pages requested",
              "options": [f"Request {_MAX_PAGES_VIEWED} pages or fewer in one call"]},
             "INVALID_INPUT")
@@ -1271,7 +1275,7 @@ def _view_pages(client, doc_name: str, pages: str, box: Optional[dict] = None,
         if len(requested) != 1:
             return _failure(
                 "A `box` is part of one page, so `pages` must name a single page",
-                {"doc_name": doc_name, "pages": pages, "box": box},
+                {"doc_name": path, "pages": pages, "box": box},
                 {"summary": "Invalid pages for a box",
                  "options": ['Pass one page with the box, e.g. pages: "5"',
                              "To see several whole pages, leave the box out"]},
@@ -1283,24 +1287,24 @@ def _view_pages(client, doc_name: str, pages: str, box: Optional[dict] = None,
         if not (0 <= region[0] < region[2] <= 1 and 0 <= region[1] < region[3] <= 1):
             return _failure(
                 "box is not a part of the page",
-                {"doc_name": doc_name, "page": requested[0], "box": box},
+                {"doc_name": path, "page": requested[0], "box": box},
                 {"summary": "Invalid box",
                  "options": ["Use fractions of the page with x0 < x1 and y0 < y1, "
                              'e.g. {"x0": 0, "y0": 0.3, "x1": 1, "y1": 0.6}']},
                 "INVALID_INPUT")
 
-    payload, is_error = _get_page_content(client, doc_name, pages, _pictures=False,
+    payload, is_error = _get_page_content(client, path, pages, _pictures=False,
                                           _allowed_ids=_allowed_ids)
     if is_error:
         return payload, is_error
-    entry, error = _resolve_document(client, doc_name, allowed_ids=_allowed_ids)
+    entry, error = _resolve_document(client, path, allowed_ids=_allowed_ids)
     if error is not None:
         return error
     assert entry is not None
     document = client._api.pages.get(entry["id"])
     if document is None:
         return _failure(
-            "This document has no page pictures", {"doc_name": doc_name},
+            "This document has no page pictures", {"doc_name": path},
             {"summary": "No pictures for this document",
              "options": ["Read its text with get_page_content()",
                          "To have pictures, the user can submit the document "
@@ -1309,65 +1313,65 @@ def _view_pages(client, doc_name: str, pages: str, box: Optional[dict] = None,
     if region is None:
         payload["_pictures"] = [
             block for page in _expand_pages(payload["returned_pages"])
-            for block in _draw(document, doc_name, page)]
+            for block in _draw(document, path, page)]
         return payload, False
     page = requested[0]
     return _success(
-        {"doc_name": doc_name, "page": page, "box": box,
+        {"doc_name": path, "path": path, "page": page, "box": box,
          "returned_pages": str(page),
-         "_pictures": _draw(document, doc_name, page, region)},
+         "_pictures": _draw(document, path, page, region)},
         {"summary": f"Zoomed in on page {page}.",
          "options": ["If what you need is not in this picture, zoom on another "
                      "part of the page"]})
 
 
-def _remove_document(client, doc_names: list[str],
+def _remove_document(client, paths: list[str],
                      folder_id: Optional[str] = None,
                      _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
     if folder_id not in (None, "root"):
         return _folder_unsupported("folder_id")
-    if not isinstance(doc_names, list) or not doc_names:
-        return _failure("At least one document name is required", None,
-                        {"summary": "No document names provided",
-                         "options": ["Pass doc_names as a non-empty array"]},
+    if not isinstance(paths, list) or not paths:
+        return _failure("At least one document path is required", None,
+                        {"summary": "No document paths provided",
+                         "options": ["Pass paths as a non-empty array"]},
                         "INVALID_INPUT")
     # Validate every element before deleting anything: a rejection envelope
     # must mean nothing was destroyed.
-    if not all(isinstance(name, str) and name.strip() for name in doc_names):
+    if not all(isinstance(path, str) and path.strip() for path in paths):
         return _failure(
-            "doc_names must be an array of non-empty document name strings",
+            "paths must be an array of non-empty document path strings",
             None,
-            {"summary": "Invalid document names",
-             "options": ["Copy each name verbatim from a browse_documents() "
+            {"summary": "Invalid document paths",
+             "options": ["Copy each path verbatim from a browse_documents() "
                          "response"]},
             "INVALID_INPUT")
-    doc_names = list(dict.fromkeys(doc_names))
-    if len(doc_names) > 10:
+    paths = list(dict.fromkeys(paths))
+    if len(paths) > 10:
         return _failure("Maximum 10 documents can be deleted at once", None,
                         {"summary": "Too many documents in one call",
                          "options": ["Delete at most 10 documents per call"]},
                         "INVALID_INPUT")
     documents = _all_documents(client, stop_ids=_allowed_ids)
     results = []
-    for doc_name in doc_names:
-        entry, error = _resolve_document(client, doc_name, documents=documents,
+    for path in paths:
+        entry, error = _resolve_document(client, path, documents=documents,
                                          allowed_ids=_allowed_ids)
         if error is not None or entry is None:
-            results.append({"doc_name": doc_name, "status": "not_found"})
+            results.append({"path": path, "doc_name": path, "status": "not_found"})
             continue
         try:
             client.delete_document(entry["id"])
-            results.append({"doc_name": doc_name, "status": "deleted"})
+            results.append({"path": path, "doc_name": path, "status": "deleted"})
         except Exception as exc:
             # Any escape here (OSError, transport errors) would discard the
             # entries for documents already irreversibly deleted.
-            results.append({"doc_name": doc_name, "status": "failed",
+            results.append({"path": path, "doc_name": path, "status": "failed",
                             "error": str(exc)})
     deleted = sum(1 for item in results if item["status"] == "deleted")
     return _success(
         {"results": results},
         {
-            "summary": f"Deleted {deleted} of {len(doc_names)} document(s).",
+            "summary": f"Deleted {deleted} of {len(paths)} document(s).",
             "options": ["Use browse_documents() to review the remaining library"],
         },
     )
@@ -1480,17 +1484,17 @@ _LOCAL_HIDDEN_PARAMS: dict[str, tuple[str, ...]] = {
     "remove_document": ("folder_id",),
 }
 
-_LOCAL_DOC_NAME_DESCRIPTION = (
-    'Copy the `name` field verbatim from a browse_documents() response '
+_LOCAL_PATH_DESCRIPTION = (
+    'Copy the `path` field verbatim from a browse_documents() response '
     '(case-sensitive, include extension). Example: "Q3 Report.pdf". '
-    "Document names are unique in a local library."
+    "A local library has no folders, so a path is the document's file name."
 )
 
 _LOCAL_DESCRIPTIONS: dict[str, str] = {
     "browse_documents": (
         "Primary document retrieval tool — first choice for any "
         "document-related question. Lists your documents newest first with "
-        "names and descriptions; match them against the user's intent and "
+        "paths and descriptions; match them against the user's intent and "
         "page through with `offset: next_offset` (limit up to 50) while "
         "`has_more` is true. "
         'Folder browsing and semantic ranking (sort="relevance") are not '
@@ -1504,13 +1508,13 @@ _LOCAL_DESCRIPTIONS: dict[str, str] = {
 }
 
 _LOCAL_PARAM_DESCRIPTIONS: dict[tuple[str, str], str] = {
-    ("get_document", "doc_name"): _LOCAL_DOC_NAME_DESCRIPTION,
-    ("get_document_structure", "doc_name"): _LOCAL_DOC_NAME_DESCRIPTION,
-    ("get_page_content", "doc_name"): _LOCAL_DOC_NAME_DESCRIPTION,
-    ("view_pages", "doc_name"): _LOCAL_DOC_NAME_DESCRIPTION,
-    ("remove_document", "doc_names"): (
-        "Array of document names to delete. Each name must be copied "
-        "verbatim from the `name` field of a browse_documents() response "
+    ("get_document", "path"): _LOCAL_PATH_DESCRIPTION,
+    ("get_document_structure", "path"): _LOCAL_PATH_DESCRIPTION,
+    ("get_page_content", "path"): _LOCAL_PATH_DESCRIPTION,
+    ("view_pages", "path"): _LOCAL_PATH_DESCRIPTION,
+    ("remove_document", "paths"): (
+        "Array of document paths to delete. Each must be copied "
+        "verbatim from the `path` field of a browse_documents() response "
         '(case-sensitive, include extension). Example: ["Q3 Report.pdf", '
         '"draft.pdf"]. Max 10 per call.'
     ),
