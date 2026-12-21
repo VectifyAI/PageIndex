@@ -19,6 +19,15 @@ class _Reader(PageIndexLocalClient):
         self._api = LocalAPI("", store=store)
 
 
+def definitions() -> "list[dict[str, Any]]":
+    """The tools as `tools/list` gives them, for a program that lists them itself:
+    the desktop app does, without starting a server."""
+    annotations: "dict[str, Any]" = {}
+    return [{"name": name, "description": description, "inputSchema": schema,
+             "annotations": annotations[name]}
+            for name, description, schema, _ in _tool_specs(None, annotations=annotations)]
+
+
 def server(store):
     """The store's tools as a server of the installed mcp, 1.x or 2.x: the two
     take their handlers differently."""
@@ -26,13 +35,8 @@ def server(store):
     from mcp import types
     from mcp.server.lowlevel import Server
 
-    annotations: "dict[str, Any]" = {}
-    specs = _tool_specs(_Reader(store), annotations=annotations)
-    invoke = {name: call for name, _, _, call in specs}
-    tools = types.ListToolsResult.model_validate({"tools": [
-        {"name": name, "description": description, "inputSchema": schema,
-         "annotations": annotations.get(name)}
-        for name, description, schema, _ in specs]})
+    invoke = {name: call for name, _, _, call in _tool_specs(_Reader(store))}
+    tools = types.ListToolsResult.model_validate({"tools": definitions()})
 
     async def call(name: str, arguments: "dict[str, Any] | None"):
         if name in invoke:
