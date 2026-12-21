@@ -54,13 +54,14 @@ def _is_picture(page) -> bool:
     with closing(page.get_textpage()) as text:
         if len("".join(text.get_text_bounded().split())) < _MIN_CHARS:
             return True
-    width, height = page.get_size()
-    area = width * height
+    # The page as its objects are placed on it: before it is turned to be shown.
+    left, bottom, right, top = page.get_bbox()
+    area = (right - left) * (top - bottom)
     photos = 0.0
     drawn = None  # the box around every drawing
     for kind, item, (x0, y0, x1, y1) in _objects(
             raw, page.raw, raw.FPDFPage_CountObjects, raw.FPDFPage_GetObject):
-        x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, width), min(y1, height)
+        x0, y0, x1, y1 = max(x0, left), max(y0, bottom), min(x1, right), min(y1, top)
         if x1 <= x0 or y1 <= y0:
             continue
         if kind == raw.FPDF_PAGEOBJ_IMAGE:

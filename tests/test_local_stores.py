@@ -347,6 +347,21 @@ def test_get_page_content_attaches_picture_pages(client, submit, monkeypatch):
     assert "could not be attached" in result["next_steps"]["options"][0]
 
 
+@pytest.mark.parametrize("turned, bottom", [(0, 0), (90, 0), (0, -792)])
+def test_a_chart_at_the_top_is_seen_however_the_page_lies(client, tmp_path, turned, bottom):
+    import pypdfium2 as pdfium
+    lines = b" ".join(b"BT /F1 10 Tf 40 %d Td (Line %d: the harvest costs of apples.) Tj ET"
+                      % (600 - 14 * line, line) for line in range(20))
+    pdf = pdfium.PdfDocument(build_pdf([
+        b"1 0 0 1 0 %d cm %s 50 650 m 550 750 l S" % (bottom, lines), TEXT]))
+    pdf[0].set_mediabox(0, bottom, 612, bottom + 792)
+    pdf[0].set_rotation(turned)
+    pdf.save(str(tmp_path / "chart.pdf"))
+    client.submit_document(str(tmp_path / "chart.pdf"))
+    result, _ = _pictures(client, "get_page_content", path="chart.pdf", pages="1")
+    assert result.get("picture_pages") == "1"
+
+
 def test_view_pages(client, submit):
     submit()
     result, pictures = _pictures(client, "view_pages", path="report.pdf", pages="1-2")
