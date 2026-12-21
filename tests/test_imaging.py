@@ -22,6 +22,23 @@ def test_highlight_region_accepts_bytes():
     assert isinstance(result, Image.Image)
 
 
+def test_highlight_region_keeps_black_ink_visible_on_transparent_png():
+    from io import BytesIO
+    page = Image.new("RGBA", (100, 100), (0, 0, 0, 0))
+    page.putpixel((75, 75), (0, 0, 0, 255))
+    buf = BytesIO()
+    page.save(buf, "PNG")
+
+    result = highlight_region(buf.getvalue(), [0, 0, 500, 500])
+
+    assert result.mode == "RGB"
+    assert result.getpixel((75, 75)) == (0, 0, 0)
+    assert result.getpixel((76, 75)) == (255, 255, 255)
+    assert result.getpixel((25, 25)) == highlight_region(
+        Image.new("RGB", page.size, "white"), [0, 0, 500, 500]
+    ).getpixel((25, 25))
+
+
 def test_highlight_region_invalid_bbox():
     img = Image.new("RGB", (100, 100), "white")
     with pytest.raises(ValueError, match="Invalid bbox"):
