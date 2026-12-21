@@ -4,6 +4,16 @@ from pageindex.page_index_md import extract_nodes_from_markdown
 
 
 class ExtractNodesFromMarkdownTest(unittest.TestCase):
+    def test_atx_closing_hashes_are_not_part_of_the_title(self):
+        source = "## My Section ##  \n# C#\n### C#\t####\n# Issue #42\n# Escaped \\#"
+        nodes, lines = extract_nodes_from_markdown(source)
+
+        self.assertEqual(
+            [node["node_title"] for node in nodes],
+            ["My Section", "C#", "C#", "Issue #42", "Escaped \\#"],
+        )
+        self.assertEqual(lines, source.split("\n"))
+
     def test_skips_bold_heading_with_only_whitespace(self):
         nodes, _ = extract_nodes_from_markdown("**   **\n**Valid heading**")
 
