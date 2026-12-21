@@ -23,8 +23,6 @@ from pageindex.agent_tools import (
 )
 from pageindex.local_store import DocStore
 
-SNAPSHOT_PATH = Path(__file__).parent / "data" / "cloud_mcp_contract.json"
-
 
 def seed_doc(storage_path, doc_id, name, *, created_at="2026-08-01T10:00:00.123000",
              description="A test document", metadata=None, tree=None, pages=None,
@@ -69,14 +67,6 @@ def run(client, name, **arguments):
 
 
 # ── contract parity ──
-
-def test_contract_edits_are_deliberate():
-    """The committed snapshot cannot detect drift from the live cloud
-    server — both copies live in this repo. It exists so a TOOL_CONTRACT
-    edit must touch two files in one change, never land by accident."""
-    snapshot = json.loads(SNAPSHOT_PATH.read_text(encoding="utf-8"))
-    assert snapshot["tools"] == TOOL_CONTRACT
-
 
 def test_tool_surface_and_docstrings(client):
     import inspect

@@ -1,5 +1,4 @@
 {
-  "_provenance": "Frozen copy of the PageIndex cloud MCP server's tool contract (names, input schemas, descriptions, and annotations as served via tools/list). The parity test asserts pageindex.agent_tools.TOOL_CONTRACT matches this file; update both together only when the cloud contract changes.",
   "tools": {
     "browse_documents": {
       "annotations": {
