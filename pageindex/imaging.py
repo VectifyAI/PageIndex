@@ -23,7 +23,7 @@ def highlight_region(
 
     Returns:
         A new PIL Image with a yellow highlight and orange outline
-        over the region.
+        over the region. Transparent pages are rendered on white.
     """
     if isinstance(image, bytes):
         image = PILImage.open(BytesIO(image))
@@ -31,6 +31,9 @@ def highlight_region(
     if scale <= 0 or not (0 <= x0 < x1 <= scale and 0 <= y0 < y1 <= scale):
         raise ValueError(f"Invalid bbox for scale {scale}: {bbox}")
     page = image.convert("RGBA")
+    # Dropping alpha at RGB conversion would expose the hidden color of transparent pixels.
+    if "A" in image.getbands() or "transparency" in image.info:
+        page = PILImage.alpha_composite(PILImage.new("RGBA", page.size, "white"), page)
     width, height = page.size
     rect = (x0 / scale * width, y0 / scale * height,
             x1 / scale * width, y1 / scale * height)
