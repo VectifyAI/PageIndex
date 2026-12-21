@@ -619,7 +619,7 @@ def test_optimize_wins_over_deprecated_optimize_expand(tmp_path, monkeypatch):
 
     monkeypatch.setattr(flash_api, "_optimize", fake_optimize)
     monkeypatch.setattr(flash_api, "extract_toc",
-                        lambda pdf, use_embedded_toc=True: {
+                        lambda pdf, workers=None, use_embedded_toc=True: {
                             "structure": [{"title": "T", "start_index": 1,
                                            "end_index": 1, "nodes": []}],
                             "page_texts": ["body"]})
@@ -739,7 +739,7 @@ def test_optimize_full_skips_expand_without_page_texts(tmp_path, monkeypatch):
 
     monkeypatch.setattr(flash_api, "_optimize", fake_optimize)
     monkeypatch.setattr(flash_api, "extract_toc",
-                        lambda pdf, use_embedded_toc=True: {
+                        lambda pdf, workers=None, use_embedded_toc=True: {
                             "structure": [{"title": "T", "start_index": 1,
                                            "end_index": 1, "nodes": []}]})
     pdf = tmp_path / "doc.pdf"
@@ -764,7 +764,7 @@ def test_optimize_full_skips_expand_on_textless_pages(tmp_path, monkeypatch):
 
     monkeypatch.setattr(flash_api, "_optimize", fake_optimize)
     monkeypatch.setattr(flash_api, "extract_toc",
-                        lambda pdf, use_embedded_toc=True: {
+                        lambda pdf, workers=None, use_embedded_toc=True: {
                             "structure": [{"title": "T", "start_index": 1,
                                            "end_index": 2, "nodes": []}],
                             "page_texts": ["", ""]})
@@ -783,7 +783,7 @@ def test_optimize_expand_warning_names_the_behavior_change(tmp_path,
     from pageindex.flash import api as flash_api
 
     monkeypatch.setattr(flash_api, "extract_toc",
-                        lambda pdf, use_embedded_toc=True: {"structure": []})
+                        lambda pdf, workers=None, use_embedded_toc=True: {"structure": []})
     pdf = tmp_path / "doc.pdf"
     pdf.write_bytes(build_pdf(["x"]))
     with pytest.warns(DeprecationWarning, match="now runs"):
@@ -1621,3 +1621,21 @@ def test_tounicode_parser_gets_past_a_stray_delimiter(stray):
     res = subprocess.run([sys.executable, "-c", code], capture_output=True,
                          cwd=Path(__file__).parent.parent, timeout=15)
     assert res.stdout.strip() == b"{1: 'A', 2: 'B'}", res.stderr.decode()
+
+
+def test_page_index_flash_passes_workers_to_the_parser(monkeypatch):
+    from pageindex.flash import api as flash_api
+    seen = []
+    monkeypatch.setattr(flash_api, "extract_toc",
+                        lambda pdf, workers=None, use_embedded_toc=True:
+                        seen.append(workers) or {"structure": []})
+    flash_api.page_index_flash(str(PDF), summary=False, optimize=False, workers=2)
+    flash_api.page_index_flash(str(PDF), summary=False, optimize=False)
+    assert seen == [2, None]
+
+
+@pytest.mark.parametrize("workers", [0, -1, 1.5, "2"])
+def test_page_index_flash_refuses_bad_workers(workers):
+    from pageindex.flash.api import page_index_flash
+    with pytest.raises(ValueError, match="workers must be a positive int"):
+        page_index_flash(str(PDF), summary=False, optimize=False, workers=workers)
