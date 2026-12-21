@@ -7233,10 +7233,11 @@ def test_chat_citations_managed(monkeypatch):
 
 
 def test_chat_citations_local_documents_use_the_frozen_copy(client, monkeypatch):
-    """Local documents: the frozen copy joins the system prompt the same
-    way (pages are all local content has), by format name too; a format
-    the copy lacks raises."""
+    """Local documents with pagedb installed: the frozen copy joins the
+    system prompt the same way (pages are all local content has), by
+    format name too; a format the copy lacks raises."""
     from pageindex.agent_tools import LOCAL_CITATION_PROMPTS
+    monkeypatch.setattr("pageindex.local_pages.installed", lambda: True)
     seen = []
     monkeypatch.setattr(
         local_chat, "run_chat_completions",

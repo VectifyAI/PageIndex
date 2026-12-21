@@ -2788,12 +2788,13 @@ def test_citation_prompt_cloud_takes_the_servers_formats(monkeypatch, served,
     assert fetched == [by_server.get(fmt, fmt) for fmt in allowed]
 
 
-def test_citation_prompt_local_frozen_copy(client):
-    """Local documents get the SDK's frozen copy of the server's prompt:
-    one text per format, PageIndex chat's cite tags by page by default,
-    only local tools named. "cite", the earlier name of "page", still
-    works and warns."""
+def test_citation_prompt_local_frozen_copy(client, monkeypatch):
+    """Local documents with pagedb installed get the SDK's frozen copy of
+    the server's prompt: one text per format, PageIndex chat's cite tags
+    by page by default, only local tools named. "cite", the earlier name
+    of "page", still works and warns."""
     from pageindex.agent_tools import LOCAL_CITATION_PROMPTS
+    monkeypatch.setattr("pageindex.local_pages.installed", lambda: True)
     assert set(LOCAL_CITATION_PROMPTS) == {"markdown", "cite"}
     assert client.citation_prompt() == LOCAL_CITATION_PROMPTS["cite"]
     assert client.citation_prompt(format="") == LOCAL_CITATION_PROMPTS["cite"]
