@@ -44,7 +44,6 @@ from .mcp_bridge import render_prompt_text, render_text
 logger = logging.getLogger(__name__)
 
 TOOL_RESPONSE_CHAR_LIMIT = 100_000
-STRUCTURE_FIRST_PAGE_THRESHOLD = 20
 
 _CHAR_BUDGET = int(TOOL_RESPONSE_CHAR_LIMIT * 0.95)
 _MAX_REQUESTED_PAGES = 10_000
@@ -52,82 +51,34 @@ _SIMILAR_NAMES_LIMIT = 3
 _TOOL_WAIT_TIMEOUT = 180.0  # "up to 3 minutes", per the wait_for_completion schema
 _TOOL_WAIT_INTERVAL = 5.0
 
-_PATH_DESCRIPTION = (
-    "The document's `path`, copied verbatim from a browse_documents(), "
-    "search_documents() or get_document() response (case-sensitive, includes "
-    'folders and the extension). Example: "Research/2024/Q3 Report.pdf". A '
-    "document at the library root is just its file name."
-)
-#: Tool names, descriptions, and parameter schemas, identical to the cloud
-#: MCP server's tools/list.
-TOOL_CONTRACT: dict[str, dict[str, Any]] = json.loads(
-    (Path(__file__).parent / "cloud_mcp.json").read_text(encoding="utf-8"))["tools"]
+#: The cloud MCP server as scripts/sync_cloud_mcp.py last copied it: its
+#: tools' names, descriptions and parameter schemas, its instructions and
+#: its cited_answer prompts. The local surface rewrites what a local
+#: library does not have.
+_CLOUD = json.loads(
+    (Path(__file__).parent / "cloud_mcp.json").read_text(encoding="utf-8"))
+TOOL_CONTRACT: dict[str, dict[str, Any]] = _CLOUD["tools"]
 
 _READ_TOOLS = ("browse_documents", "get_document", "get_document_structure",
                "get_page_content")
 _MANAGEMENT_TOOLS = ("remove_document",)
 
 _MAX_PAGES_VIEWED = 5
-#: The cloud's view_pages, addressed by path: local mode offers it when
-#: pagedb, which draws the pictures, is installed.
-_VIEW_PAGES: dict[str, Any] = {
-    "annotations": {"readOnlyHint": True, "openWorldHint": False},
-    "description": (
-        "See pages of a document as pictures, with their text: at most "
-        f"{_MAX_PAGES_VIEWED} pages at a time. Use it where how a page looks "
-        "matters, such as a table's layout, a chart, or a scanned page whose "
-        "extracted text is incomplete. Pictures cost many tokens: view only "
-        "the pages you need. If small print or figures are hard to read in a "
-        "page's picture, zoom in: call it again with that one page and a "
-        "`box`, the part of the page to see, drawn again sharper."
-    ),
-    "schema": {
-        "type": "object",
-        "properties": {
-            "path": {
-                "type": "string",
-                "minLength": 1,
-                "description": _PATH_DESCRIPTION,
-            },
-            "pages": {
-                "type": "string",
-                "minLength": 1,
-                "pattern": r"^(\d+(-\d+)?)(,\s*\d+(-\d+)?)*$",
-                "description": (
-                    f"The pages to view, at most {_MAX_PAGES_VIEWED}: "
-                    '"5", "3,7,10" or "5-7". With `box`, one page: "5".'
-                ),
-            },
-            "box": {
-                "type": "object",
-                "properties": {side: {"type": "number", "minimum": 0, "maximum": 1}
-                               for side in ("x0", "y0", "x1", "y1")},
-                "required": ["x0", "y0", "x1", "y1"],
-                "description": (
-                    "Leave it out to see whole pages. To zoom in, the part of "
-                    "the one page in `pages` to see, drawn again sharper: for "
-                    "small print, a dense table's figures or map labels that "
-                    "are hard to read in the whole page's picture. Fractions "
-                    "of the page: x from 0 at its left edge to 1 at its "
-                    "right, y from 0 at its top to 1 at its bottom; x0, y0 "
-                    "the top left corner, x1, y1 the bottom right. "
-                    '{"x0": 0, "y0": 0.3, "x1": 1, "y1": 0.6} is the band '
-                    "from 30% to 60% of the way down, full width. No larger "
-                    "than about a third of the page. On a large page with "
-                    "small print, such as a map or a drawing, zoom on boxes "
-                    "at most a fifth of the page wide and high, one part "
-                    "after another, until you find what is asked, before "
-                    "concluding it is not there."
-                ),
-            },
-        },
-        "required": ["path", "pages"],
-    },
-}
 
 
 def _contract(name: str) -> dict[str, Any]:
-    return _VIEW_PAGES if name == "view_pages" else TOOL_CONTRACT[name]
+    return TOOL_CONTRACT[name]
+
+
+def _rewrite(text: str, rewrites: "tuple[tuple[str, str], ...]") -> str:
+    """The cloud's text with each (cloud, local) replacement made. A cloud
+    sentence the copy no longer holds raises: after a sync changed it, the
+    local rewrite has to change too."""
+    for cloud, local in rewrites:
+        if cloud not in text:
+            raise ValueError(f"cloud_mcp.json no longer holds {cloud!r}")
+        text = text.replace(cloud, local)
+    return text
 
 
 # ── response envelopes ──
@@ -326,15 +277,15 @@ def _not_ready_error(path: str, status: Any, operation: str,
     )
 
 
-def _folder_unsupported(param: str) -> tuple[dict, bool]:
+def _folder_unsupported(param: str, things: str = "folders") -> tuple[dict, bool]:
     return _failure(
-        f"Folders are not supported in local mode yet — omit {param}.",
+        f"{things.capitalize()} are not supported in local mode yet — omit {param}.",
         None,
         {
-            "summary": "This local library does not have folders yet",
-            "options": ["Retry the call without a folder_id",
+            "summary": f"This local library does not have {things} yet",
+            "options": [f"Retry the call without {param}",
                         "Use browse_documents() to list the library root",
-                        "Folders are available on PageIndex cloud (PageIndexCloudClient with an API key)"],
+                        f"{things.capitalize()} are available on PageIndex cloud (PageIndexCloudClient with an API key)"],
         },
         "INVALID_INPUT",
     )
@@ -467,107 +418,93 @@ def _format_page_spec(pages: list[int]) -> str:
     return ",".join(ranges)
 
 
-# ── structure formatting / splitting ──
-
-_STRUCTURE_KEY_ORDER = ("title", "node_id", "start_index", "end_index",
-                        "page_index", "prefix_summary", "summary", "nodes")
-
-
-def _format_structure(node: Any) -> Any:
-    """Drop node text and normalize key order, recursively."""
-    if isinstance(node, list):
-        return [_format_structure(item) for item in node]
-    if isinstance(node, dict):
-        stripped = {key: value for key, value in node.items() if key != "text"}
-        if "nodes" in stripped:
-            stripped["nodes"] = _format_structure(stripped["nodes"])
-        ordered = {key: stripped[key] for key in _STRUCTURE_KEY_ORDER
-                   if key in stripped}
-        ordered.update({key: value for key, value in stripped.items()
-                        if key not in ordered})
-        return ordered
-    return node
-
+# ── outline text ──
+# A stored tree as the cloud renders it (pageindex-chat's
+# lib/document-outline.ts): one line per heading, indented one tab per
+# level, "Title  (p.N) — summary"; an outline whose headings are all at the
+# top level, each with a page and no summary, one line per page instead,
+# "p.N Title|Title".
 
 def _serialized_size(value: Any) -> int:
     return len(json.dumps(value, ensure_ascii=False))
 
 
-def _split_structure(structure: Any, budget: int) -> list[Any]:
-    """Split a formatted structure into chunks of at most ~budget serialized
-    chars. The paginated response shape matches the cloud tool (its chunk
-    type admits node-or-list); chunk boundaries are implementation-defined.
-    An unsplit structure keeps its natural shape; once split, every chunk
-    is a list of nodes — the `structure` field must not change JSON type
-    between parts of one paginated response."""
-    if _serialized_size(structure) <= budget:
-        return [structure]
-    nodes = structure if isinstance(structure, list) else [structure]
-    chunks: list[Any] = []
-    group: list[Any] = []
-    group_size = 0
-    for node in nodes:
-        size = _serialized_size(node)
-        if size > budget:
-            if group:
-                chunks.append(group)
-                group, group_size = [], 0
-            chunks.extend([part]
-                          for part in _split_oversized_node(node, budget))
+def _one_line(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _headings(tree: Any, level: int = 1,
+              found: Optional[list] = None) -> "list[tuple[str, Optional[int], int, Optional[str]]]":
+    """(title, first page, level, summary) per titled node, in order."""
+    found = [] if found is None else found
+    for node in tree if isinstance(tree, list) else [tree]:
+        if not isinstance(node, dict):
             continue
-        if group and group_size + size > budget:
-            chunks.append(group)
-            group, group_size = [], 0
-        group.append(node)
-        group_size += size
-    if group:
-        chunks.append(group)
-    return chunks or [structure]
+        title = _one_line(node["title"]) if isinstance(node.get("title"), str) else ""
+        if title:
+            page = next((node[key] for key in ("start_index", "page", "page_index")
+                         if type(node.get(key)) is int), None)
+            summary = node.get("summary")
+            found.append((title, page, level,
+                          _one_line(summary) if isinstance(summary, str)
+                          and summary.strip() else None))
+        # An untitled node's children keep their place rather than vanish.
+        _headings(node.get("nodes"), level + 1 if title else level, found)
+    return found
 
 
-def _split_oversized_node(node: Any, budget: int) -> list[Any]:
-    children = node.get("nodes") if isinstance(node, dict) else None
-    if not children:
-        return [node]
-    shell = {key: value for key, value in node.items() if key != "nodes"}
-    shell_size = _serialized_size(shell)
-    child_budget = max(budget - shell_size, budget // 2)
-    parts = []
-    for chunk in _split_structure(children, child_budget):
-        # A recursive result is either the unsplit children (natural shape)
-        # or always-list chunks; normalize for the shell's "nodes".
-        parts.append({**shell,
-                      "nodes": chunk if isinstance(chunk, list) else [chunk]})
-    return parts
+def _outline_parts(tree: Any, budget: int) -> list[str]:
+    """The tree's outline text in parts of at most ``budget`` characters, cut
+    at line boundaries (a line longer than that gets a part to itself). A
+    part after the first begins with the headings that contain its first
+    one, when they fit. A tree without headings has no parts."""
+    headings = _headings(tree)
+    if any(level > 1 or page is None or summary
+           for _, page, level, summary in headings):
+        lines = [(level, "\t" * (level - 1) + title
+                  + (f"  (p.{page})" if page is not None else "")
+                  + (f" — {summary}" if page is not None and summary else ""))
+                 for title, page, level, summary in headings]
+    else:
+        by_page: dict[int, list[str]] = {}
+        for title, page, _, _ in headings:
+            by_page.setdefault(page, []).append(title.replace("|", "\\|"))
+        lines = [(1, f"p.{page} {'|'.join(titles)}")
+                 for page, titles in sorted(by_page.items())]
+    parts: list[list[str]] = []
+    size = 0
+    ancestors: list[tuple[int, str]] = []
+    for level, line in lines:
+        while ancestors and ancestors[-1][0] >= level:
+            ancestors.pop()
+        if parts and size + 1 + len(line) <= budget:
+            parts[-1].append(line)
+            size += 1 + len(line)
+        else:
+            with_context = [ancestor for _, ancestor in ancestors] + [line]
+            part = (with_context if len("\n".join(with_context)) <= budget
+                    else [line])
+            parts.append(part)
+            size = len("\n".join(part))
+        ancestors.append((level, line))
+    return ["\n".join(part) for part in parts]
 
 
 # ── tool implementations (client-backed; mode-blind) ──
 
-def _browse_documents(client, folder_id: str = "root", recursive: bool = False,
-                      sort: str = "time", query: Optional[str] = None,
+def _browse_documents(client, path: str = "", folder_id: str = "root",
+                      recursive: bool = False, sort: str = "time",
                       offset: int = 0, limit: int = 10,
                       _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
+    if path:
+        return _folder_unsupported("path")
     if folder_id != "root":
         return _folder_unsupported("folder_id")
-    if sort not in ("time", "relevance"):
+    if sort != "time":
         return _failure(
-            'Invalid sort mode — only the default "time" sort is available '
-            "in local mode.", None,
-            {"summary": "Invalid sort mode",
-             "options": ['Use sort="time" (newest first) or omit sort',
-                         "Semantic ranking is available on PageIndex cloud (PageIndexCloudClient with an API key)"]},
-            "INVALID_INPUT",
-        )
-    if sort == "relevance" or query:
-        # Semantic ranking is a cloud capability; like folders, it is not
-        # imitated here.
-        return _failure(
-            "Relevance ranking is not supported in local mode yet — use "
-            "the default time sort.", None,
-            {"summary": "This local library does not have semantic ranking yet",
-             "options": ["Retry without sort/query and match the returned names and descriptions against the intent yourself",
-                         "Page through the full library with `offset: next_offset`",
-                         "Semantic ranking is available on PageIndex cloud (PageIndexCloudClient with an API key)"]},
+            'Invalid sort mode — documents are always listed newest first '
+            '("time").', None,
+            {"summary": "Invalid sort mode", "options": ["Omit sort"]},
             "INVALID_INPUT",
         )
     try:
@@ -607,6 +544,8 @@ def _browse_documents(client, folder_id: str = "root", recursive: bool = False,
             "description": doc.get("description") or "No description provided",
             "status": status,
             "created_at": _normalize_created_at(doc.get("createdAt")),
+            # Not in the cloud's listing: it saves a get_document() call.
+            "page_count": doc.get("pageNum") or None,
         }
         metadata = _flat_metadata(doc.get("metadata"))
         if metadata is not None:
@@ -674,33 +613,28 @@ def _get_document(client, path: str, folder_id: Optional[str] = None,
     is_ready = status == "completed"
     page_num = entry.get("pageNum") or 0
     name = entry.get("name") or "Unknown Document"
+    # A local outline is built with the pages, so it is never "building".
+    outline = None
+    if is_ready:
+        tree = client.get_tree(entry["id"], include_text=False).get("result")
+        outline = "ready" if _headings(tree) else "none"
 
     suggestions: list[str] = []
     if is_processing:
         suggestions.append("Document is still processing. Processing status "
                            "can be checked later.")
-    elif is_ready:
-        suggestions.append("Document is ready for analysis.")
-        if page_num > 0:
-            if page_num <= 5:
-                suggestions.extend([
-                    f"This is a short document with {page_num} pages.",
-                    f'First explore structure: get_document_structure(path: "{name}")',
-                    f'Then extract all content: get_page_content(path: "{name}", pages: "1-{page_num}")',
-                ])
-            elif page_num <= STRUCTURE_FIRST_PAGE_THRESHOLD:
-                suggestions.extend([
-                    f"This document has {page_num} pages.",
-                    f'First explore structure: get_document_structure(path: "{name}")',
-                    f'Then extract key pages: get_page_content(path: "{name}", pages: "1,5,10")',
-                ])
-            else:
-                suggestions.extend([
-                    f"This is a large document with {page_num} pages.",
-                    f'First explore structure: get_document_structure(path: "{name}")',
-                    f'Then target specific sections: get_page_content(path: "{name}", pages: "1-3")',
-                ])
-    else:
+    elif is_ready and page_num > 0:
+        if page_num <= 5:
+            suggestions.append(
+                f"This is a short document with {page_num} pages: read it whole "
+                f'with get_page_content(path: "{name}", pages: "1-{page_num}")')
+        else:
+            if outline == "ready":
+                suggestions.append("See how it is organised: "
+                                   f'get_document_structure(path: "{name}")')
+            suggestions.append(
+                f'Read pages in order: get_page_content(path: "{name}", pages: "1-3")')
+    elif not is_ready:
         suggestions.append("Document processing failed. Index the document "
                            "again with PageIndexClient.submit_document().")
 
@@ -709,6 +643,7 @@ def _get_document(client, path: str, folder_id: Optional[str] = None,
         "path": entry.get("name"),
         "description": entry.get("description") or "No description provided",
         "status": status,
+        **({"outline_status": outline} if outline else {}),
         "created_at": _normalize_created_at(entry.get("createdAt")),
         "page_count": page_num or None,
         "folder_id": entry.get("folderId"),
@@ -745,7 +680,6 @@ def _get_document_structure(client, path: str,
                                 waited and entry.get("status") != "failed")
 
     try:
-        # _format_structure strips text anyway — don't download it.
         tree = client.get_tree(entry["id"], node_summary=True,
                                include_text=False).get("result")
     except PageIndexAPIError as exc:
@@ -762,23 +696,16 @@ def _get_document_structure(client, path: str,
             },
             "INTERNAL_ERROR",
         )
-    if tree is None:
-        return _failure(
-            "Structure not available for this document",
-            {"doc_name": path},
-            {
-                "summary": "Structure not available for this document",
-                "options": [
-                    "The document may not have been processed correctly or structure extraction may have failed",
-                    "Try processing the document again if possible",
-                ],
-            },
-            "INTERNAL_ERROR",
+    chunks = _outline_parts(tree, _CHAR_BUDGET)
+    if not chunks:
+        return _success(
+            {"doc_name": path, "path": path, "structure": "",
+             "outline_status": "none"},
+            {"summary": "This document has no outline.",
+             "options": ["Read it directly with get_page_content(), starting "
+                         "from the first pages"]},
         )
-
-    formatted = _format_structure(tree)
-    chunks = _split_structure(formatted, _CHAR_BUDGET)
-    total_parts = max(1, len(chunks))
+    total_parts = len(chunks)
     try:
         requested_part = int(part)
     except (TypeError, ValueError):
@@ -788,12 +715,8 @@ def _get_document_structure(client, path: str,
     if total_parts == 1:
         return _success(
             {"doc_name": path, "path": path, "structure": chunks[0]},
-            {
-                "summary": "Document structure retrieved successfully.",
-                "options": [
-                    "Use get_page_content() to extract specific content from pages",
-                ],
-            },
+            {"summary": "Document structure retrieved successfully.",
+             "options": []},
         )
 
     next_steps = (
@@ -806,12 +729,7 @@ def _get_document_structure(client, path: str,
             ],
         }
         if current < total_parts else
-        {
-            "summary": "All parts retrieved for current pagination.",
-            "options": [
-                "Use get_page_content() to extract specific content from pages",
-            ],
-        }
+        {"summary": "All parts retrieved for current pagination.", "options": []}
     )
     return _success(
         {
@@ -1186,6 +1104,14 @@ def call_tool(client, name: str, arguments: dict[str, Any],
     # "omit if ..." semantics, same as the cloud bridge invoker).
     kwargs = {key: value for key, value in (arguments or {}).items()
               if not key.startswith("_") and value is not None}
+    if "collection" in kwargs:
+        # A cloud scope, not an unknown argument: passing it over would
+        # answer from the whole library.
+        payload, is_error = _folder_unsupported("collection", "collections")
+        return _dumps(payload), is_error
+    # An argument no tool here takes is passed over, as the cloud does.
+    accepted = inspect.signature(implementation).parameters
+    kwargs = {key: value for key, value in kwargs.items() if key in accepted}
     _coerce_bool_args(TOOL_CONTRACT.get(name, {}).get("schema", {}), kwargs)
     try:
         if doc_ids is not None:
@@ -1226,12 +1152,23 @@ def _tool_docstring(description: str, properties: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+_DOCUMENT_PARAMS = ("doc_name", "folder_id", "collection")
 _LOCAL_HIDDEN_PARAMS: dict[str, tuple[str, ...]] = {
-    "browse_documents": ("folder_id", "recursive", "sort", "query"),
-    "get_document": ("folder_id",),
-    "get_document_structure": ("folder_id",),
-    "get_page_content": ("folder_id",),
-    "remove_document": ("folder_id",),
+    "browse_documents": ("path", "folder_id", "recursive", "sort", "collection"),
+    "get_document": _DOCUMENT_PARAMS,
+    "get_document_structure": _DOCUMENT_PARAMS,
+    "get_page_content": _DOCUMENT_PARAMS,
+    "view_pages": _DOCUMENT_PARAMS,
+    "remove_document": ("doc_names", "folder_id", "collection"),
+}
+# The cloud requires no path because a collection document has none; with
+# collections hidden, the path is the only way to name a document.
+_LOCAL_REQUIRED: dict[str, list[str]] = {
+    "get_document": ["path"],
+    "get_document_structure": ["path"],
+    "get_page_content": ["path", "pages"],
+    "view_pages": ["path", "pages"],
+    "remove_document": ["paths"],
 }
 
 _LOCAL_PATH_DESCRIPTION = (
@@ -1242,19 +1179,64 @@ _LOCAL_PATH_DESCRIPTION = (
 
 _LOCAL_DESCRIPTIONS: dict[str, str] = {
     "browse_documents": (
-        "Primary document retrieval tool — first choice for any "
-        "document-related question. Lists your documents newest first with "
-        "paths and descriptions; match them against the user's intent and "
-        "page through with `offset: next_offset` (limit up to 50) while "
-        "`has_more` is true. "
-        'Folder browsing and semantic ranking (sort="relevance") are not '
-        "supported in local mode yet — they work on PageIndex cloud."
+        "List the library's documents, newest first, with their paths. Free. "
+        "Find the documents a question is about here, by their names and "
+        "descriptions, and page through with `offset: next_offset` while "
+        "`has_more` is true. Folders are not supported in local mode yet — "
+        "they work on PageIndex cloud."
     ),
-    # Drop the sentence naming the cloud-only image tool, whatever its
-    # wording; the contract-refresh test pins that something was removed.
-    "get_page_content": re.sub(
-        r"\s*[^.]*`get_document_image\(\)`[^.]*\.", "",
-        TOOL_CONTRACT["get_page_content"]["description"]),
+}
+
+# (cloud text, local text) pairs: the cloud's sentences about collections,
+# search and get_document_image(), which a local library does not have.
+_ADDRESSING = (
+    " Name the document by its `path`, copied from a listing or a search "
+    "result; a collection document, which has no path, by `collection` and "
+    "`doc_name`.",
+    " Name the document by its `path`, copied from a listing.")
+_LOCAL_REWRITES: dict[str, tuple[tuple[str, str], ...]] = {
+    "get_document": ((
+        "A ready document also carries `outline_status`, since its outline is "
+        "built after its pages: `ready` (`get_document_structure()` has it), "
+        "`building` (read and search its pages now; "
+        "`get_document_structure(wait_for_completion=true)` waits for the "
+        "outline), `none` (it has no outline, so search and read it).",
+        "A ready document also carries `outline_status`: `ready` "
+        "(`get_document_structure()` has it) or `none` (it has no outline, so "
+        "read its pages)."),),
+    "get_document_structure": (
+        ("; it also answers what `search_pages()` cannot, questions about",
+         "; it also answers questions about"),
+        (" `search_pages()` finds what the outline does not place: mentions "
+         "scattered under headings that do not name the topic, such as a "
+         "figure repeated in another section, a note or a table's footnote. "
+         "When the question asks for every item of a kind, or everything the "
+         "document says about a topic, do both.", ""),
+        ("A document without an outline says so: search and read it instead. "
+         "A document whose outline is still being built says so too: read its "
+         "pages now, or pass `wait_for_completion=true` to wait for the "
+         "outline.",
+         "A document without an outline says so: read its pages instead."),
+    ),
+    "get_page_content": (
+        (", and for the pages `search_pages()` found or the pages around one, "
+         "such as where a table goes on", ""),
+        ("Embedded image paths in the response feed into "
+         "`get_document_image()`; to see a page of text as a picture, use "
+         "`view_pages()`.",
+         "To see a page of text as a picture, use `view_pages()`."),
+    ),
+}
+# Without pagedb there are no page pictures, so no view_pages().
+_NO_PICTURE_REWRITES: dict[str, tuple[tuple[str, str], ...]] = {
+    "get_page_content": (
+        (", with a picture of any page that is a picture (a scan or a chart, "
+         f"whose text may be incomplete), at most {_MAX_PAGES_VIEWED} pictures "
+         "a call: the response names any further picture pages for "
+         "`view_pages()`. In a scanned document every page is a picture, so "
+         f"read {_MAX_PAGES_VIEWED} pages at a time.", "."),
+        (" To see a page of text as a picture, use `view_pages()`.", ""),
+    ),
 }
 
 _LOCAL_PARAM_DESCRIPTIONS: dict[tuple[str, str], str] = {
@@ -1272,15 +1254,14 @@ _LOCAL_PARAM_DESCRIPTIONS: dict[tuple[str, str], str] = {
 
 
 def _local_description(name: str) -> str:
-    description = _LOCAL_DESCRIPTIONS.get(name) or _contract(name)["description"]
-    if name == "get_page_content" and local_pages.installed():
-        description += (
-            " A page that is a picture (a scan or a chart, whose text may be "
-            f"incomplete) comes with its picture, at most {_MAX_PAGES_VIEWED} "
-            "pictures a call: the response names any further picture pages for "
-            "`view_pages()`. To see a page of text as a picture, use "
-            "`view_pages()`.")
-    return description
+    if name in _LOCAL_DESCRIPTIONS:
+        return _LOCAL_DESCRIPTIONS[name]
+    rewrites = _LOCAL_REWRITES.get(name, ())
+    if name != "remove_document":
+        rewrites = (_ADDRESSING, *rewrites)
+    if not local_pages.installed():
+        rewrites += _NO_PICTURE_REWRITES.get(name, ())
+    return _rewrite(_contract(name)["description"], rewrites)
 
 
 def _local_schema(name: str) -> dict[str, Any]:
@@ -1290,8 +1271,17 @@ def _local_schema(name: str) -> dict[str, Any]:
     for (tool_name, param), text in _LOCAL_PARAM_DESCRIPTIONS.items():
         if tool_name == name and param in schema["properties"]:
             schema["properties"][param]["description"] = text
+    if name in _LOCAL_REQUIRED:
+        schema["required"] = list(_LOCAL_REQUIRED[name])
     return schema
 
+
+#: library.py's view_pages, as before the cloud named collections in it.
+_VIEW_PAGES: dict[str, Any] = {
+    "description": _rewrite(TOOL_CONTRACT["view_pages"]["description"],
+                            ((_ADDRESSING[0], ""),)),
+    "schema": _local_schema("view_pages"),
+}
 
 
 
@@ -1648,73 +1638,25 @@ def build_agent_tools(client, include_management: bool = False,
 
 # ── agent instructions ──
 
-_INSTRUCTIONS_HEADER = (
-    "PageIndex by Vectify AI manages the user's long PDFs (research papers, "
-    "financial reports, legal docs, textbooks, etc.)."
-)
+#: The cloud server's instructions, for a library without folders.
+AGENT_INSTRUCTIONS = _rewrite(_CLOUD["instructions"], ((
+    'Every document and folder is addressed by its `path`: "Research/2024/Q3 '
+    'Report.pdf" for a document, "Research/2024" for a folder; a document at '
+    "the library root is just its file name.",
+    "Every document is addressed by its `path`, which in a local library, "
+    'having no folders, is its file name: "Q3 Report.pdf".'),))
 
-_TOOL_USAGE_RULES = """\
-TOOL USAGE RULES:
-- Invoke a tool only when all required parameters are present or clearly inferable. Never invent placeholder values.
-- If a tool returns an error, present the provided next_steps/options to the user instead of retrying blindly."""
-
-_DISCOVERY = """\
-DOCUMENT DISCOVERY:
-- browse_documents() — DEFAULT discovery tool, first choice for any document-related question. The bare call returns your documents newest first with names and descriptions; match them against the user's intent."""
-
-_DECISION = """\
-DECISION:
-- "What do I have / list / recent" → browse_documents()
-- ANY question that needs a document to answer (including "find THE paper about Y") → browse_documents(), then pick the documents whose name/description matches the question"""
-
-_AFTER_DISCOVERY = """\
-- Skip discovery ONLY for questions with NO possible document connection (e.g., "capital of France").
-- After discovery: 1 match or 1 clearly best match → proceed to read and answer without asking. Multiple equally relevant → ask user to pick."""
-
-_PERSISTENCE = """\
-PERSISTENCE (before concluding the target document is not in the library):
-Applies both when results are empty AND when returned results do not clearly match the user's intent (wrong topic, time period, or document type) — treat a mismatch as "not found". Do NOT give up after a single discovery attempt. Follow these steps in order:
-1. browse_documents() and compare every returned name/description against the user's intent
-2. Rephrase the query with synonyms or alternative terms and browse again
-3. Page through the ENTIRE library with `limit: 50` and `offset: next_offset` until has_more is false — MANDATORY, must be completed before concluding "not found"
-Only after ALL steps have been tried may you conclude the document is not in the library. Do NOT fall back to general knowledge — if the user's question references their own documents, exhaust every discovery path first."""
-
-AGENT_INSTRUCTIONS = "\n\n".join([
-    _INSTRUCTIONS_HEADER,
-    _DISCOVERY,
-    _DECISION,
-    _AFTER_DISCOVERY,
-    _PERSISTENCE,
-    _TOOL_USAGE_RULES,
-])
-
-
-# Frozen from the cloud MCP server's ``cited_answer`` prompt, minus the
-# bullet naming the cloud-only get_document_image() tool. Local page
-# content carries no block_id, so the block rules stay dormant and
-# citations resolve to pages.
+#: The cloud server's ``cited_answer`` prompts, minus the bullet naming the
+#: cloud-only get_document_image(). Local page content carries no block_id,
+#: so the block rules stay dormant and citations resolve to pages.
 LOCAL_CITATION_PROMPTS: dict[str, str] = {
-    "markdown": """\
-GROUNDING
-- Answer only from the user's PageIndex documents. Call get_page_content() and state only what was actually read there.
-- Never fill a gap from general knowledge. When the documents do not answer the question, say so.
-
-CITATIONS
-- Cite only statements supported by tool outputs, as a bracketed reference: [{docName}, p. {pageNumber}] or [{docName}, p. {pageNumber}, block {blockId}]. Place immediately after the claim.
-- When page content includes block_id values, citations MUST be block-level: copy the exact block_id of the supporting block. Page-only cites are allowed ONLY when the tool output carries no block_id (legacy documents, structure outlines). NEVER invent or alter block_id values.
-- For a claim drawn from multiple blocks on one page, add one reference per supporting block (at most 3); beyond that, cite the single strongest block.
-- Each reference must reference a SINGLE page integer. For multi-page citations, use separate references.""",
-    "cite": """\
-GROUNDING
-- Answer only from the user's PageIndex documents. Call get_page_content() and state only what was actually read there.
-- Never fill a gap from general knowledge. When the documents do not answer the question, say so.
-
-CITATIONS
-- Cite only statements supported by tool outputs: <cite doc="{docName}" page="{pageNumber}"/> or <cite doc="{docName}" page="{pageNumber}" block="{blockId}"/>. Place immediately after the claim.
-- When page content includes block_id values, citations MUST be block-level: copy the exact block_id of the supporting block. Page-only cites are allowed ONLY when the tool output carries no block_id (legacy documents, structure outlines). NEVER invent or alter block_id values.
-- For a claim drawn from multiple blocks on one page, add one tag per supporting block (at most 3); beyond that, cite the single strongest block.
-- Each tag must reference a SINGLE page integer. For multi-page citations, use separate tags.""",
-}
+    format: _rewrite(text, ((
+        "\n- Facts read from an image via get_document_image() are cited with "
+        "that image block's block_id, listed next to img_path in the page "
+        "content.", ""),))
+    for format, text in _CLOUD["citation_prompts"].items()}
+_NO_PICTURE_PROMPT = (("(get_page_content() or view_pages())",
+                       "with get_page_content()"),)
 
 
 # The SDK's names for formats the server names otherwise; any other format
@@ -1741,7 +1683,9 @@ def fetch_citation_prompt(client, format: str) -> str:
             f"citations format {format!r} is not one of "
             f"{', '.join(ours.get(k, k) for k in known)}.")
     if bridge is None:
-        return LOCAL_CITATION_PROMPTS[served]
+        if local_pages.installed():
+            return LOCAL_CITATION_PROMPTS[served]
+        return _rewrite(LOCAL_CITATION_PROMPTS[served], _NO_PICTURE_PROMPT)
     _, messages = bridge.get_prompt("cited_answer", {"format": served})
     text = render_prompt_text(messages)
     if not text.strip():

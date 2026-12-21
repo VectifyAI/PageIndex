@@ -5,49 +5,52 @@
         "readOnlyHint": true,
         "openWorldHint": false
       },
-      "description": "Primary document retrieval tool. After orienting with `get_folder_structure()` (when available) — and, for queries that may involve typed attributes, pairing it with `get_metadata_schema()` so you know which fields metadata mode could filter on — use this for all document-related questions. The bare call returns root-level sub-folders and documents; pass `folder_id` to drill into a sub-folder level by level. Use `sort=\"relevance\"` + `query` for semantic ranking. Do NOT jump to `search_documents()` first — keyword search and metadata mode are escalation paths, only after `browse_documents(sort=\"relevance\")` + the persistence retries have failed. `browse_documents` does not filter by attribute — for typed-attribute queries, escalate to `search_documents(mode=\"metadata\")`.",
+      "description": "List a folder's sub-folders and documents, newest first: the bare call lists the library root, and a folder's `path` lists that folder. Free. When the question says which documents it is about by where they are or what they are called (a folder, a file name, the newest uploads), find them here; use `search_documents()`, which is priced, only when a listing cannot pick them out: too many to tell apart by name, or the question says only what it asks.",
       "schema": {
         "type": "object",
         "properties": {
+          "path": {
+            "description": "A folder as a library path (e.g. \"Research/2024\"): copy a folder's `path` from a browse_documents() or get_folder_structure() response — a document's `path` names a file, not a folder. \"\" is the library root, and \"Shared with me\" / \"Following\" are the read-only shared folders there. Takes precedence over folder_id.",
+            "type": "string"
+          },
           "folder_id": {
-            "type": "string",
             "default": "root",
-            "description": "Folder scope (default \"root\"). Pass a specific folder ID to scope into that folder, or \"root\" to reference the library root. The read-only \"shared-with-me\" and \"following\" folders live at the library root — pass one of those ids to browse them. Copy any folder_id verbatim from a browse/tree response, never construct one. Combine with `recursive` to control breadth."
+            "description": "Deprecated: pass `path` instead. Folder scope ID (default \"root\"); ignored when `path` is given.",
+            "type": "string"
           },
           "recursive": {
-            "type": "boolean",
             "default": false,
-            "description": "Whether to include documents from descendant folders. When false (default), returns the direct contents of folder_id along with its sub-folders — prefer this for level-by-level exploration so you retain folder hierarchy context. When true, flattens all descendant documents into one list and omits sub-folders — use only when a non-recursive browse of the target folder returned no relevant results and you need to widen the scope, or the user explicitly requests a flat listing."
+            "description": "Whether to include documents from descendant folders. When false (default), returns the folder's direct contents along with its sub-folders, which keeps the folder hierarchy in view. When true, flattens all descendant documents into one list and omits sub-folders.",
+            "type": "boolean"
           },
           "sort": {
+            "description": "Deprecated: leave it out. Documents are always listed newest first (\"time\").",
+            "default": "time",
             "type": "string",
             "enum": [
-              "time",
-              "relevance"
-            ],
-            "default": "time",
-            "description": "Sort order. \"time\" (default) sorts by upload date (newest first); \"relevance\" orders documents by semantic relevance to `query`. Relevance also works inside the read-only shared folders — pass their folder_id — but at the library root it ranks only your own documents."
-          },
-          "query": {
-            "type": "string",
-            "description": "Search query for relevance ranking. Required when sort=\"relevance\"."
+              "time"
+            ]
           },
           "offset": {
+            "description": "Zero-based pagination offset. Pass the value of `next_offset` from the previous response to fetch the next page.",
+            "default": 0,
             "type": "integer",
             "minimum": 0,
-            "maximum": 9007199254740991,
-            "default": 0,
-            "description": "Zero-based pagination offset. Pass the value of `next_offset` from the previous response to fetch the next page."
+            "maximum": 9007199254740991
           },
           "limit": {
+            "description": "Number of documents to return per page (1-50, default 10)",
+            "default": 10,
             "type": "number",
             "minimum": 1,
-            "maximum": 50,
-            "default": 10,
-            "description": "Number of documents to return per page (1-50, default 10)"
+            "maximum": 50
+          },
+          "collection": {
+            "description": "A collection's `name`, copied verbatim from a list_collections() response. A collection is a flat set of documents beside the folder tree; its documents have no `path` — address one by this `collection` and its `doc_name`. Exclusive with `path` and `folder_id`. Lists that collection's documents, newest first; a collection has no sub-folders, so `recursive` does not apply.",
+            "type": "string",
+            "minLength": 1
           }
-        },
-        "required": []
+        }
       }
     },
     "get_document": {
@@ -55,16 +58,22 @@
         "readOnlyHint": true,
         "openWorldHint": false
       },
-      "description": "Check a document's processing status and metadata. Call this before `get_document_structure()` or `get_page_content()` to confirm the document is ready (`status === \"completed\"`).",
+      "description": "Check a document's processing status, page count and metadata. A document is ready to read once `status === \"completed\"`: call this when you need to know, such as after an upload or when a reading tool says the document is still processing. A ready document also carries `outline_status`, since its outline is built after its pages: `ready` (`get_document_structure()` has it), `building` (read and search its pages now; `get_document_structure(wait_for_completion=true)` waits for the outline), `none` (it has no outline, so search and read it). Name the document by its `path`, copied from a listing or a search result; a collection document, which has no path, by `collection` and `doc_name`.",
       "schema": {
         "type": "object",
         "properties": {
           "path": {
+            "description": "The document's `path`, copied verbatim from a browse_documents(), search_documents() or get_document() response (case-sensitive, includes folders and the extension). Example: \"Research/2024/Q3 Report.pdf\". A document at the library root is just its file name.",
             "type": "string",
-            "minLength": 1,
-            "description": "The document's `path`, copied verbatim from a browse_documents(), search_documents() or get_document() response (case-sensitive, includes folders and the extension). Example: \"Research/2024/Q3 Report.pdf\". A document at the library root is just its file name."
+            "minLength": 1
+          },
+          "doc_name": {
+            "description": "With `collection`: the document's file name in that collection, copied from the `name` a browse_documents(collection=…) or search_documents() result gives. Otherwise deprecated: pass `path` instead.",
+            "type": "string",
+            "minLength": 1
           },
           "folder_id": {
+            "description": "Deprecated: pass `path` instead. Disambiguates `doc_name`; ignored when `path` is given.",
             "anyOf": [
               {
                 "type": "string"
@@ -72,18 +81,19 @@
               {
                 "type": "null"
               }
-            ],
-            "description": "Disambiguator for same-name documents. Copy the `folder_id` from the intended browse/search result; use \"root\" for root-level documents, or \"shared-with-me\"/\"following\" for the read-only folders at the library root; omit if `path` is unique. Copy any folder_id verbatim from a browse_documents()/get_folder_structure() response, never construct one."
+            ]
           },
           "wait_for_completion": {
-            "type": "boolean",
+            "description": "If true and document is processing, automatically wait up to 3 minutes until completed. Reduces repeated tool calls.",
             "default": false,
-            "description": "If true and document is processing, automatically wait up to 3 minutes until completed. Reduces repeated tool calls."
+            "type": "boolean"
+          },
+          "collection": {
+            "description": "The collection the document is in, by its `name` from list_collections(). Collection documents have no `path`: pass this with the document's file name as `doc_name`. Not with `path` or `folder_id`.",
+            "type": "string",
+            "minLength": 1
           }
-        },
-        "required": [
-          "path"
-        ]
+        }
       }
     },
     "get_document_structure": {
@@ -91,16 +101,22 @@
         "readOnlyHint": true,
         "openWorldHint": false
       },
-      "description": "Extract a document's hierarchical outline (headers, sections, page references). REQUIRED for documents over 20 pages — call this first to locate relevant sections, then pass their page numbers to `get_page_content()`. Use the `part` parameter to iterate large outlines until `pagination.has_more` is false.",
+      "description": "A document's outline: its headings and sections with their page numbers. Free. Use it to see how the document is organised and to find the parts that should hold the answer, then read their pages with `get_page_content()`; it also answers what `search_pages()` cannot, questions about structure and position (what a chapter covers, where a section starts). `search_pages()` finds what the outline does not place: mentions scattered under headings that do not name the topic, such as a figure repeated in another section, a note or a table's footnote. When the question asks for every item of a kind, or everything the document says about a topic, do both. A document without an outline says so: search and read it instead. A document whose outline is still being built says so too: read its pages now, or pass `wait_for_completion=true` to wait for the outline. The outline is text: one heading per line, indented one tab per level, with its first page as `(p.N)` (a section ends where the next heading at its level or above begins); an outline without levels instead takes one line per page, `p.N` and that page's headings separated by `|`. Use the `part` parameter to iterate large outlines until `pagination.has_more` is false; a later part begins with the headings that contain its first one. Name the document by its `path`, copied from a listing or a search result; a collection document, which has no path, by `collection` and `doc_name`.",
       "schema": {
         "type": "object",
         "properties": {
           "path": {
+            "description": "The document's `path`, copied verbatim from a browse_documents(), search_documents() or get_document() response (case-sensitive, includes folders and the extension). Example: \"Research/2024/Q3 Report.pdf\". A document at the library root is just its file name.",
             "type": "string",
-            "minLength": 1,
-            "description": "The document's `path`, copied verbatim from a browse_documents(), search_documents() or get_document() response (case-sensitive, includes folders and the extension). Example: \"Research/2024/Q3 Report.pdf\". A document at the library root is just its file name."
+            "minLength": 1
+          },
+          "doc_name": {
+            "description": "With `collection`: the document's file name in that collection, copied from the `name` a browse_documents(collection=…) or search_documents() result gives. Otherwise deprecated: pass `path` instead.",
+            "type": "string",
+            "minLength": 1
           },
           "folder_id": {
+            "description": "Deprecated: pass `path` instead. Disambiguates `doc_name`; ignored when `path` is given.",
             "anyOf": [
               {
                 "type": "string"
@@ -108,25 +124,26 @@
               {
                 "type": "null"
               }
-            ],
-            "description": "Disambiguator for same-name documents. Copy the `folder_id` from the intended browse/search result; use \"root\" for root-level documents, or \"shared-with-me\"/\"following\" for the read-only folders at the library root; omit if `path` is unique. Copy any folder_id verbatim from a browse_documents()/get_folder_structure() response, never construct one."
+            ]
           },
           "part": {
+            "default": 1,
+            "description": "Part number for pagination (1-based, default 1). For large outlines, increment until the response's `pagination.has_more` becomes false.",
             "type": "integer",
             "minimum": 1,
-            "maximum": 9007199254740991,
-            "default": 1,
-            "description": "Part number for pagination (1-based, default 1). For large outlines, increment until the response's `pagination.has_more` becomes false."
+            "maximum": 9007199254740991
           },
           "wait_for_completion": {
-            "type": "boolean",
+            "description": "If true and the document is processing or its outline is still being built, automatically wait up to 3 minutes until the outline is there. Reduces repeated tool calls.",
             "default": false,
-            "description": "If true and document is processing, automatically wait up to 3 minutes until completed. Reduces repeated tool calls."
+            "type": "boolean"
+          },
+          "collection": {
+            "description": "The collection the document is in, by its `name` from list_collections(). Collection documents have no `path`: pass this with the document's file name as `doc_name`. Not with `path` or `folder_id`.",
+            "type": "string",
+            "minLength": 1
           }
-        },
-        "required": [
-          "path"
-        ]
+        }
       }
     },
     "get_page_content": {
@@ -134,16 +151,22 @@
         "readOnlyHint": true,
         "openWorldHint": false
       },
-      "description": "Extract page content from a processed document. Use tight, targeted page ranges — never the whole document at once. For documents over 20 pages, call `get_document_structure()` first to pick relevant sections. Embedded image paths in the response feed into `get_document_image()`.",
+      "description": "Read pages of a document: their text, with a picture of any page that is a picture (a scan or a chart, whose text may be incomplete), at most 5 pictures a call: the response names any further picture pages for `view_pages()`. In a scanned document every page is a picture, so read 5 pages at a time. Free. It reads pages in order: use it for the parts `get_document_structure()` shows should hold the answer, for questions about order or position (the first figure, page 5, the last section), and for the pages `search_pages()` found or the pages around one, such as where a table goes on. Use tight, targeted page ranges, never the whole document at once. Embedded image paths in the response feed into `get_document_image()`; to see a page of text as a picture, use `view_pages()`. Name the document by its `path`, copied from a listing or a search result; a collection document, which has no path, by `collection` and `doc_name`.",
       "schema": {
         "type": "object",
         "properties": {
           "path": {
+            "description": "The document's `path`, copied verbatim from a browse_documents(), search_documents() or get_document() response (case-sensitive, includes folders and the extension). Example: \"Research/2024/Q3 Report.pdf\". A document at the library root is just its file name.",
             "type": "string",
-            "minLength": 1,
-            "description": "The document's `path`, copied verbatim from a browse_documents(), search_documents() or get_document() response (case-sensitive, includes folders and the extension). Example: \"Research/2024/Q3 Report.pdf\". A document at the library root is just its file name."
+            "minLength": 1
+          },
+          "doc_name": {
+            "description": "With `collection`: the document's file name in that collection, copied from the `name` a browse_documents(collection=…) or search_documents() result gives. Otherwise deprecated: pass `path` instead.",
+            "type": "string",
+            "minLength": 1
           },
           "folder_id": {
+            "description": "Deprecated: pass `path` instead. Disambiguates `doc_name`; ignored when `path` is given.",
             "anyOf": [
               {
                 "type": "string"
@@ -151,8 +174,7 @@
               {
                 "type": "null"
               }
-            ],
-            "description": "Disambiguator for same-name documents. Copy the `folder_id` from the intended browse/search result; use \"root\" for root-level documents, or \"shared-with-me\"/\"following\" for the read-only folders at the library root; omit if `path` is unique. Copy any folder_id verbatim from a browse_documents()/get_folder_structure() response, never construct one."
+            ]
           },
           "pages": {
             "type": "string",
@@ -161,13 +183,96 @@
             "description": "Page specification: \"5\", \"3,7,10\", \"5-10\", or \"1-3,7,9-12\""
           },
           "wait_for_completion": {
-            "type": "boolean",
+            "description": "If true and document is processing, automatically wait up to 3 minutes until completed. Reduces repeated tool calls.",
             "default": false,
-            "description": "If true and document is processing, automatically wait up to 3 minutes until completed. Reduces repeated tool calls."
+            "type": "boolean"
+          },
+          "collection": {
+            "description": "The collection the document is in, by its `name` from list_collections(). Collection documents have no `path`: pass this with the document's file name as `doc_name`. Not with `path` or `folder_id`.",
+            "type": "string",
+            "minLength": 1
           }
         },
         "required": [
-          "path",
+          "pages"
+        ]
+      }
+    },
+    "view_pages": {
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      },
+      "description": "See pages of a document as pictures, with their text: at most 5 pages at a time. Use it where how a page looks matters, such as a table's layout, a chart, or a scanned page whose extracted text is incomplete. Pictures cost many tokens: view only the pages you need. If small print or figures are hard to read in a page's picture, zoom in: call it again with that one page and a `box`, the part of the page to see, drawn again sharper. Name the document by its `path`, copied from a listing or a search result; a collection document, which has no path, by `collection` and `doc_name`.",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "description": "The document's `path`, copied verbatim from a browse_documents(), search_documents() or get_document() response (case-sensitive, includes folders and the extension). Example: \"Research/2024/Q3 Report.pdf\". A document at the library root is just its file name.",
+            "type": "string",
+            "minLength": 1
+          },
+          "doc_name": {
+            "description": "With `collection`: the document's file name in that collection, copied from the `name` a browse_documents(collection=…) or search_documents() result gives. Otherwise deprecated: pass `path` instead.",
+            "type": "string",
+            "minLength": 1
+          },
+          "folder_id": {
+            "description": "Deprecated: pass `path` instead. Disambiguates `doc_name`; ignored when `path` is given.",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pages": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^(\\d+(-\\d+)?)(,\\s*\\d+(-\\d+)?)*$",
+            "description": "The pages to view, at most 5: \"5\", \"3,7,10\" or \"5-7\". With `box`, one page: \"5\"."
+          },
+          "box": {
+            "description": "Leave it out to see whole pages. To zoom in, the part of the one page in `pages` to see, drawn again sharper: for small print, a dense table's figures or map labels that are hard to read in the whole page's picture. Fractions of the page: x from 0 at its left edge to 1 at its right, y from 0 at its top to 1 at its bottom; x0, y0 the top left corner, x1, y1 the bottom right. {\"x0\": 0, \"y0\": 0.3, \"x1\": 1, \"y1\": 0.6} is the band from 30% to 60% of the way down, full width. No larger than about a third of the page. On a large page with small print, such as a map or a drawing, zoom on boxes at most a fifth of the page wide and high, one part after another, until you find what is asked, before concluding it is not there.",
+            "type": "object",
+            "properties": {
+              "x0": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "y0": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "x1": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "y1": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              }
+            },
+            "required": [
+              "x0",
+              "y0",
+              "x1",
+              "y1"
+            ]
+          },
+          "collection": {
+            "description": "The collection the document is in, by its `name` from list_collections(). Collection documents have no `path`: pass this with the document's file name as `doc_name`. Not with `path` or `folder_id`.",
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
           "pages"
         ]
       }
@@ -179,21 +284,32 @@
         "idempotentHint": true,
         "openWorldHint": false
       },
-      "description": "Permanently delete documents and all associated data. Only invoke when the user explicitly names the documents AND confirms deletion. Returns `results` — one entry per requested document: `{ path, status: \"deleted\" | \"not_found\" | \"failed\", error? }`. Inspect each entry for per-document failures. This action is irreversible.",
+      "description": "Permanently delete documents and all associated data. Only invoke when the user explicitly names the documents AND confirms deletion. Returns `results` — one entry per requested document: `{ path, doc_name, status: \"deleted\" | \"not_found\" | \"failed\", error? }`. Inspect each entry for per-document failures. A document still processing (e.g. just uploaded) cannot be deleted until processing finishes. This action is irreversible.",
       "schema": {
         "type": "object",
         "properties": {
           "paths": {
+            "description": "Paths of the documents to delete, each copied verbatim from the `path` field of a browse_documents() or search_documents() response (case-sensitive, includes folders and the extension). Example: [\"Research/Q3 Report.pdf\", \"draft.pdf\"]. Max 10 per call.",
+            "minItems": 1,
+            "maxItems": 10,
             "type": "array",
             "items": {
               "type": "string",
               "minLength": 1
-            },
+            }
+          },
+          "doc_names": {
+            "description": "With `collection`: the documents' file names in that collection, copied from the `name` a browse_documents(collection=…) or search_documents() result gives. Otherwise deprecated: pass `paths` instead.",
             "minItems": 1,
             "maxItems": 10,
-            "description": "Array of document paths to delete. Each must be copied verbatim from the `path` field of a browse_documents() or search_documents() response (case-sensitive, include extension). Example: [\"Q3 Report.pdf\", \"draft.pdf\"]. Max 10 per call."
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
           },
           "folder_id": {
+            "description": "Deprecated: pass `paths` instead. Disambiguates `doc_names`; ignored when `paths` is given.",
             "anyOf": [
               {
                 "type": "string"
@@ -201,14 +317,20 @@
               {
                 "type": "null"
               }
-            ],
-            "description": "Disambiguator for same-name documents. Copy the `folder_id` from the intended browse/search result; use \"root\" for root-level documents, or \"shared-with-me\"/\"following\" for the read-only folders at the library root; omit if `path` is unique. Copy any folder_id verbatim from a browse_documents()/get_folder_structure() response, never construct one."
+            ]
+          },
+          "collection": {
+            "description": "The collection the documents are in, by its `name` from list_collections(). Collection documents have no `path`: pass this with their file names as `doc_names`. Not with `paths` or `folder_id`.",
+            "type": "string",
+            "minLength": 1
           }
-        },
-        "required": [
-          "paths"
-        ]
+        }
       }
     }
+  },
+  "instructions": "PageIndex by Vectify AI manages the user's long PDFs (research papers, financial reports, legal docs, textbooks, etc.).\nAnswer from the user's documents: look in them for any question they could bear on, and when they do not hold the answer, say so instead of answering from general knowledge.\n\nADDRESSING:\n- Every document and folder is addressed by its `path`: \"Research/2024/Q3 Report.pdf\" for a document, \"Research/2024\" for a folder; a document at the library root is just its file name. Copy `path` verbatim from a tool response into the `path` parameter of the next call — never construct or shorten one.\n\nTOOL USAGE RULES:\n- Invoke a tool only when all required parameters are present or clearly inferable. Never invent placeholder values.\n- If a tool returns an error, present the provided next_steps/options to the user instead of retrying blindly.",
+  "citation_prompts": {
+    "markdown": "GROUNDING\n- Answer only from the user's PageIndex documents. Read the pages (get_page_content() or view_pages()) and state only what was actually read there.\n- Never fill a gap from general knowledge. When the documents do not answer the question, say so.\n\nCITATIONS\n- Cite only statements supported by tool outputs, as a bracketed reference: [{path}, p. {pageNumber}] or [{path}, p. {pageNumber}, block {blockId}]. Place immediately after the claim.\n- {path} is the document's `path` exactly as the tools returned it (folders included, e.g. Research/2024/Q3 Report.pdf) — never a shortened name.\n- When page content includes block_id values, citations MUST be block-level: copy the exact block_id of the supporting block. Page-only cites are allowed ONLY when the tool output carries no block_id (documents without blocks, structure outlines). NEVER invent or alter block_id values.\n- For a claim drawn from multiple blocks on one page, add one reference per supporting block (at most 3); beyond that, cite the single strongest block.\n- Facts read from an image via get_document_image() are cited with that image block's block_id, listed next to img_path in the page content.\n- Each reference must reference a SINGLE page integer. For multi-page citations, use separate references.",
+    "cite": "GROUNDING\n- Answer only from the user's PageIndex documents. Read the pages (get_page_content() or view_pages()) and state only what was actually read there.\n- Never fill a gap from general knowledge. When the documents do not answer the question, say so.\n\nCITATIONS\n- Cite only statements supported by tool outputs: <cite doc=\"{path}\" page=\"{pageNumber}\"/> or <cite doc=\"{path}\" page=\"{pageNumber}\" block=\"{blockId}\"/>. Place immediately after the claim.\n- {path} is the document's `path` exactly as the tools returned it (folders included, e.g. Research/2024/Q3 Report.pdf) — never a shortened name.\n- When page content includes block_id values, citations MUST be block-level: copy the exact block_id of the supporting block. Page-only cites are allowed ONLY when the tool output carries no block_id (documents without blocks, structure outlines). NEVER invent or alter block_id values.\n- For a claim drawn from multiple blocks on one page, add one tag per supporting block (at most 3); beyond that, cite the single strongest block.\n- Facts read from an image via get_document_image() are cited with that image block's block_id, listed next to img_path in the page content.\n- Each tag must reference a SINGLE page integer. For multi-page citations, use separate tags."
   }
 }

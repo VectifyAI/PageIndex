@@ -16,8 +16,8 @@ sys.path.insert(0, str(ROOT))
 from pageindex.mcp_bridge import McpBridge, render_prompt_text  # noqa: E402
 
 TOOLS = ("browse_documents", "get_document", "get_document_structure",
-         "get_page_content", "remove_document")
-CITATION_FORMATS = ("cite", "markdown")
+         "get_page_content", "view_pages", "remove_document")
+CITATION_FORMATS = ("markdown", "cite")
 
 bridge = McpBridge("https://api.pageindex.ai/mcp",
                    {"Authorization": f"Bearer {os.environ['PAGEINDEX_API_KEY']}"})

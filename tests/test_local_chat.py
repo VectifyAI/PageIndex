@@ -27,7 +27,7 @@ import pageindex.local_chat as local_chat
 from pageindex import (PageIndexAPIError, PageIndexClient,
                        PageIndexCloudClient, PageIndexLocalClient,
                        ChatObject)
-from pageindex.agent_tools import tool_names
+from pageindex.agent_tools import AGENT_INSTRUCTIONS, tool_names
 from pageindex.local_chat import CHAT_HEADER
 from pageindex.local_store import DocStore
 
@@ -254,7 +254,7 @@ def test_chat_completions_end_to_end(client, store_path, fake_model):
     assert "report.pdf" in turn2 and "completed" in turn2
     # Managed instructions: header + the local agent guidance.
     assert fake.instructions[0].startswith(CHAT_HEADER)
-    assert "PERSISTENCE" in fake.instructions[0]
+    assert AGENT_INSTRUCTIONS in fake.instructions[0]
 
 
 @needs_agents
