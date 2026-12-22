@@ -2492,7 +2492,7 @@ def test_failed_document_status_message(client, store_path):
         "broken.pdf", "failed", "structure retrieval", timed_out=False)
     assert is_error
     assert "failed" in payload["error"]
-    assert any("added to the library again" in option
+    assert any("processed again" in option
                for option in payload["next_steps"]["options"])
 
 

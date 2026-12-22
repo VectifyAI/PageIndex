@@ -271,7 +271,7 @@ def _not_ready_error(path: str, status: Any, operation: str,
                 "summary": "Document processing has failed",
                 "options": [
                     "See why with get_document(). To be read, the document has to "
-                    "be added to the library again",
+                    "be processed again, in the program that added it",
                     "Use browse_documents() to work with other documents",
                 ],
             },
@@ -813,7 +813,7 @@ def _get_document(client, path: str, wait_for_completion: bool = False,
                 f'Read pages in order: get_page_content(path: "{path}", pages: "1-3")')
     elif not is_ready:
         suggestions.append("Document processing failed. To be read, the document has "
-                           "to be added to the library again.")
+                           "to be processed again, in the program that added it.")
 
     data: dict[str, Any] = {
         "name": entry.get("name") or "Unknown Document",
