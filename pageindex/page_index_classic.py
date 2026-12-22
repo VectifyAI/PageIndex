@@ -602,6 +602,18 @@ def remove_first_physical_index_section(text):
         return text.replace(match.group(0), '', 1)
     return text
 
+# Shared by generate_toc_init and generate_toc_continue. A section with no short
+# heading (a numbered list item, a full sentence) must not get its whole sentence as
+# a title. The title stays a verbatim run of words from the page, never a paraphrase:
+# check_title_appearance and verify_toc later look for it in the page text.
+_TITLE_RULE = (
+    "For the title, you need to extract the original title from the text, "
+    "only fix the space inconsistency. "
+    "If the section has no short heading of its own (for example it begins with a long "
+    "sentence or a list item), use only the first words of that text as the title, "
+    "copied verbatim and at most 12 words. Never paraphrase and never use a whole long sentence."
+)
+
 ### add verify completeness
 def generate_toc_continue(toc_content, part, model=None):
     print('start generate_toc_continue')
@@ -612,7 +624,7 @@ def generate_toc_continue(toc_content, part, model=None):
 
     The structure variable is the numeric system which represents the index of the hierarchy section in the table of contents. For example, the first section has structure index 1, the first subsection has structure index 1.1, the second subsection has structure index 1.2, etc.
 
-    For the title, you need to extract the original title from the text, only fix the space inconsistency.
+    """ + _TITLE_RULE + """
 
     The provided text contains tags like <physical_index_X> and <physical_index_X> to indicate the start and end of page X. \
     
@@ -650,7 +662,7 @@ def generate_toc_init(part, model=None):
 
     The structure variable is the numeric system which represents the index of the hierarchy section in the table of contents. For example, the first section has structure index 1, the first subsection has structure index 1.1, the second subsection has structure index 1.2, etc.
 
-    For the title, you need to extract the original title from the text, only fix the space inconsistency.
+    """ + _TITLE_RULE + """
 
     The provided text contains tags like <physical_index_X> and <physical_index_X> to indicate the start and end of page X. 
 
