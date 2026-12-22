@@ -378,6 +378,13 @@ def test_a_chart_at_the_top_is_seen_however_the_page_lies(client, tmp_path, turn
     assert result.get("picture_pages") == "1"
 
 
+def test_every_agent_tool_has_a_strict_schema(client):
+    """What openai-agents' function_tool() makes of a function, and OpenAI's strict mode takes."""
+    agents = pytest.importorskip("agents")
+    tools = {tool.__name__: agents.function_tool(tool) for tool in client.agent_tools()}
+    assert '"x0"' in json.dumps(tools["view_pages"].params_json_schema)
+
+
 def test_view_pages(client, submit):
     submit()
     result, pictures = _pictures(client, "view_pages", path="report.pdf", pages="1-2")
