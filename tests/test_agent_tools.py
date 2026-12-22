@@ -297,6 +297,11 @@ def test_outline_parts():
                "key_items": ["Item 1. Business", "Competition", "Seasonality", "Our\n people"]}]
     assert _outline_parts(folded, 1000) == [
         "Item 1. Business; Competition [Seasonality; Our people]  (p.1) — What it does."]
+    # Sections of one page were first joined under a title made of theirs.
+    joined = [{"title": "Examinations", "start_index": 1, "summary": "Who is examined.",
+               "key_items": ["Planning; Testing", "Agents; Dealers", "Agents", "Dealers"]}]
+    assert _outline_parts(joined, 1000) == [
+        "Examinations [Planning; Testing; Agents; Dealers]  (p.1) — Who is examined."]
 
 
 def test_structure_multipart_pagination(client, store_path):
