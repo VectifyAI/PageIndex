@@ -883,7 +883,8 @@ def _refuse_skeleton(extra_body) -> None:
 def _takes_pictures(model_name: str) -> bool:
     """False for a model LiteLLM's map holds and does not mark as taking
     pictures: sent one, it would refuse the whole request. One the map lacks
-    is taken to be new, and new models see."""
+    is taken to be new, and new models see. Asked for local documents only: the
+    map leaves some models that see unmarked, and a cloud chat sends them pictures."""
     import litellm
     entries = [entry for entry in map(litellm.model_cost.get, (
         model_name, model_name.rsplit("/", 1)[-1])) if entry]
@@ -983,7 +984,7 @@ def _openai_agent(client, protocol: str, model_name: str, instructions: str,
         instructions=instructions,
         tools=build_openai_tools(client, doc_ids=doc_ids,
                                  collection=collection, seen=seen,
-                                 pictures=(protocol != "chat"
+                                 pictures=(bool(getattr(client, "api_key", None))
                                            or _takes_pictures(model_name))),
         model=model,
         model_settings=settings,

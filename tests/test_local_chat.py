@@ -6280,10 +6280,12 @@ def test_folder_id_steers_a_local_chat(client, fake_model):
 
 
 @needs_agents
-@pytest.mark.parametrize("model, seen", [
-    ("deepseek/deepseek-chat", False), ("gpt-5.6", True), ("a-model-of-tomorrow", True)])
+@pytest.mark.parametrize("protocol, model, seen", [
+    ("chat_completions", "deepseek/deepseek-chat", False), ("chat_completions", "gpt-5.6", True),
+    ("chat_completions", "a-model-of-tomorrow", True), ("responses", "o3-mini", False),
+    ("responses", "gpt-5.6", True)])
 def test_a_model_that_takes_no_pictures_is_sent_none(client, tmp_path, fake_model,
-                                                     monkeypatch, model, seen):
+                                                     monkeypatch, protocol, model, seen):
     """A picture in the tool result would make it refuse the request: it is told
     of the picture instead."""
     from conftest import build_pdf
@@ -6296,10 +6298,23 @@ def test_a_model_that_takes_no_pictures_is_sent_none(client, tmp_path, fake_mode
     fake = fake_model([
         [_call_item("view_pages", {"path": "report.pdf", "pages": "1"})],
         [_msg_item("The answer")]])
-    client.chat_completions("q", model=model)
+    client.chat("q", protocol=protocol, model=model)
     sent = json.dumps(fake.inputs[1], default=str)
     assert ("Picture left out" in sent) is not seen
     assert ("base64" in sent) is seen
+
+
+@needs_agents
+def test_a_cloud_chat_gets_the_pictures_whatever_the_model(bridge_client, fake_model,
+                                                           monkeypatch):
+    """LiteLLM's map leaves many models that see unmarked."""
+    client, bridge = bridge_client
+    monkeypatch.setattr(bridge, "call_tool", lambda name, arguments: (
+        [{"type": "image", "mimeType": "image/png", "data": "AAAA"}], False))
+    fake = fake_model([[_call_item("get_document", {"doc_name": "r.pdf"})],
+                       [_msg_item("The answer")]])
+    client.chat("q", model="azure/gpt-5.1-chat")
+    assert "AAAA" in json.dumps(fake.inputs[1], default=str)
 
 
 def test_targeting_block_scopes_one_collection(bridge_client, monkeypatch):
