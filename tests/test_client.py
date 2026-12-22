@@ -60,6 +60,17 @@ def indexed_doc(local_client, sample_pdf, monkeypatch):
     return local_client.submit_document(sample_pdf, mode="standard")["doc_id"]
 
 
+@pytest.fixture
+def json_doc(local_client, indexed_doc):
+    """indexed_doc, moved to the JSON files of a store made before PageDB."""
+    store = local_client._api._store
+    meta, tree, pages = (store.get_meta(indexed_doc), store.get_tree(indexed_doc),
+                         store.get_pages(indexed_doc))
+    store.delete_document(indexed_doc)
+    store.save_document(indexed_doc, meta, tree, pages)
+    return indexed_doc
+
+
 # ── constructor ──
 
 def test_empty_api_key_raises():
@@ -600,7 +611,7 @@ def test_submit_and_get_tree(local_client, indexed_doc, tmp_path, monkeypatch):
     child, = root["nodes"]
     assert (child["start_index"], child["end_index"]) == (2, 2)
     assert child["summary"] == "child summary"
-    assert child["text"] == "Second page about bananas"
+    assert child["text"] == "## Second page about bananas"
 
     no_summary = local_client.get_tree(indexed_doc)["result"][0]
     assert all("summary" not in node for node in [no_summary, *no_summary["nodes"]])
@@ -751,7 +762,7 @@ def test_create_node_mapping_reads_get_tree_ranges():
 
 def test_get_page_content(local_client, indexed_doc):
     pages = local_client.get_page_content(indexed_doc, "1")
-    assert pages == [{"page": 1, "text": "Hello page one about apples"}]
+    assert pages == [{"page": 1, "text": "## Hello page one about apples"}]
 
     pages = local_client.get_page_content(indexed_doc, "1-2")
     assert len(pages) == 2
@@ -932,7 +943,8 @@ def test_submit_rejects_structure_beyond_stored_pages(local_client, sample_pdf,
 
 def test_submit_survives_pypdf2_lone_surrogates(local_client, sample_pdf,
                                                 monkeypatch):
-    """PyPDF2 decodes broken ToUnicode with surrogatepass; the store gets U+FFFD, not a utf-8-fatal str."""
+    """PyPDF2 decodes broken ToUnicode with surrogatepass. Its text only feeds indexing: the
+    store keeps PageDB's reading of the PDF, so a lone surrogate never reaches it."""
     import PyPDF2
     monkeypatch.setattr(PyPDF2.PageObject, "extract_text",
                         lambda self: "\ud83dello broken")
@@ -946,7 +958,7 @@ def test_submit_survives_pypdf2_lone_surrogates(local_client, sample_pdf,
     doc_id = local_client.submit_document(sample_pdf)["doc_id"]
     text = local_client.get_ocr(doc_id)["result"][0]["text"]
     assert "\ud83d" not in text
-    assert text.startswith("�ello")
+    assert text == "## Hello page one about apples"
 
 
 def test_page_index_flash_rejects_unknown_optimize():
@@ -1117,16 +1129,16 @@ def test_blank_pdf_rejected(local_client, tmp_path):
 def test_get_ocr(local_client, indexed_doc):
     page = local_client.get_ocr(indexed_doc)
     assert page["result"][0] == {"page": 1,
-                                 "text": "Hello page one about apples"}
+                                 "text": "## Hello page one about apples"}
     raw = local_client.get_ocr(indexed_doc, format="raw")
-    assert raw["result"] == ("Hello page one about apples\n\n"
-                             "Second page about bananas")
+    assert raw["result"] == ("## Hello page one about apples\n\n"
+                             "## Second page about bananas")
     node = local_client.get_ocr(indexed_doc, format="node")
     assert node["result"] == [
         {"title": "Root Section", "level": 1, "page": 1,
-         "text": "Hello page one about applesSecond page about bananas"},
+         "text": "## Hello page one about apples## Second page about bananas"},
         {"title": "Child Section", "level": 2, "page": 2,
-         "text": "Second page about bananas"},
+         "text": "## Second page about bananas"},
     ]
     assert [list(entry) for entry in node["result"]] == [
         ["title", "level", "page", "text"]] * 2
@@ -1161,22 +1173,22 @@ def test_document_management(local_client, indexed_doc):
     assert local_client.is_retrieval_ready(indexed_doc) is False
 
 
-def test_manifest_write_through_and_self_heal(local_client, indexed_doc, tmp_path):
+def test_manifest_write_through_and_self_heal(local_client, json_doc, tmp_path):
     manifest_path = tmp_path / "store" / "manifest.json"
     manifest = json.loads(manifest_path.read_text())
-    assert manifest["docs"][indexed_doc]["name"] == "sample.pdf"
+    assert manifest["docs"][json_doc]["name"] == "sample.pdf"
 
     # corrupt cache → listings rebuild it from the doc.json files
     manifest_path.write_text("{broken")
     assert local_client.list_documents()["total"] == 1
-    assert indexed_doc in json.loads(manifest_path.read_text())["docs"]
+    assert json_doc in json.loads(manifest_path.read_text())["docs"]
 
     # missing cache → same
     manifest_path.unlink()
     assert local_client.list_documents()["total"] == 1
 
     # doc dir removed behind the store's back → healed, not served stale
-    shutil.rmtree(tmp_path / "store" / "docs" / indexed_doc)
+    shutil.rmtree(tmp_path / "store" / "docs" / json_doc)
     assert local_client.list_documents()["total"] == 0
 
     local_client_meta = json.loads(manifest_path.read_text())
@@ -1185,68 +1197,68 @@ def test_manifest_write_through_and_self_heal(local_client, indexed_doc, tmp_pat
 
 @pytest.mark.parametrize("bad_entry", ["corrupt-entry", {"id": "wrong"}])
 def test_manifest_invalid_entry_self_heals(
-    local_client, indexed_doc, tmp_path, bad_entry
+    local_client, json_doc, tmp_path, bad_entry
 ):
     manifest_path = tmp_path / "store" / "manifest.json"
-    manifest_path.write_text(json.dumps({"docs": {indexed_doc: bad_entry}}))
+    manifest_path.write_text(json.dumps({"docs": {json_doc: bad_entry}}))
 
     listing = local_client.list_documents()
 
     assert listing["total"] == 1
-    assert listing["documents"][0]["id"] == indexed_doc
+    assert listing["documents"][0]["id"] == json_doc
     healed = json.loads(manifest_path.read_text())
-    assert healed["docs"][indexed_doc]["name"] == "sample.pdf"
+    assert healed["docs"][json_doc]["name"] == "sample.pdf"
 
 
-def test_manifest_updated_on_delete(local_client, indexed_doc, tmp_path):
-    local_client.delete_document(indexed_doc)
+def test_manifest_updated_on_delete(local_client, json_doc, tmp_path):
+    local_client.delete_document(json_doc)
     manifest = json.loads((tmp_path / "store" / "manifest.json").read_text())
     assert manifest == {"docs": {}}
 
 
-def test_manifest_picks_up_external_doc(local_client, indexed_doc, tmp_path):
+def test_manifest_picks_up_external_doc(local_client, json_doc, tmp_path):
     # a doc whose manifest update was lost (e.g. concurrent writer) still lists
     docs_dir = tmp_path / "store" / "docs"
     external_id = "11111111-1111-4111-8111-111111111111"
-    shutil.copytree(docs_dir / indexed_doc, docs_dir / external_id)
+    shutil.copytree(docs_dir / json_doc, docs_dir / external_id)
     meta_path = docs_dir / external_id / "doc.json"
     meta = json.loads(meta_path.read_text())
     meta["id"] = external_id
     meta_path.write_text(json.dumps(meta))
 
     ids = {d["id"] for d in local_client.list_documents()["documents"]}
-    assert ids == {indexed_doc, external_id}
+    assert ids == {json_doc, external_id}
 
 
-def test_manifest_ignores_incomplete_dir(local_client, indexed_doc, tmp_path):
+def test_manifest_ignores_incomplete_dir(local_client, json_doc, tmp_path):
     (tmp_path / "store" / "docs" / "crashed-save").mkdir()
     listing = local_client.list_documents()
     assert listing["total"] == 1
-    assert listing["documents"][0]["id"] == indexed_doc
+    assert listing["documents"][0]["id"] == json_doc
 
 
-def test_torn_delete_never_lists_ghost(local_client, indexed_doc, tmp_path):
+def test_torn_delete_never_lists_ghost(local_client, json_doc, tmp_path):
     # crash mid-delete: doc.json gone, dir and manifest entry remain
-    doc_dir = tmp_path / "store" / "docs" / indexed_doc
+    doc_dir = tmp_path / "store" / "docs" / json_doc
     (doc_dir / "doc.json").unlink()
 
     assert local_client.list_documents()["total"] == 0
     manifest = json.loads((tmp_path / "store" / "manifest.json").read_text())
     assert manifest == {"docs": {}}
     with pytest.raises(PageIndexAPIError):
-        local_client.get_document(indexed_doc)
+        local_client.get_document(json_doc)
     with pytest.raises(PageIndexAPIError, match="Document not found"):
-        local_client.delete_document(indexed_doc)
+        local_client.delete_document(json_doc)
     assert not doc_dir.exists()
 
 
-def test_corrupt_doc_json_is_contained(local_client, indexed_doc, sample_pdf, tmp_path):
+def test_corrupt_doc_json_is_contained(local_client, json_doc, sample_pdf, tmp_path):
     with pytest.warns(UserWarning):  # same-name resubmit → stored as sample_1.pdf
         second = local_client.submit_document(sample_pdf, mode="standard")["doc_id"]
-    (tmp_path / "store" / "docs" / indexed_doc / "doc.json").write_text("{truncated")
+    (tmp_path / "store" / "docs" / json_doc / "doc.json").write_text("{truncated")
 
     # manifest still holds a good copy of the meta — served consistently
-    assert local_client.get_document(indexed_doc)["id"] == indexed_doc
+    assert local_client.get_document(json_doc)["id"] == json_doc
     assert local_client.list_documents()["total"] == 2
 
     # without the manifest copy, the doc is treated as absent, not a crash
@@ -1255,70 +1267,70 @@ def test_corrupt_doc_json_is_contained(local_client, indexed_doc, sample_pdf, tm
     assert listing["total"] == 1
     assert listing["documents"][0]["id"] == second
     with pytest.raises(PageIndexAPIError):
-        local_client.get_document(indexed_doc)
-    assert local_client.is_retrieval_ready(indexed_doc) is False
+        local_client.get_document(json_doc)
+    assert local_client.is_retrieval_ready(json_doc) is False
 
 
-def test_invalid_utf8_is_contained(local_client, indexed_doc, tmp_path):
-    doc_json = tmp_path / "store" / "docs" / indexed_doc / "doc.json"
+def test_invalid_utf8_is_contained(local_client, json_doc, tmp_path):
+    doc_json = tmp_path / "store" / "docs" / json_doc / "doc.json"
     doc_json.write_bytes(b'{"id": "\xff\xfe broken')
 
     # the manifest copy keeps serving, consistently across list and get
-    assert local_client.get_document(indexed_doc)["id"] == indexed_doc
+    assert local_client.get_document(json_doc)["id"] == json_doc
     assert local_client.list_documents()["total"] == 1
 
     # even with the manifest corrupted the same way: no crash, self-heals
     (tmp_path / "store" / "manifest.json").write_bytes(b"\xff\xfe")
     assert local_client.list_documents()["total"] == 0
     with pytest.raises(PageIndexAPIError):
-        local_client.get_document(indexed_doc)
+        local_client.get_document(json_doc)
 
 
-def test_corrupt_data_files_fail_loud(local_client, indexed_doc, tmp_path):
-    doc_dir = tmp_path / "store" / "docs" / indexed_doc
+def test_corrupt_data_files_fail_loud(local_client, json_doc, tmp_path):
+    doc_dir = tmp_path / "store" / "docs" / json_doc
     (doc_dir / "tree.json").write_bytes(b"\xff\xfe")
     with pytest.raises(PageIndexAPIError, match="unreadable"):
-        local_client.get_tree(indexed_doc)
-    assert local_client.is_retrieval_ready(indexed_doc) is False
+        local_client.get_tree(json_doc)
+    assert local_client.is_retrieval_ready(json_doc) is False
 
     (doc_dir / "pages.json").write_text("{broken")
     with pytest.raises(PageIndexAPIError, match="unreadable"):
-        local_client.get_ocr(indexed_doc)
+        local_client.get_ocr(json_doc)
 
     # the metadata itself is intact, so listings stay honest
     assert local_client.list_documents()["total"] == 1
 
 
-def test_get_tree_fails_loud_on_broken_pages(local_client, indexed_doc, tmp_path):
-    doc_dir = tmp_path / "store" / "docs" / indexed_doc
+def test_get_tree_fails_loud_on_broken_pages(local_client, json_doc, tmp_path):
+    doc_dir = tmp_path / "store" / "docs" / json_doc
     (doc_dir / "pages.json").write_text("{broken")
     with pytest.raises(PageIndexAPIError, match="unreadable"):
-        local_client.get_tree(indexed_doc)
+        local_client.get_tree(json_doc)
 
 
-def test_get_tree_fails_loud_on_empty_pages(local_client, indexed_doc, tmp_path):
-    doc_dir = tmp_path / "store" / "docs" / indexed_doc
+def test_get_tree_fails_loud_on_empty_pages(local_client, json_doc, tmp_path):
+    doc_dir = tmp_path / "store" / "docs" / json_doc
     (doc_dir / "pages.json").write_text("[]")
     with pytest.raises(PageIndexAPIError, match="no page content"):
-        local_client.get_tree(indexed_doc)
+        local_client.get_tree(json_doc)
 
 
-def test_data_file_as_directory_fails_loud(local_client, indexed_doc, tmp_path):
-    tree_path = tmp_path / "store" / "docs" / indexed_doc / "tree.json"
+def test_data_file_as_directory_fails_loud(local_client, json_doc, tmp_path):
+    tree_path = tmp_path / "store" / "docs" / json_doc / "tree.json"
     tree_path.unlink()
     tree_path.mkdir()
     with pytest.raises(PageIndexAPIError, match="unreadable"):
-        local_client.get_tree(indexed_doc)
+        local_client.get_tree(json_doc)
 
 
 def test_list_documents_skips_unsafe_directory_names(
-    local_client, indexed_doc, tmp_path
+    local_client, json_doc, tmp_path
 ):
     bad_dir = tmp_path / "store" / "docs" / "bad\\name"
     bad_dir.mkdir()
     (bad_dir / "doc.json").write_text("{}")
     listing = local_client.list_documents()
-    assert [d["id"] for d in listing["documents"]] == [indexed_doc]
+    assert [d["id"] for d in listing["documents"]] == [json_doc]
 
 
 def test_generate_doc_description_propagates_failures(monkeypatch):
@@ -1910,7 +1922,7 @@ def test_missing_document_errors(local_client):
     assert local_client.is_retrieval_ready("nope") is False
 
 
-def test_traversal_ids_are_contained(local_client, indexed_doc, tmp_path):
+def test_traversal_ids_are_contained(local_client, json_doc, tmp_path):
     store_root = tmp_path / "store"
     with pytest.raises(PageIndexAPIError):
         local_client.get_document("../../etc")
@@ -6762,3 +6774,31 @@ def test_count_tokens_falls_back_to_the_default_tokenizer(monkeypatch):
 
     monkeypatch.setattr(litellm, "token_counter", lambda model=None, text=None, **_: 3 if model else 7)
     assert pageindex.utils.count_tokens("x", model="m") == 3  # the model's own count wins when it works
+
+
+def test_submitted_documents_are_kept_in_pagedb(local_client, indexed_doc, sample_pdf, tmp_path):
+    """The PDF, its pages and the whole tree, node ids and summaries too, in PageDB."""
+    coll = local_client._api._store.collection()
+    doc = coll.get_document(indexed_doc)
+    assert doc.path == "sample.pdf" and doc.page_count == 2
+    assert doc.file == open(sample_pdf, "rb").read()
+    tree = doc.get_outline(format="json")
+    assert tree[0]["node_id"] and tree[0]["summary"]
+    assert not (tmp_path / "store" / "docs").exists()  # no JSON files for it
+
+
+def test_json_documents_list_beside_pagedb_ones(local_client, json_doc, sample_pdf, monkeypatch):
+    """A store made before PageDB keeps its documents; new ones go to PageDB; both list, read
+    and delete the same way."""
+    monkeypatch.setattr(page_index_module, "page_index_main",
+                        lambda doc, opt=None, logger=None, page_list=None: {
+                            "doc_description": "d", "structure": json.loads(json.dumps(STRUCTURE))})
+    new = local_client.submit_document(sample_pdf, mode="standard")
+    assert new["name"] == "sample_1.pdf"  # the JSON one holds sample.pdf
+    names = {d["id"]: d["name"] for d in local_client.list_documents()["documents"]}
+    assert names == {json_doc: "sample.pdf", new["doc_id"]: "sample_1.pdf"}
+    for doc_id in names:
+        assert local_client.get_ocr(doc_id)["result"][0]["text"].endswith("Hello page one about apples")
+    local_client.delete_document(json_doc)
+    local_client.delete_document(new["doc_id"])
+    assert local_client.list_documents()["documents"] == []

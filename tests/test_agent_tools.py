@@ -111,7 +111,8 @@ def test_local_schema_structure_matches_contract():
     required stay byte-identical — localization may only touch description
     strings."""
     import copy
-    from pageindex.agent_tools import _LOCAL_HIDDEN_PARAMS, _local_schema
+    from pageindex.agent_tools import (_LOCAL_EXTRA_PARAMS, _LOCAL_HIDDEN_PARAMS,
+                                       _local_schema)
 
     def stripped(schema, drop=()):
         schema = copy.deepcopy(schema)
@@ -123,9 +124,12 @@ def test_local_schema_structure_matches_contract():
 
     for name, contract in TOOL_CONTRACT.items():
         hidden = _LOCAL_HIDDEN_PARAMS.get(name, ())
+        extra = tuple(_LOCAL_EXTRA_PARAMS.get(name, {}))
         assert not (set(hidden) & set(contract["schema"].get("required", []))), name
-        assert stripped(_local_schema(name)) == stripped(contract["schema"],
-                                                         drop=hidden), name
+        expected = stripped(contract["schema"], drop=hidden)
+        if extra:  # local mode names a document by its path: doc_name no longer required
+            expected["required"] = [r for r in expected.get("required", []) if r != "doc_name"]
+        assert stripped(_local_schema(name), drop=extra) == expected, name
 
 
 def test_local_guidance_references_only_local_tools(client):
@@ -148,8 +152,9 @@ def test_local_guidance_points_cloud_only_capabilities_at_cloud(client):
     # sort="relevance" mention — the sanctioned pointer to the cloud.
     for tool in tools:
         doc = tool.__doc__
-        for phrase in ("shared-with-me", "sub-folder", "get_folder_structure",
-                       "search_documents", "get_document_image"):
+        # search_documents is local too, over the pages' words, and folders
+        # (get_folder_structure, sub-folders) are PageDB's (local_tools)
+        for phrase in ("shared-with-me", "get_document_image"):
             assert phrase not in doc, (tool.__name__, phrase)
         expected = 1 if tool.__name__ == "browse_documents" else 0
         assert doc.count('sort="relevance"') == expected, tool.__name__
@@ -232,7 +237,7 @@ def test_browse_documents_empty_and_folder_error(client):
     assert "submit_document" in json.dumps(payload)
 
     folder, is_error = run(client, "browse_documents", folder_id="folder-123")
-    assert is_error and folder["errorCode"] == "INVALID_INPUT"
+    assert is_error and folder["errorCode"] == "NOT_FOUND"
 
 
 # ── get_document ──
@@ -2399,9 +2404,9 @@ def test_await_completion_preserves_metadata_over_null_refetch(monkeypatch):
     assert merged["metadata"] == {"team": "research"}
 
 
-def test_browse_time_sort_uses_native_pagination(client, store_path, monkeypatch):
-    """Time-sorted browsing must page through list_documents directly, not
-    fetch the whole library to slice one window."""
+def test_browse_time_sort_pages_the_folder_newest_first(client, store_path, monkeypatch):
+    """Browsing lists one folder (the root here) newest first, a window at a
+    time: the library is read whole, to know what each folder holds."""
     for index in range(3):
         seed_doc(store_path, f"pi-{index}", f"doc{index}.pdf",
                  created_at=f"2026-08-0{index + 1}T10:00:00.000000")
@@ -2415,8 +2420,8 @@ def test_browse_time_sort_uses_native_pagination(client, store_path, monkeypatch
     monkeypatch.setattr(client, "list_documents", spy)
     payload, is_error = run(client, "browse_documents", limit=2)
     assert not is_error
-    assert calls == [{"limit": 2, "offset": 0}]
     assert [d["name"] for d in payload["documents"]] == ["doc2.pdf", "doc1.pdf"]
+    assert payload["has_more"] is True and payload["next_offset"] == 2
     assert payload["has_more"] is True and payload["next_offset"] == 2
 
 
@@ -2802,8 +2807,9 @@ def test_agent_instructions_default(client):
     assert text == AGENT_INSTRUCTIONS
     assert "PERSISTENCE" in text
     assert "browse_documents" in text
-    assert "search_documents" not in text
-    assert "get_folder_structure" not in text
+    # local search is by keywords, and folders are PageDB's (local_tools)
+    assert "search_documents(questions)" in text and "search_pages(questions)" in text
+    assert "get_folder_structure()" in text and "browse_documents(path)" in text
     assert 'sort="relevance"' not in text  # cloud-side capability
 
 
@@ -3333,12 +3339,13 @@ def test_browse_documents_pages_by_rows_returned():
     payload, is_error = agent_tools_module._browse_documents(_Capping(),
                                                              limit=10)
     assert not is_error
-    assert payload["has_more"] is True and payload["next_offset"] == 5
+    assert [d["name"] for d in payload["documents"]] == [f"d{i}.pdf" for i in range(10)]
+    assert payload["has_more"] is True and payload["next_offset"] == 10
 
     class _NullTotal:
         def list_documents(self, limit, offset):
-            return {"documents": [{"name": "d.pdf", "status": "completed"}],
-                    "total": None}
+            return {"documents": [{"name": "d.pdf", "status": "completed"}]
+                    if offset == 0 else [], "total": None}
 
     payload, is_error = agent_tools_module._browse_documents(_NullTotal(),
                                                              limit=10)

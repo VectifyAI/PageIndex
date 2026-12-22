@@ -3,8 +3,9 @@
 Tool names and the surviving input-schema structure match the PageIndex
 cloud MCP server — the local surface hides the documented cloud-only
 parameters — so agent prompts port across the cloud MCP connection and
-this in-process layer. Only the tools that exist in every mode are
-registered (no folders, search_documents, or get_document_image), and the
+this in-process layer. Locally, the contract's tools are registered with
+local_tools' search_documents, search_pages and view_pages, named and
+shaped as the cloud's (no folders or get_document_image), and the
 guidance strings (tool descriptions) adapt to the local surface the same
 way the agent instructions do — they never teach capabilities that only
 exist on the cloud.
@@ -34,6 +35,10 @@ from typing import Any, Callable, Optional
 
 import requests
 
+from .local_tools import CONTRACT as LOCAL_CONTRACT
+from .local_tools import IMPLEMENTATIONS as LOCAL_IMPLEMENTATIONS
+from .local_tools import NAMES as LOCAL_NAMES
+from .local_tools import view_pages_blocks
 from .errors import PageIndexAPIError
 from .mcp_bridge import render_prompt_text, render_text
 
@@ -309,7 +314,7 @@ TOOL_CONTRACT: dict[str, dict[str, Any]] = {
 }
 
 _READ_TOOLS = ("browse_documents", "get_document", "get_document_structure",
-               "get_page_content")
+               "get_page_content") + LOCAL_NAMES
 _MANAGEMENT_TOOLS = ("remove_document",)
 
 
@@ -399,17 +404,63 @@ def _scope_documents(documents: list[dict[str, Any]],
     return [doc for doc in documents if doc.get("id") in allowed_ids]
 
 
+def _doc_path(doc: dict[str, Any]) -> str:
+    """A local document's path in the library: its folders and name."""
+    return str(doc.get("path") or doc.get("name") or "")
+
+
+def _folder_of(doc: dict[str, Any]) -> str:
+    """The folder a local document is in, by path; "" at the root."""
+    path = _doc_path(doc)
+    return path.rsplit("/", 1)[0] if "/" in path else ""
+
+
+def _folder_path(folder_id: Optional[str]) -> str:
+    """A local folder_id or path as a folder path; "" for the root."""
+    return "" if folder_id in (None, "", "root") else str(folder_id).strip("/")
+
+
 def _resolve_document(
-    client, doc_name: str,
+    client, doc_name: Optional[str] = None,
     documents: Optional[list[dict[str, Any]]] = None,
     allowed_ids: Optional[frozenset] = None,
+    path: Optional[str] = None, folder_id: Optional[str] = None,
 ) -> "tuple[Optional[dict[str, Any]], Optional[_ToolResult]]":
-    """Resolve doc_name to a list entry. Same-name duplicates resolve to the
-    newest match. Returns (entry, None) or (None, error_payload_pair)."""
+    """Resolve a document to a list entry: by ``path`` (its folders and file
+    name), or by ``doc_name``, pinned to a folder by ``folder_id``. A name
+    that more than one folder holds is refused, with the candidates' paths;
+    same-name duplicates in one place resolve to the newest. Returns (entry,
+    None) or (None, error_payload_pair)."""
     if documents is None:
         documents = _all_documents(client, stop_ids=allowed_ids)
     documents = _scope_documents(documents, allowed_ids)
-    matches = [doc for doc in documents if doc.get("name") == doc_name]
+    if path is not None:
+        wanted = str(path).strip("/")
+        matches = [doc for doc in documents if _doc_path(doc) == wanted]
+        doc_name = doc_name or wanted
+    elif doc_name is None or doc_name == "":
+        return None, _failure(
+            "Name the document: pass its `path`, or its `doc_name`", None,
+            {"summary": "No document given",
+             "options": ["Copy the `path` of a document from browse_documents() or search_documents()"]},
+            "INVALID_INPUT")
+    else:
+        matches = [doc for doc in documents if doc.get("name") == doc_name]
+        if not isinstance(doc_name, str):  # not found, as any unknown name
+            matches = []
+        elif folder_id is not None:
+            matches = [doc for doc in matches if _folder_of(doc) == _folder_path(folder_id)]
+        if not matches and isinstance(doc_name, str) and "/" in doc_name:  # a path as the name
+            matches = [doc for doc in documents if _doc_path(doc) == doc_name.strip("/")]
+    if len({_doc_path(doc) for doc in matches}) > 1:
+        candidates = sorted({_doc_path(doc) for doc in matches})
+        return None, _failure(
+            f'More than one document you can read is named "{doc_name}"',
+            {"doc_name": doc_name, "candidates": candidates},
+            {"summary": "The name is ambiguous",
+             "options": ["Retry with `path` set to the candidate the user means",
+                         "If the conversation does not make clear which one, ask the user"]},
+            "INVALID_INPUT")
     if matches:
         return max(matches, key=lambda d: d.get("createdAt") or ""), None
     names = [str(doc.get("name")) for doc in documents if doc.get("name")]
@@ -728,10 +779,9 @@ def _split_oversized_node(node: Any, budget: int) -> list[Any]:
 
 def _browse_documents(client, folder_id: str = "root", recursive: bool = False,
                       sort: str = "time", query: Optional[str] = None,
-                      offset: int = 0, limit: int = 10,
+                      offset: int = 0, limit: int = 10, path: Optional[str] = None,
                       _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
-    if folder_id != "root":
-        return _folder_unsupported("folder_id")
+    folder = _folder_path(path if path is not None else folder_id)
     if sort not in ("time", "relevance"):
         return _failure(
             'Invalid sort mode — only the default "time" sort is available '
@@ -762,14 +812,20 @@ def _browse_documents(client, folder_id: str = "root", recursive: bool = False,
                          "options": ["Pass integer offset and limit values"]},
                         "INVALID_INPUT")
 
-    if _allowed_ids is None:
-        listing = client.list_documents(limit=limit, offset=offset)
-        window = listing.get("documents") or []
-        total = listing.get("total")
-    else:
-        scoped = _scope_documents(_all_documents(client, stop_ids=_allowed_ids),
-                                  _allowed_ids)
-        window, total = scoped[offset:offset + limit], len(scoped)
+    everything = _scope_documents(_all_documents(client), _allowed_ids)
+    inside = [doc for doc in everything
+              if (_folder_of(doc) == folder if not recursive else
+                  not folder or _folder_of(doc) == folder
+                  or _folder_of(doc).startswith(folder + "/"))]
+    if folder and not inside and not any(_folder_of(doc).startswith(folder + "/")
+                                         for doc in everything):
+        return _failure(
+            f'No folder "{folder}"', {"path": folder},
+            {"summary": "The folder does not exist or holds nothing you can read",
+             "options": ["See the folders with get_folder_structure()",
+                         "Browse the library root with browse_documents()"]},
+            "NOT_FOUND")
+    window, total = inside[offset:offset + limit], len(inside)
     window_end = offset + len(window)
     has_more = bool(window) and (window_end < total if isinstance(total, int)
                                  else len(window) == limit)
@@ -790,6 +846,9 @@ def _browse_documents(client, folder_id: str = "root", recursive: bool = False,
             "status": status,
             "created_at": _normalize_created_at(doc.get("createdAt")),
         }
+        if _folder_of(doc):
+            item["folder_id"] = _folder_of(doc)
+            item["path"] = _doc_path(doc)
         metadata = _flat_metadata(doc.get("metadata"))
         if metadata is not None:
             item["metadata"] = metadata
@@ -802,7 +861,17 @@ def _browse_documents(client, folder_id: str = "root", recursive: bool = False,
         "has_more": has_more,
     }
     if not recursive:
-        data["folders"] = []
+        data["folders"] = _subfolders(everything, folder) if offset == 0 else []
+
+    folders = data.get("folders") or []
+    if not items and folders:
+        listed = ", ".join(f'{f["path"]} ({f["file_count"]} file{"s" if f["file_count"] != 1 else ""})'
+                           for f in folders[:10])
+        return _success(data, {
+            "summary": f"{len(folders)} folder(s) here, no documents directly in it",
+            "options": [f"Folders: {listed}. Browse one with browse_documents(path=...), or list "
+                        "everything under this folder with recursive: true",
+                        "See the whole tree with get_folder_structure()"]})
 
     if not items and offset == 0:
         next_steps = {
@@ -836,19 +905,120 @@ def _browse_documents(client, folder_id: str = "root", recursive: bool = False,
                        "load more documents")
     summary = (f"Showing {len(items)} document(s)"
                + (" (more available)" if has_more else "")
+               + (f" and {len(folders)} folder(s)" if folders else "")
                if items else "Nothing to show")
+    if folders:
+        options.append("Folders here: " + ", ".join(f["path"] for f in folders[:10])
+                       + ". Browse one with browse_documents(path=...)")
     return _success(data, {"summary": summary, "options": options})
 
 
-def _get_document(client, doc_name: str, folder_id: Optional[str] = None,
-                  wait_for_completion: bool = False,
+def _folder_counts(documents: list[dict[str, Any]]) -> dict[str, int]:
+    """Each folder's documents, in it and in its folders, by path; "" is the root."""
+    counts: dict[str, int] = {"": len(documents)}
+    for doc in documents:
+        parts = _folder_of(doc).split("/") if _folder_of(doc) else []
+        for depth in range(1, len(parts) + 1):
+            key = "/".join(parts[:depth])
+            counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def _children(counts: dict[str, int], folder: str) -> list[str]:
+    prefix = folder + "/" if folder else ""
+    return sorted(key for key in counts if key and key.startswith(prefix)
+                  and "/" not in key[len(prefix):])
+
+
+def _subfolders(documents: list[dict[str, Any]], folder: str) -> list[dict[str, Any]]:
+    """The folders directly in ``folder``, as browse_documents lists them."""
+    counts = _folder_counts(documents)
+    return [{"id": key, "name": key.rsplit("/", 1)[-1], "path": key,
+             "children_count": len(_children(counts, key)), "file_count": counts[key]}
+            for key in _children(counts, folder)]
+
+
+_MAX_STRUCTURE_FOLDERS = 500
+
+
+def _get_folder_structure(client, folder_id: str = "root", path: Optional[str] = None,
+                          depth: int = 10, include_counts: bool = True,
+                          _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
+    """The folder tree, made from the documents' paths: a folder is there while a
+    document is in it, at any depth."""
+    try:
+        depth = min(max(int(depth), 1), 10)
+    except (TypeError, ValueError):
+        return _failure("depth must be a number from 1 to 10", None,
+                        {"summary": "Invalid depth", "options": ["Leave depth out for the whole tree"]},
+                        "INVALID_INPUT")
+    folder = _folder_path(path if path is not None else folder_id)
+    documents = _scope_documents(_all_documents(client), _allowed_ids)
+    counts = _folder_counts(documents)
+    direct: dict[str, int] = {}
+    for doc in documents:
+        direct[_folder_of(doc)] = direct.get(_folder_of(doc), 0) + 1
+    if folder and folder not in counts:
+        return _failure(
+            f'No folder "{folder}"', {"path": folder},
+            {"summary": "The folder does not exist or holds nothing you can read",
+             "options": ["Call get_folder_structure() without a path for the whole tree"]},
+            "NOT_FOUND")
+    shown = 0
+    truncated = False
+    deepest = 0
+
+    def node(key: str, level: int) -> dict[str, Any]:
+        nonlocal shown, truncated, deepest
+        item: dict[str, Any] = {"id": key, "name": key.rsplit("/", 1)[-1], "path": key}
+        kids = _children(counts, key)
+        if include_counts:
+            item["file_count"] = counts[key]
+            item["children_count"] = len(kids)
+        item["children"] = []
+        for kid in kids:
+            if level >= depth or shown >= _MAX_STRUCTURE_FOLDERS:
+                truncated = True
+                break
+            shown += 1
+            deepest = max(deepest, level + 1)
+            item["children"].append(node(kid, level + 1))
+        return item
+
+    tree = node(folder, 0)
+    if not folder:
+        tree = {"name": "root", "file_count": counts[""], "children_count": len(_children(counts, "")),
+                "children": tree["children"]}
+    with_files = sorted(key for key in direct if key and (
+        not folder or key == folder or key.startswith(folder + "/")))
+    if not shown:
+        summary = "This folder has no subfolders" if folder else "No folders in your library"
+    else:
+        summary = f"{shown} folder(s), {deepest} level(s) deep" + (" (truncated)" if truncated else "")
+    options = []
+    if with_files:
+        listed = ", ".join(f"{key} ({direct[key]} file{'s' if direct[key] != 1 else ''})"
+                           for key in with_files[:10])
+        options.append(f"Folders with documents: {listed} — browse each with browse_documents(path=…) "
+                       "before concluding a document is not in the library.")
+    else:
+        options.append("Use browse_documents(path=...) to see documents in a specific folder")
+    if truncated:
+        options.append(f"Tree was truncated (depth limit {depth} or {_MAX_STRUCTURE_FOLDERS}-folder size "
+                       "limit). Use get_folder_structure(path=...) on a deeper folder to explore further.")
+    return _success({"tree": tree, "total_folders": shown, "depth": depth, "truncated": truncated},
+                    {"summary": summary, "options": options})
+
+
+def _get_document(client, doc_name: Optional[str] = None, folder_id: Optional[str] = None,
+                  wait_for_completion: bool = False, path: Optional[str] = None,
                   _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
-    if folder_id not in (None, "root"):
-        return _folder_unsupported("folder_id")
-    entry, error = _resolve_document(client, doc_name, allowed_ids=_allowed_ids)
+    entry, error = _resolve_document(client, doc_name, allowed_ids=_allowed_ids,
+                                     path=path, folder_id=folder_id)
     if error is not None:
         return error
     assert entry is not None
+    doc_name = entry.get("name") or doc_name
     entry = _await_completion(client, entry, wait_for_completion)
 
     status = entry.get("status") or "unknown"
@@ -908,16 +1078,16 @@ def _get_document(client, doc_name: str, folder_id: Optional[str] = None,
     })
 
 
-def _get_document_structure(client, doc_name: str,
+def _get_document_structure(client, doc_name: Optional[str] = None,
                             folder_id: Optional[str] = None, part: int = 1,
-                            wait_for_completion: bool = False,
+                            wait_for_completion: bool = False, path: Optional[str] = None,
                             _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
-    if folder_id not in (None, "root"):
-        return _folder_unsupported("folder_id")
-    entry, error = _resolve_document(client, doc_name, allowed_ids=_allowed_ids)
+    entry, error = _resolve_document(client, doc_name, allowed_ids=_allowed_ids,
+                                     path=path, folder_id=folder_id)
     if error is not None:
         return error
     assert entry is not None
+    doc_name = entry.get("name") or doc_name
     waited = wait_for_completion and entry.get("status") not in ("completed", "failed")
     entry = _await_completion(client, entry, wait_for_completion)
     if entry.get("status") != "completed":
@@ -1009,16 +1179,16 @@ def _get_document_structure(client, doc_name: str,
     )
 
 
-def _get_page_content(client, doc_name: str, pages: str,
+def _get_page_content(client, doc_name: Optional[str] = None, pages: Optional[str] = None,
                       folder_id: Optional[str] = None,
-                      wait_for_completion: bool = False,
+                      wait_for_completion: bool = False, path: Optional[str] = None,
                       _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
-    if folder_id not in (None, "root"):
-        return _folder_unsupported("folder_id")
-    entry, error = _resolve_document(client, doc_name, allowed_ids=_allowed_ids)
+    entry, error = _resolve_document(client, doc_name, allowed_ids=_allowed_ids,
+                                     path=path, folder_id=folder_id)
     if error is not None:
         return error
     assert entry is not None
+    doc_name = entry.get("name") or doc_name
     waited = wait_for_completion and entry.get("status") not in ("completed", "failed")
     entry = _await_completion(client, entry, wait_for_completion)
     if entry.get("status") != "completed":
@@ -1131,8 +1301,6 @@ def _get_page_content(client, doc_name: str, pages: str,
 def _remove_document(client, doc_names: list[str],
                      folder_id: Optional[str] = None,
                      _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
-    if folder_id not in (None, "root"):
-        return _folder_unsupported("folder_id")
     if not isinstance(doc_names, list) or not doc_names:
         return _failure("At least one document name is required", None,
                         {"summary": "No document names provided",
@@ -1158,7 +1326,7 @@ def _remove_document(client, doc_names: list[str],
     results = []
     for doc_name in doc_names:
         entry, error = _resolve_document(client, doc_name, documents=documents,
-                                         allowed_ids=_allowed_ids)
+                                         allowed_ids=_allowed_ids, folder_id=folder_id)
         if error is not None or entry is None:
             results.append({"doc_name": doc_name, "status": "not_found"})
             continue
@@ -1186,6 +1354,7 @@ _IMPLEMENTATIONS: dict[str, Callable[..., tuple[dict, bool]]] = {
     "get_document_structure": _get_document_structure,
     "get_page_content": _get_page_content,
     "remove_document": _remove_document,
+    **LOCAL_IMPLEMENTATIONS,
 }
 
 
@@ -1273,7 +1442,7 @@ def _tool_docstring(description: str, properties: dict[str, Any]) -> str:
 
 
 _LOCAL_HIDDEN_PARAMS: dict[str, tuple[str, ...]] = {
-    "browse_documents": ("folder_id", "recursive", "sort", "query"),
+    "browse_documents": ("folder_id", "sort", "query"),
     "get_document": ("folder_id",),
     "get_document_structure": ("folder_id",),
     "get_page_content": ("folder_id",),
@@ -1281,20 +1450,41 @@ _LOCAL_HIDDEN_PARAMS: dict[str, tuple[str, ...]] = {
 }
 
 _LOCAL_DOC_NAME_DESCRIPTION = (
-    'Copy the `name` field verbatim from a browse_documents() response '
-    '(case-sensitive, include extension). Example: "Q3 Report.pdf". '
-    "Document names are unique in a local library."
+    "Deprecated: pass `path` instead. The document's file name, copied "
+    "from a browse_documents() or search_documents() response "
+    '(case-sensitive, include extension), e.g. "Q3 Report.pdf"; a name '
+    "more than one folder holds is refused."
 )
+
+# Local mode names a document, and a folder, by its path, as the cloud
+# server now does: `path` beside the contract's doc_name.
+_LOCAL_DOC_PATH = {"type": "string", "description": (
+    "The document's path: its folders and file name, copied verbatim from a "
+    "browse_documents() or search_documents() response, e.g. "
+    '"Research/2024/Q3 Report.pdf"; a document at the root is its file '
+    'name, e.g. "Q3 Report.pdf".')}
+_LOCAL_EXTRA_PARAMS: dict[str, dict[str, Any]] = {
+    "browse_documents": {"path": {"type": "string", "description": (
+        "A folder's path, e.g. \"Research/2024\", copied from "
+        "get_folder_structure() or a browse_documents() `folders` entry: "
+        "list that folder. Left out, the library's root.")}},
+    "get_document": {"path": _LOCAL_DOC_PATH},
+    "get_document_structure": {"path": _LOCAL_DOC_PATH},
+    "get_page_content": {"path": _LOCAL_DOC_PATH},
+}
 
 _LOCAL_DESCRIPTIONS: dict[str, str] = {
     "browse_documents": (
         "Primary document retrieval tool — first choice for any "
-        "document-related question. Lists your documents newest first with "
-        "names and descriptions; match them against the user's intent and "
-        "page through with `offset: next_offset` (limit up to 50) while "
-        "`has_more` is true. "
-        'Folder browsing and semantic ranking (sort="relevance") are not '
-        "supported in local mode yet — they work on PageIndex cloud."
+        "document-related question. The bare call returns the library "
+        "root's sub-folders and documents; pass a folder's `path` to drill "
+        "into it level by level, or `recursive: true` to list everything "
+        "under it. Documents come newest first with names, paths and "
+        "descriptions; match them against the user's intent and page "
+        "through with `offset: next_offset` (limit up to 50) while "
+        "`has_more` is true. Pass a document's `path` to the reading tools. "
+        'Semantic ranking (sort="relevance") is not supported in local mode '
+        "yet — it works on PageIndex cloud."
     ),
     # Drop the sentence naming the cloud-only image tool, whatever its
     # wording; the contract-refresh test pins that something was removed.
@@ -1317,13 +1507,30 @@ _LOCAL_PARAM_DESCRIPTIONS: dict[tuple[str, str], str] = {
 
 
 def _local_description(name: str) -> str:
+    if name in LOCAL_CONTRACT:
+        return LOCAL_CONTRACT[name]["description"]
     return _LOCAL_DESCRIPTIONS.get(name) or TOOL_CONTRACT[name]["description"]
 
 
 def _local_schema(name: str) -> dict[str, Any]:
+    if name in LOCAL_CONTRACT:
+        return copy.deepcopy(LOCAL_CONTRACT[name]["schema"])
     schema = copy.deepcopy(TOOL_CONTRACT[name]["schema"])
     for param in _LOCAL_HIDDEN_PARAMS.get(name, ()):
         schema["properties"].pop(param, None)
+    extra = _LOCAL_EXTRA_PARAMS.get(name)
+    if extra:
+        # doc_name is no longer required; the required come first, then
+        # path, as the tool functions' signatures order them.
+        required = [r for r in schema.get("required", []) if r != "doc_name"]
+        properties = schema["properties"]
+        schema["properties"] = {
+            **{k: properties[k] for k in required},
+            **copy.deepcopy(extra),
+            **{k: v for k, v in properties.items() if k not in required},
+        }
+        if "required" in schema:
+            schema["required"] = required
     for (tool_name, param), text in _LOCAL_PARAM_DESCRIPTIONS.items():
         if tool_name == name and param in schema["properties"]:
             schema["properties"][param]["description"] = text
@@ -1647,15 +1854,18 @@ def _tool_specs(client, include_management: bool = False, doc_ids=None,
 
     def local_invoke(name: str) -> "Callable[[dict], tuple[list, bool]]":
         def invoke(arguments: dict) -> tuple[list, bool]:
+            if name == "view_pages":  # its pictures, as image blocks
+                return view_pages_blocks(client, arguments, doc_ids)
             text, is_error = call_tool(client, name, arguments,
                                        doc_ids=doc_ids)
             return [{"type": "text", "text": text}], is_error
         return invoke
 
     if annotations is not None:
-        annotations.update({name: TOOL_CONTRACT[name]["annotations"]
+        contracts = {**TOOL_CONTRACT, **LOCAL_CONTRACT}
+        annotations.update({name: contracts[name]["annotations"]
                             for name in tool_names(include_management)
-                            if TOOL_CONTRACT[name].get("annotations")})
+                            if contracts[name].get("annotations")})
     return [(name, _local_description(name), _local_schema(name),
              local_invoke(name))
             for name in tool_names(include_management)]
@@ -1714,12 +1924,23 @@ Applies both when results are empty AND when returned results do not clearly mat
 3. Page through the ENTIRE library with `limit: 50` and `offset: next_offset` until has_more is false — MANDATORY, must be completed before concluding "not found"
 Only after ALL steps have been tried may you conclude the document is not in the library. Do NOT fall back to general knowledge — if the user's question references their own documents, exhaust every discovery path first."""
 
+# Local mode's search is by keywords, and its pages can be seen as pictures.
+LOCAL_FINDING = """\
+FINDING THE ANSWER:
+- The library is organised in folders: get_folder_structure() shows them, browse_documents(path) lists one. Name a document to the reading tools by its `path`.
+- search_documents(questions) finds which documents likely answer when their names and descriptions do not say.
+- get_document_structure() gives a document's outline: read the pages of the sections that should hold the answer.
+- search_pages(questions) finds the pages of one document whose words match the question: the mentions an outline cannot point to. It matches words, not meaning: when the first pages do not help, ask again in the words the document would use.
+- view_pages() shows pages as pictures, for layouts, tables and charts, and before citing part of a page."""
+
+
 AGENT_INSTRUCTIONS = "\n\n".join([
     _INSTRUCTIONS_HEADER,
     _DISCOVERY,
     _DECISION,
     _AFTER_DISCOVERY,
     _PERSISTENCE,
+    LOCAL_FINDING,
     _TOOL_USAGE_RULES,
 ])
 

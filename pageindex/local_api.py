@@ -192,8 +192,6 @@ class LocalAPI:
         self._check_page_bounds(structure, len(page_texts))
 
         doc_id = "pi-" + uuid.uuid4().hex
-        pages = [{"page_index": i + 1, "markdown": text}
-                 for i, text in enumerate(page_texts)]
         from .utils import remove_fields
         # Check-then-write under the store lock; the early pre-check above
         # is advisory only.
@@ -209,8 +207,19 @@ class LocalAPI:
                 "metadata": metadata,
                 "mode": mode,
             }
-            self._store.save_document(
-                doc_id, meta, remove_fields(structure, fields=["text"]), pages)
+            try:
+                stored = self._store.save_document(
+                    doc_id, meta, remove_fields(structure, fields=["text"]),
+                    pdf_path=file_path)
+            except Exception as e:
+                raise PageIndexAPIError(
+                    f"Failed to submit document: could not store it: {e}") from e
+            if stored is not None and stored != len(page_texts):
+                # PageDB read another page count: the tree's spans could miss
+                self._store.delete_document(doc_id)
+                raise PageIndexAPIError(
+                    f"Failed to submit document: the PDF read as {len(page_texts)} "
+                    f"pages and was stored as {stored}.")
         return {"doc_id": doc_id, "name": meta["name"], "usage": usage}
 
     def _unique_doc_name(self, name: str) -> str:
@@ -444,8 +453,9 @@ class LocalAPI:
             "status": m.get("status"),
             "createdAt": m.get("createdAt"),
             "pageNum": m.get("pageNum", 0),
-            "folderId": None,
-            "path": None,
+            "folderId": (m["path"].rsplit("/", 1)[0]
+                         if "/" in str(m.get("path") or "") else None),
+            "path": m.get("path"),
             "metadata": m.get("metadata"),
             "features": {},
         } for m in metas[offset:offset + limit]]

@@ -151,12 +151,14 @@ AMD’s total net revenue was **$34.639 billion in fiscal 2025**, up **$8.854 bi
 |---|---|---|
 | Handles | Text-based PDFs | Text-based, scanned, and image-rich documents |
 | Indexing | On your machine | Managed by PageIndex |
-| Storage | Local directory | Cloud storage |
+| Storage | Local directory ([PageDB](https://pypi.org/project/pagedb/)) | Cloud storage |
 | Citations | Page-level | Page, with a box around the evidence |
+| Page search | Keywords (BM25, any language) | Reads every page |
+| Page pictures for your agent | ✓ | ✓ |
 | Multimodal understanding | — | ✓ |
 | [Collections & metadata](https://pageindex.ai/docs/documents/collections) | — | ✓ |
 | [Folders](https://pageindex.ai/docs/documents/folders) | — | ✓ |
-| [MCP server](https://pageindex.ai/docs/sdk/agents#connect-over-mcp) | — | ✓ |
+| [MCP server](https://pageindex.ai/docs/sdk/agents#connect-over-mcp) | [`pageindex mcp`](#local-mcp-server) | ✓ |
 
 ### Also on PageIndex Cloud
 
@@ -232,7 +234,7 @@ Indexed documents are kept in `./.pageindex`. To keep them elsewhere, pass the i
 doc_id = client.submit_document("report.pdf")["doc_id"]
 ```
 
-`submit_document` builds the tree on your machine: the structure comes from the PDF's own layout, without an LLM, and the index model only writes node summaries and refines the tree.
+`submit_document` builds the tree on your machine: the structure comes from the PDF's own layout, without an LLM, and the index model only writes node summaries and refines the tree. The PDF, each page's text and the tree are kept in [PageDB](https://pypi.org/project/pagedb/) under `storage_path`, which draws a page's picture when your agent asks to see it.
 
 Local mode works with text-based PDFs. For scanned files and image understanding, use [PageIndex Cloud](#pageindex-cloud).
 
@@ -484,6 +486,25 @@ Add the citation prompt to the instructions, and the agent cites each claim's pa
 ```python
 instructions = client.agent_instructions() + "\n\n" + client.citation_prompt()
 ```
+
+</details>
+
+<details>
+<summary id="local-mcp-server">Local MCP server:</summary>
+<br>
+
+Serve your local library to any MCP client, such as Claude Desktop, Claude Code or Cursor, over stdio:
+
+```bash
+pageindex add report.pdf --storage ~/.pageindex   # index PDFs into the library
+pageindex mcp --storage ~/.pageindex              # serve it
+```
+
+```json
+{"mcpServers": {"pageindex": {"command": "pageindex", "args": ["mcp", "--storage", "~/.pageindex"]}}}
+```
+
+Its tools are `list_documents`, `search_documents`, `get_outline`, `search_pages`, `read_pages` and `zoom_in`, with `get_folder_structure` and `get_metadata_schema` for how the library is laid out. `--manage` adds `remove_document`. Use the same folder as `storage_path` to share the library with the SDK.
 
 </details>
 

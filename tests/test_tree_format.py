@@ -680,4 +680,4 @@ def test_get_tree_parent_text_shares_its_first_childs_page_unless_an_intro_holds
     root = client.get_tree(doc_id)["result"][0]
 
     assert [n["text"] for n in utils._subtree([root])] == [
-        "", "Opening words", "Alpha body", "Alpha body", "Beta body"]
+        "", "## Opening words", "## Alpha body", "## Alpha body", "## Beta body"]

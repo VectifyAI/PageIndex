@@ -16,6 +16,8 @@ import yaml
 
 import httpx  # via the hard `openai` dependency
 import pytest
+
+from pageindex.agent_tools import tool_names
 from openai.types.shared import Reasoning
 
 try:  # anthropic >= 1.0 validates http_client against httpx2
@@ -3147,7 +3149,8 @@ def test_responses_items_reads_messages_with_a_warning(client, store_path,
         with pytest.warns(DeprecationWarning):
             assert "items" in result
         assert "items" not in list(result)
-        assert '"items"' not in json.dumps(result)
+        # (the tools' array schemas carry "items" of their own)
+        assert "items" not in json.loads(json.dumps(result))
 
 
 @needs_agents
@@ -4141,8 +4144,7 @@ def test_responses_envelope_fields_and_cache_group(client, store_path,
     fake_model([[_msg_item("ok")]])
     result = client._responses("q")
     names = {tool["name"] for tool in result["tools"]}
-    assert names == {"browse_documents", "get_document",
-                     "get_document_structure", "get_page_content"}
+    assert names == set(tool_names())
     assert all(tool["type"] == "function" for tool in result["tools"])
     assert result["instructions"].startswith(CHAT_HEADER)
     # No transport echo attached here, so these are the fallbacks.
