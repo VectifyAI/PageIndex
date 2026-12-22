@@ -12,8 +12,8 @@ from typing import Iterable
 Hit = tuple[str, int, float, str]
 
 # Characters of the languages written without spaces, each a word of its own here.
-_UNSPACED = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
-_WORDS = re.compile(rf"[{_UNSPACED}]+|[^\W{_UNSPACED}]+")
+_UNSPACED = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f"
+_UNITS = re.compile(rf"[{_UNSPACED}]|[^\W{_UNSPACED}]+")
 #: Words nearly every page has, which PageDB leaves out of a question too.
 _COMMON = frozenset(
     "the and of a to in for on by as with that is at are from or an this which was its "
@@ -41,12 +41,13 @@ def search(questions: "list[str]", pages: "Iterable[tuple[str, int, str]]") -> "
 
 def _hits(db, question: str) -> "list[Hit]":
     terms: "list[str]" = []
-    for word in _WORDS.findall(question):
-        if is_unspaced(word):
-            # Neighbours as phrases: a whole run of characters is seldom repeated.
-            terms += [f'"{a} {b}"' for a, b in zip(word, word[1:])] or [f'"{word}"']
-        elif word.lower() not in _COMMON:
-            terms.append(f'"{word}"')
+    for word in re.findall(r"\w+", question):
+        units = _UNITS.findall(word)
+        terms += [f'"{unit}"' for unit in units if len(units) == 1 or not is_unspaced(unit)
+                  if unit.lower() not in _COMMON]
+        # Neighbours as phrases, of two scripts too ("A股", "5月"): a whole run of
+        # characters is seldom repeated.
+        terms += [f'"{a} {b}"' for a, b in zip(units, units[1:])]
     if not terms:
         return []
     length = _UNSPACED_PASSAGE_WORDS if is_unspaced(question) else _PASSAGE_WORDS

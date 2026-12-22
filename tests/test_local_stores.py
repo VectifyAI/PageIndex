@@ -294,6 +294,14 @@ def test_search_finds_words_of_languages_without_spaces(question, pages):
     assert all(passage == texts[page - 1] for _, page, _, passage in hits)
 
 
+@pytest.mark.parametrize("question, best", [("A股", 1), ("5月", 1), ("ﾃﾞｰﾀ", 3)])
+def test_search_keeps_a_word_of_two_scripts_together(question, best):
+    texts = ["公司A股市场于5月上涨", "A 5% rise: 股东大会 股份 股权 本月 上月 每月",
+             "ﾃﾞｰﾀｾﾝﾀｰ料金"]
+    hits, = search([question], [("d", n, text) for n, text in enumerate(texts, 1)])
+    assert hits[0][1] == best
+
+
 @pytest.mark.parametrize("name, question, page", [
     ("ja_report.pdf", "リスク要因", 3), ("zh_body_en_headings.pdf", "风险 Outlook", 4)])
 def test_documents_in_languages_without_spaces_are_searched(client, name, question, page):
