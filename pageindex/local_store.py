@@ -153,10 +153,16 @@ class DocStore:
     def add_pdf(self, doc_id: str, pdf: str) -> "list[str] | None":
         """Keeps the PDF under an id ``save_document`` then makes a document of.
         Returns its pages' texts, when the store reads them itself."""
+        from pypdfium2 import PdfiumError
         doc_dir = self._docs / doc_id
         doc_dir.mkdir(parents=True)
         shutil.copyfile(pdf, doc_dir / "document.pdf")
-        _write_json_atomic(doc_dir / "pictures.json", picture_pages(doc_dir / "document.pdf"))
+        try:
+            pictures = picture_pages(doc_dir / "document.pdf")
+        except PdfiumError as e:  # a damaged PDF, whose text PyPDF2 has read all the same
+            logger.warning("No page pictures for %s: %s", pdf, e)
+            pictures = []
+        _write_json_atomic(doc_dir / "pictures.json", pictures)
         return None
 
     def save_document(self, doc_id: str, meta: dict, tree: list, pages: list) -> None:

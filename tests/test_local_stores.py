@@ -129,6 +129,14 @@ def test_a_submission_that_fails_leaves_nothing(kind, client, submit, tmp_path, 
     assert client.list_documents()["total"] == 1
 
 
+def test_a_pdf_that_counts_its_pages_wrong_is_kept(client, tmp_path):
+    path = tmp_path / "report.pdf"
+    path.write_bytes(build_pdf([TEXT, CHART]).replace(b"/Count 2", b"/Count 5"))
+    client.submit_document(str(path))
+    answer = _run(client, "get_page_content", path="report.pdf", pages="1-5")
+    assert answer["returned_pages"] == "1-2" and CHART in answer["content"][1]["text"]
+
+
 def test_a_document_is_not_listed_until_it_is_indexed(client, submit, monkeypatch):
     seen = []
 
