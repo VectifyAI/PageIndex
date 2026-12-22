@@ -60,7 +60,8 @@ def extract_nodes_from_markdown(markdown_content):
                 continue
 
             bold_match = re.match(bold_heading_pattern, stripped_line)
-            if bold_match:
+            # Separate bold spans can start and end an ordinary paragraph.
+            if bold_match and '**' not in bold_match.group(1):
                 title = bold_match.group(1).strip()
                 if title:
                     node_list.append({'node_title': title, 'line_num': line_num, 'level': 1})

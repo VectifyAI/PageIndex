@@ -1,9 +1,19 @@
 import unittest
 
-from pageindex.page_index_md import extract_nodes_from_markdown
+from pageindex.page_index_md import extract_node_text_content, extract_nodes_from_markdown
 
 
 class ExtractNodesFromMarkdownTest(unittest.TestCase):
+    def test_separate_bold_spans_stay_in_the_section_body(self):
+        markdown = "# Fruit\n**Apples** and **pears**\n## Storage\n**Notes**"
+        nodes, lines = extract_nodes_from_markdown(markdown)
+        self.assertEqual(
+            [(node["node_title"], node["level"]) for node in nodes],
+            [("Fruit", 1), ("Storage", 2), ("Notes", 1)],
+        )
+        sections = extract_node_text_content(nodes, lines)
+        self.assertEqual(sections[0]["text"], "# Fruit\n**Apples** and **pears**")
+
     def test_skips_bold_heading_with_only_whitespace(self):
         nodes, _ = extract_nodes_from_markdown("**   **\n**Valid heading**")
 
