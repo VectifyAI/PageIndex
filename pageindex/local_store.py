@@ -134,7 +134,7 @@ class DocStore:
             return None
         return self._docs / doc_id
 
-    # ── manifest cache ──
+    # ── manifest: a second copy of each doc.json, for one that cannot be read ──
     def _read_manifest(self) -> dict:
         data = _read_json(self._manifest)
         docs = data.get("docs") if isinstance(data, dict) else None
@@ -219,9 +219,11 @@ class DocStore:
         for name in dir_names:
             if not (self._docs / name / "doc.json").is_file():
                 continue
-            meta = cached.get(name)
+            # Not the manifest's first: another process may have written back one it
+            # read before the document was moved.
+            meta = _read_json(self._docs / name / "doc.json")
             if not _is_valid_meta(meta, name):
-                meta = _read_json(self._docs / name / "doc.json")
+                meta = cached.get(name)
             if _is_valid_meta(meta, name):
                 fresh[name] = meta
         if fresh != cached:

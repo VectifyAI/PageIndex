@@ -1197,6 +1197,21 @@ def test_manifest_invalid_entry_self_heals(
     assert healed["docs"][indexed_doc]["name"] == "sample.pdf"
 
 
+def test_a_stale_manifest_does_not_take_a_document_back(local_client, indexed_doc, tmp_path):
+    """Another process may write back the manifest it read before the document moved."""
+    for name in ("old", "new"):
+        local_client.create_folder(name)
+    local_client.update_document(indexed_doc, folder_id="old")
+    manifest_path = tmp_path / "store" / "manifest.json"
+    before = manifest_path.read_text()
+    local_client.update_document(indexed_doc, folder_id="new")
+    manifest_path.write_text(before)
+
+    assert local_client.list_documents()["documents"][0]["path"] == "new/sample.pdf"
+    local_client.delete_folder("old")
+    assert local_client.get_document(indexed_doc)["name"] == "sample.pdf"
+
+
 def test_manifest_updated_on_delete(local_client, indexed_doc, tmp_path):
     local_client.delete_document(indexed_doc)
     manifest = json.loads((tmp_path / "store" / "manifest.json").read_text())
