@@ -20,52 +20,6 @@ for every description and parameter below.
 The first six are `CORE`: what an agent needs to answer from the documents. The folder tree and
 the metadata fields can go in the agent's prompt instead, as [`overview()`](#overview).
 
-## Which tools run where
-
-PageIndex has three tool sets. This document is about the third.
-
-| Where | Client | Tools and descriptions |
-|---|---|---|
-| Cloud | `PageIndexClient(api_key=...)` | The cloud MCP server's, fetched at run time (`agent_tools._tool_specs` → `bridge.list_tools()`). Nothing in this repository describes them. |
-| Local SDK | `PageIndexClient()` without a key | The cloud's names and shapes, so prompts port: `agent_tools.TOOL_CONTRACT`, with `local_tools.CONTRACT` for `search_documents`, `search_pages` and `view_pages`. |
-| Local library | `pageindex.library.Library`, `pageindex mcp` | `document_tools.CONTRACT`: this document. |
-
-A client with an `api_key` never reaches the local code: every cloud branch is on
-`getattr(client, "api_key", None)`.
-
-## Using them
-
-In your own process, over a collection you keep yourself (the desktop app does this):
-
-```python
-from pagedb import PageDB
-from pageindex.library import Library
-
-library = Library(PageDB("~/Library").get_collection("Papers"))
-for name, description, schema in library.tools():   # give them to your model
-    ...
-blocks, is_error = library.call("search_pages", {"document_id": "Web/arXiv/1706.03762v7.pdf",
-                                                 "query": "multi-head attention heads"})
-system_prompt = library.instructions() + "\n\n" + library.overview()
-```
-
-| `Library` | |
-|---|---|
-| `Library(collection, *, expand=None, visual=None)` | `expand(system, prompt) -> reply`: a quick model that adds words to each search ([below](#query-expansion)). `visual`: judges pages by their pictures; with it, `search_pages` has `mode="visual"`. |
-| `tools(include_management=False)` | `(name, description, JSON schema)` of each tool. `True` adds `remove_document`. |
-| `call(name, arguments, doc_ids=None, progress=None)` | Runs a tool: `(blocks, is_error)`. Never raises for a tool's failure. `doc_ids`: the only documents it may see. `progress`: told what a search finds as it finds it. |
-| `overview(doc_ids=None)` | The folders and metadata fields as text, for the prompt. |
-| `instructions()` | When to use which tool, as the MCP server tells its clients. |
-
-Over MCP, for Claude, Cursor and other agents:
-
-```sh
-pageindex mcp                          # the library in ~/.pageindex (or $PAGEINDEX_STORAGE)
-pageindex mcp --storage path/to/store  # another one
-pageindex mcp --manage                 # with remove_document
-pageindex add a.pdf b.pdf              # index PDFs into it
-```
-
 ## Results
 
 A result is MCP content: one JSON text block, then, for `read_pages` and `zoom_in` in image mode,
