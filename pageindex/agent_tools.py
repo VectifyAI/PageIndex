@@ -450,7 +450,8 @@ def _format_page_spec(pages: list[int]) -> str:
 # lib/document-outline.ts): one line per heading, indented one tab per
 # level, "Title  (p.N) — summary"; an outline whose headings are all at the
 # top level, each with a page and no summary, one line per page instead,
-# "p.N Title|Title".
+# "p.N Title|Title". Only here, a title is followed by the "[titles; …]" of the
+# sections folded into it, which the cloud's trees do not have.
 
 def _serialized_size(value: Any) -> int:
     return len(json.dumps(value, ensure_ascii=False))
@@ -469,6 +470,12 @@ def _headings(tree: Any, level: int = 1,
             continue
         title = _one_line(node["title"]) if isinstance(node.get("title"), str) else ""
         if title:
+            # The sections that tree_optimize folded into this one.
+            folded = [item for item in dict.fromkeys(
+                          map(_one_line, node.get("key_items") or []))
+                      if item not in title]
+            if folded:
+                title += f" [{'; '.join(folded)}]"
             page = next((node[key] for key in ("start_index", "page", "page_index")
                          if type(node.get(key)) is int), None)
             summary = node.get("summary")

@@ -292,6 +292,11 @@ def test_outline_parts():
         "Part  (p.1)\n\tChapter  (p.3)",
         "\t\tSection  (p.4)\nAppendix"]
     assert _outline_parts([{"title": "", "nodes": []}], 1000) == []
+    # Of the sections the optimizer folded into one, those its title leaves out.
+    folded = [{"title": "Item 1. Business; Competition", "start_index": 1, "summary": "What it does.",
+               "key_items": ["Item 1. Business", "Competition", "Seasonality", "Our\n people"]}]
+    assert _outline_parts(folded, 1000) == [
+        "Item 1. Business; Competition [Seasonality; Our people]  (p.1) — What it does."]
 
 
 def test_structure_multipart_pagination(client, store_path):
