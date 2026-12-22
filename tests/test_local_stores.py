@@ -10,7 +10,7 @@ from conftest import build_pdf
 from pageindex import PageIndexAPIError, PageIndexClient, agent_tools, pagedb_store
 from pageindex.agent_tools import _tool_specs, call_tool
 from pageindex.local_api import LocalAPI
-from pageindex.local_search import search
+from pageindex.local_search import passages, search
 from pageindex.local_store import DocStore
 
 TEXT = [(40, 740 - 14 * line, 10, f"Line {line}: the harvest costs of apples.")
@@ -283,9 +283,10 @@ def test_search_documents(client, submit):
 def test_search_pages(client, submit):
     submit(pages=[TEXT, CHART, TEXT])
     found = _run(client, "search_pages", path="report.pdf", questions=["pear", "zebra"])
-    assert found["results"] == [
-        {"question": "pear", "pages": [{"page": 2, "passage": CHART, "read": "image"}]},
-        {"question": "zebra", "pages": []}]
+    pears, zebra = found["results"]
+    page, = pears["pages"]
+    assert CHART in page.pop("passage") and page == {"page": 2, "read": "image"}
+    assert zebra == {"question": "zebra", "pages": []}
     ranged = _run(client, "search_pages", path="report.pdf", questions=["cost"], start_page=2)
     assert [page["page"] for page in ranged["results"][0]["pages"]] == [3]
     assert _run(client, "search_pages", path="report.pdf", questions=["cost"],
@@ -298,8 +299,15 @@ def test_search_finds_words_of_languages_without_spaces(question, pages):
     texts = ["公司去年的净利润为三亿元", "本页没有数字，但提到了 profits 和利润",
              "当期の売上高は増加した"]
     hits, = search([question], [("d", n, text) for n, text in enumerate(texts, 1)])
-    assert [page for _, page, _, _ in hits] == pages
-    assert all(passage == texts[page - 1] for _, page, _, passage in hits)
+    assert [page for _, page, _ in hits] == pages
+    found = {page: texts[page - 1] for page in pages}
+    assert passages(question, found) == found
+
+
+def test_a_page_found_by_another_form_of_a_word_has_its_beginning_as_passage():
+    text = "本季度数据中心营收同比增长\n" + "其他内容" * 100
+    assert passages("營收", {7: text})[7].startswith("本季度数据中心营收同比增长 其他")
+    assert len(passages("營收", {7: text})[7]) == 200
 
 
 @pytest.mark.parametrize("question, best", [("A股", 1), ("5月", 1), ("ﾃﾞｰﾀ", 3)])

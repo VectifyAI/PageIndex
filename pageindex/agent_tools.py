@@ -691,7 +691,7 @@ def _search_documents(client, questions: list[str], top_k: Optional[int] = None,
     results = []
     for question, hits in zip(asked, client._api.search(asked, list(ready))):
         found: dict[str, list] = {}
-        for doc_id, page, score, _ in hits:
+        for doc_id, page, score in hits:
             found.setdefault(doc_id, []).append((page, score))
         # By its best pages, so that a long document does not win by its length.
         ranked = sorted(found, key=lambda doc_id: -sum(
@@ -754,14 +754,14 @@ def _search_pages(client, path: str, questions: list[str], top_k: Optional[int] 
     pictured = set(client._api.picture_pages(entry["id"]))
     results = []
     for question, hits in zip(asked, client._api.search(asked, [entry["id"]])):
-        hits = [hit for hit in hits if first <= hit[1] <= last]
-        more = ([page for _, page, _, _ in hits[wanted:wanted + _SEARCH_RESULTS]]
-                if top_k is None else [])
+        found = [page for _, page, _ in hits if first <= page <= last]
+        more = found[wanted:wanted + _SEARCH_RESULTS] if top_k is None else []
+        passages = client._api.passages(entry["id"], question, found[:wanted])
         results.append({
             "question": question,
-            "pages": [{"page": page, "passage": passage,
+            "pages": [{"page": page, "passage": passages[page],
                        **({"read": "image"} if page in pictured else {})}
-                      for _, page, _, passage in hits[:wanted]],
+                      for page in found[:wanted]],
             **({"more_pages": more} if more else {})})
 
     searched = f'Searched {last - first + 1} page(s) of "{path}"'

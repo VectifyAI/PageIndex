@@ -14,6 +14,7 @@ from typing import Any, Sequence
 # utils, which loads the LLM libraries, is imported where it is used: reading a
 # library (`pageindex mcp`) takes none of them.
 from .errors import PageIndexAPIError
+from .local_search import passages
 from .local_store import open_store
 from .naming import sanitize_filename, truncate_filename, validate_folder_name
 
@@ -457,8 +458,14 @@ class LocalAPI:
 
     def search(self, questions: list[str], doc_ids: list[str]) -> list:
         """Per question, the pages of these documents that have its words, best
-        first, as (doc_id, page, score, passage)."""
+        first, as (doc_id, page, score)."""
         return self._store.search(questions, doc_ids)
+
+    def passages(self, doc_id: str, question: str, pages: list[int]) -> dict[int, str]:
+        """Where each of these pages has the question's words, by page number."""
+        return passages(question, {
+            page["page_index"]: page.get("markdown") or ""
+            for page in self._store.get_pages(doc_id) if page["page_index"] in pages})
 
     def update_document(self, doc_id: str, metadata: dict | None = None,
                         folder_id: str | None = None) -> dict[str, Any]:

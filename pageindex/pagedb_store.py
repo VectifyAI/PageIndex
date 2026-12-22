@@ -11,7 +11,7 @@ from importlib.util import find_spec
 from pathlib import Path
 
 from .errors import PageIndexAPIError
-from .local_search import is_unspaced, search
+from .local_search import without_common_words
 from .local_store import PAGE_SIDE, locked
 
 #: The key in a PageDB document's metadata for what this SDK keeps of its own. It
@@ -138,19 +138,10 @@ class PageDBStore:
         if not doc_ids:
             return [[] for _ in questions]
         collection = self._collection()
-        if any(map(is_unspaced, questions)):
-            return search(questions, (
-                (doc_id, page.number, page.text or "")
-                for doc_id in doc_ids for page in collection.get_document(doc_id)))
-        import pagedb
-        within = collection.get_document(doc_ids[0]) if len(doc_ids) == 1 else collection
-        wanted = set(doc_ids)
-        # No limit: the best pages of the library may all be of documents not wanted.
-        return [[(hit.doc_id, hit.page_number, hit.score, " ".join(
-                  hit.snippet.replace(pagedb.MATCH_START, "")
-                  .replace(pagedb.MATCH_END, "").split()))
-                 for hit in within.search_pages(question, limit=sys.maxsize)
-                 if hit.doc_id in wanted] for question in questions]
+        # No limit: a range of pages may be picked from these, and none be of the best.
+        return [[(hit.doc_id, hit.page, hit.score) for hit in collection.bm25_search_pages(
+                 without_common_words(question), doc_ids=doc_ids, limit=sys.maxsize)]
+                for question in questions]
 
     def picture_pages(self, doc_id: str) -> "list[int]":
         return [page.number for page in self._document(doc_id) if page.read_as == "image"]
