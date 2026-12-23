@@ -105,8 +105,7 @@ _LOCAL_TOOLS: dict[str, dict[str, Any]] = {
         "schema": {"type": "object", "properties": {
             "collection": {"type": "string", "description": (
                 "A collection's `name`, from a list_collections() response, for the "
-                "fields of its documents. Left out, those of the documents in the "
-                "folder tree.")}}},
+                "fields of its documents. Left out, those of every document.")}}},
         "annotations": {"readOnlyHint": True, "openWorldHint": False},
     },
 }
@@ -236,7 +235,8 @@ def _resolve_document(
             },
             "NOT_FOUND",
         )
-    matches = [doc for doc in documents if doc.get("path") == path]
+    documents = [doc for doc in documents if doc["path"]]  # none in a collection
+    matches = [doc for doc in documents if doc["path"] == path]
     if matches:
         return max(matches, key=lambda d: d.get("createdAt") or ""), None
     # The file by its name in another folder first, then whatever reads alike.
@@ -288,8 +288,8 @@ def _resolve_folder(client, path) -> "tuple[str, Optional[_ToolResult]]":
 def _resolve_scope(client, path: str, recursive: bool, collection: Optional[str] = None,
                    allowed_ids: Optional[frozenset] = None,
                    ) -> "tuple[dict[str, Any], Optional[_ToolResult]]":
-    """What list_documents takes for a folder, or for a collection by its name,
-    or an error."""
+    """What list_documents takes for a folder, for a collection by its name, or for
+    the whole library, collections included, or an error."""
     if collection is not None:
         collection_id = next(
             (one_id for one_id, name in client._api.collection_names().items()
@@ -304,8 +304,7 @@ def _resolve_scope(client, path: str, recursive: bool, collection: Optional[str]
             "NOT_FOUND",
         )
     folder, error = _resolve_folder(client, path)
-    if allowed_ids is not None and not folder:
-        # A chat held to some documents has them all here, wherever they are.
+    if not folder and (recursive or allowed_ids is not None):
         return {}, error
     return {"folder_id": folder or "root", "recursive": recursive}, error
 
@@ -377,6 +376,13 @@ def _reference(path: str, collection: Optional[str]) -> dict[str, str]:
     """The fields that name a document in the answer about it."""
     return {"doc_name": path,
             **({"path": path} if collection is None else {"collection": collection})}
+
+
+def _collections(client) -> list[dict[str, Any]]:
+    return sorted(({"name": row["name"], "description": row["description"],
+                    "file_count": row["document_count"]}
+                   for row in client.list_collections()["collections"]),
+                  key=lambda row: row["name"].casefold())
 
 
 def _collection_option(collection: str) -> str:
@@ -699,7 +705,7 @@ def _browse_documents(client, path: str = "", folder_id: str = "root",
                          "options": ["Pass integer offset and limit values"]},
                         "INVALID_INPUT")
 
-    folders = []
+    folders, collections = [], []
     if filter:
         scope["filter"] = _as_object(filter)
     if _allowed_ids is None and not order_by:
@@ -714,6 +720,8 @@ def _browse_documents(client, path: str = "", folder_id: str = "root",
         folders = [{key: row[key] for key in ("name", "children_count", "file_count")}
                    | {"path": row["id"]} for row in _folders(client)
                    if (row["parent_folder_id"] or "root") == scope["folder_id"]]
+        if scope["folder_id"] == "root":
+            collections = _collections(client)
     window_end = offset + len(window)
     has_more = bool(window) and window_end < total
     next_offset = window_end if has_more else None
@@ -752,8 +760,10 @@ def _browse_documents(client, path: str = "", folder_id: str = "root",
     }
     if not recursive:
         data["folders"] = folders
+    if collections:
+        data["collections"] = collections
 
-    if not items and not folders and offset == 0:
+    if not items and not folders and not collections and offset == 0:
         if filter:
             empty = _no_match_option(collection)
         elif collection is not None:
@@ -762,9 +772,6 @@ def _browse_documents(client, path: str = "", folder_id: str = "root",
         elif scope.get("folder_id", "root") != "root":
             empty = ("This folder is empty. List another folder, or the library "
                      "root with browse_documents()")
-        elif client._api.collection_names():
-            empty = ("Documents held in collections are not listed here: call "
-                     "list_collections() to see the collections")
         else:
             empty = "The library is empty: no document has been added to it yet."
         return _success(data, {"summary": "Nothing to show", "options": [empty]})
@@ -792,6 +799,10 @@ def _browse_documents(client, path: str = "", folder_id: str = "root",
         options.append("Documents inside the sub-folders are not listed here: "
                        "list a sub-folder with browse_documents(path=…), or every "
                        "document under this folder with recursive=true")
+    if collections:
+        options.append("The documents of the collections are not listed here: list a "
+                       'collection with browse_documents(collection="<name>"), or every '
+                       "document of the library with recursive=true")
     if page_has_processing:
         options.append("Some documents on this page are still processing. "
                        "Use get_document() to check individual status.")
@@ -802,19 +813,18 @@ def _browse_documents(client, path: str = "", folder_id: str = "root",
         options.append("Use browse_documents() with `offset: next_offset` to "
                        "load more documents")
     summary = ("Showing "
-               + (f"{len(folders)} folder(s) and " if folders and offset == 0 else "")
+               + "".join(f"{len(rows)} {kind}(s) and " for kind, rows in
+                         (("folder", folders), ("collection", collections))
+                         if rows and offset == 0)
                + f"{len(items)} document(s)"
                + (f' in collection "{collection}"' if collection is not None else "")
                + (" (more available)" if has_more else "")
-               if items or folders else "Nothing to show")
+               if items or folders or collections else "Nothing to show")
     return _success(data, {"summary": summary, "options": options})
 
 
 def _list_collections(client) -> tuple[dict, bool]:
-    collections = [{"name": row["name"], "description": row["description"],
-                    "file_count": row["document_count"]}
-                   for row in client.list_collections()["collections"]]
-    collections.sort(key=lambda row: row["name"].casefold())
+    collections = _collections(client)
     if not collections:
         return _success({"collections": []}, {
             "summary": "No collections to show",
@@ -908,9 +918,6 @@ def _get_metadata_schema(client, collection: Optional[str] = None,
                "search_documents()"] if fields else [
                "Find documents by their words with search_documents(), or by their "
                "names with browse_documents()"]
-    if collection is None and _allowed_ids is None and client._api.collection_names():
-        options.append("A collection's documents have fields of their own: "
-                       'get_metadata_schema(collection="<name>")')
     return _success({
         **({"collection": collection} if collection is not None else {}),
         "documents": len(documents), "fields": fields,
@@ -1000,6 +1007,10 @@ def _search_documents(client, questions: list[str], top_k: Optional[int] = None,
     if any(result["documents"] for result in results):
         if collection is not None:
             options.append(_collection_option(collection))
+        elif any("collection" in row for result in results for row in result["documents"]):
+            options.append("A document with a `collection` has no `path`: read it by this "
+                           "`collection` and its `name` as `doc_name`, with every document "
+                           "tool")
         options.append("Read the matching pages of the best documents with "
                        "get_page_content(), or search inside one with search_pages()")
         if any("more_documents" in result for result in results):
@@ -1738,8 +1749,9 @@ _LOCAL_DESCRIPTIONS: dict[str, str] = {
         "matched): read them with "
         "`get_page_content()`, or search further inside the document with "
         "`search_pages()`. `more_documents` lists the next best: read them only when "
-        "the first did not answer. When a folder narrows the "
-        "documents, pass it here as `path`; when a folder listing alone picks them, "
+        "the first did not answer. It looks in the whole library, collections included. "
+        "When a folder narrows the documents, pass it here as `path`, and a collection "
+        "as `collection`; when a folder listing alone picks them, "
         "use `browse_documents()`."
     ),
     "search_pages": (
@@ -1763,9 +1775,16 @@ _LOCAL_DESCRIPTIONS: dict[str, str] = {
 # (cloud text, local text) pairs: the cloud's sentences about prices and
 # get_document_image(), which a local library does not have.
 _LOCAL_REWRITES: dict[str, tuple[tuple[str, str], ...]] = {
-    "browse_documents": ((
-        "use `search_documents()`, which is priced, only when a listing",
-        "use `search_documents()` when a listing"),),
+    "browse_documents": (
+        ("the bare call lists the library root,",
+         "the bare call lists the library root, with its collections beside its folders,"),
+        ("use `search_documents()`, which is priced, only when a listing",
+         "use `search_documents()` when a listing")),
+    "list_collections": ((
+        "The folder listing of `browse_documents()` and `get_folder_structure()` never "
+        "show a collection or its documents, so when the question names a collection, "
+        "find it here, then pass its",
+        "When the question names a collection, pass its"),),
     "get_page_content": ((
         "Embedded image paths in the response feed into "
         "`get_document_image()`; to see a page of text as a picture, use "
@@ -1790,7 +1809,12 @@ _LOCAL_PARAM_REWRITES: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
         "Not with `paths` or `folder_id`.", "Not with `paths`."),),
     ("remove_document", "doc_names"): ((
         " Otherwise deprecated: pass `paths` instead.", ""),),
+    ("browse_documents", "recursive"): ((
+        "omits sub-folders.",
+        "omits sub-folders; at the library root these are all its documents, those in "
+        "collections too."),),
     ("search_documents", "recursive"): (
+        ("the whole library", "the whole library, its collections too"),
         (', including the read-only "Shared with me" and "Following" folders', ""),
         (", directly-shared documents for the read-only folders", "")),
     ("search_pages", "end_page"): (
@@ -2310,11 +2334,9 @@ def library_block(client) -> str:
     """What get_folder_structure(), list_collections() and get_metadata_schema() tell
     of a local library, as text for an agent's prompt."""
     from .local_api import _fields
-    documents = _all_documents(client, folder_id="root", recursive=True)
+    documents = _all_documents(client)
     folders = _folders(client)
-    collections = client.list_collections()["collections"]
-    lines = [f"The library holds {len(documents)} document(s)"
-             + (" outside its collections." if collections else ".")]
+    lines = [f"The library holds {len(documents)} document(s)."]
 
     def section(title: str, rows: list[str]) -> None:
         if rows:
@@ -2325,9 +2347,9 @@ def library_block(client) -> str:
     section("Its folders, each with how many documents are in it and under it:",
             [f"- {row['id']} ({row['file_count']})" for row in folders])
     section("Its collections, each with how many documents it has:",
-            [f"- {row['name']} ({row['document_count']})"
+            [f"- {row['name']} ({row['file_count']})"
              + (f": {row['description']}" if row["description"] else "")
-             for row in collections])
+             for row in _collections(client)])
     rows = []
     for key, field in _fields(documents).items():
         known = [json.dumps(row["value"], ensure_ascii=False)
@@ -2339,8 +2361,7 @@ def library_block(client) -> str:
             + (f": {field['min']} to {field['max']}" if "min" in field else
                f": {', '.join(known[:5])}{', …' if len(known) > 5 else ''}" if known
                else ""))
-    section("The metadata of the documents in its folders, for `filter` and "
-            "`order_by`:", rows)
+    section("The metadata of its documents, for `filter` and `order_by`:", rows)
     return "\n".join(lines)
 
 
