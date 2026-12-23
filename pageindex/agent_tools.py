@@ -21,7 +21,6 @@ tool error re-raise PageIndexAPIError.
 """
 from __future__ import annotations
 
-import base64
 import copy
 import difflib
 import html
@@ -38,6 +37,7 @@ import requests
 
 from . import local_pages
 from .errors import PageIndexAPIError
+from .local_pages import draw as _draw
 from .mcp_bridge import render_prompt_text, render_text
 
 logger = logging.getLogger(__name__)
@@ -1215,21 +1215,6 @@ def _get_page_content(client, doc_name: str, pages: str,
 _PICTURE_NOT_SEEN_NOTE = (
     "A picture: its text may be incomplete or wrong. See it with view_pages() "
     "before answering from it.")
-
-
-def _draw(document, doc_name: str, page: int, box=None) -> list:
-    """A label and the picture of a page or, with ``box``, of that part."""
-    row = document.get_page(page)
-    if box is None:
-        part = ""
-        # As on the cloud, only the pages that read as pictures are stored.
-        picture = row.image if row.read_as == "image" else row.render()
-    else:
-        part = ", x0 {:g}, y0 {:g}, x1 {:g}, y1 {:g}".format(*box)
-        picture = row.render(region=box, **local_pages.LARGE)
-    return [{"type": "text", "text": f"Page {page} of {doc_name}{part}:"},
-            {"type": "image", "mimeType": picture.media_type,
-             "data": base64.b64encode(picture.data).decode("ascii")}]
 
 
 def _picture_pages(client, doc_id: str, doc_name: str, pages: list[int],
