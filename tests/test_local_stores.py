@@ -633,6 +633,24 @@ def test_browse_documents(client, submit):
     assert _paths(second) == ["top.pdf"] and not {"folders", "collections"} & second.keys()
 
 
+def test_a_mistyped_folder_path_is_answered_with_the_nearest_folders(client, submit):
+    client.create_folder("Clients")
+    client.create_folder("Acme", parent_folder_id="Clients")
+    mine = submit("mine.pdf")
+    for name, more in (("browse_documents", {}), ("get_folder_structure", {}),
+                       ("search_documents", {"questions": ["apple"]})):
+        for typed in ("Clinets/Acme", "clients/acme"):
+            missed = _run(client, name, path=typed, **more)
+            assert missed["errorCode"] == "NOT_FOUND"
+            assert missed["similar_folders"] == ["Clients/Acme"]
+            assert 'Did you mean "Clients/Acme"?' in missed["error"]
+            assert 'path="Clients/Acme"' in missed["next_steps"]["auto_retry"]
+    assert "similar_folders" not in _run(client, "browse_documents", path="Marketing")
+    # A chat held to some documents is not told what other folders there are.
+    held = call_tool(client, "browse_documents", {"path": "Clinets/Acme"}, doc_ids=[mine])[0]
+    assert "NOT_FOUND" in held and "Clients/Acme" not in held
+
+
 def test_a_document_without_a_description_is_listed_with_its_beginning(client, submit,
                                                                        monkeypatch):
     submit("described.pdf")

@@ -268,13 +268,36 @@ def _resolve_document(
     )
 
 
-def _resolve_folder(client, path) -> "tuple[str, Optional[_ToolResult]]":
-    """The folder at path, "" for the library root, or an error."""
+def _resolve_folder(client, path, allowed_ids: Optional[frozenset] = None,
+                    ) -> "tuple[str, Optional[_ToolResult]]":
+    """The folder at path, "" for the library root, or an error naming the folders
+    nearest to it, which a chat held to some documents is not told of."""
     folder = str(path).strip("/")
     if folder in ("", "root"):
         return "", None
-    if any(row["id"] == folder for row in client.list_folders()["folders"]):
+    paths = [row["id"] for row in client.list_folders()["folders"]]
+    if folder in paths:
         return folder, None
+    lowered = {one.lower(): one for one in paths} if allowed_ids is None else {}
+    near = [lowered[one] for one in difflib.get_close_matches(
+        folder.lower(), lowered, n=_SIMILAR_NAMES_LIMIT, cutoff=0.8)]
+    if near:
+        return "", _failure(
+            f'Folder not found at path "{path}". Did you mean "{near[0]}"?',
+            {"path": path, "similar_folders": near},
+            {
+                "summary": "No folder has this path. It was most likely mistyped: "
+                           f'"{near[0]}" is the closest folder.',
+                "options": [
+                    f'Retry now with path="{near[0]}". Reading a folder changes '
+                    "nothing, so do not ask the user first",
+                    "If what you find there does not fit the request, use "
+                    "get_folder_structure() to see the folder hierarchy",
+                ],
+                "auto_retry": f'Retry the same call with path="{near[0]}"',
+            },
+            "NOT_FOUND",
+        )
     return "", _failure(
         f'Folder not found at path "{path}"', {"path": path},
         {
@@ -305,7 +328,7 @@ def _resolve_scope(client, path: str, recursive: bool, collection: Optional[str]
             },
             "NOT_FOUND",
         )
-    folder, error = _resolve_folder(client, path)
+    folder, error = _resolve_folder(client, path, allowed_ids)
     if not folder and (recursive or allowed_ids is not None):
         return {}, error
     return {"folder_id": folder or "root", "recursive": recursive}, error
