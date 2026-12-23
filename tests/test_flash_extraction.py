@@ -1302,6 +1302,17 @@ def test_title_printed_again_on_the_next_slides_continues_its_section(tmp_path, 
     assert (series_node["start_index"], series_node["end_index"], series_node.get("nodes", [])) == (6, 8, [])
 
 
+def test_bookmark_matches_a_decomposed_heading_without_losing_accents():
+    from pageindex.flash.embedded_toc import merge_bookmark_tree
+
+    entries = [{"title": "R\u00e9sum\u00e9", "level": 1, "page": 1}]
+    detected = [{"title": "Re\u0301sume\u0301", "start_index": 2, "end_index": 3, "nodes": []},
+                {"title": "Resume", "start_index": 2, "end_index": 4, "nodes": []}]
+    chapter, = merge_bookmark_tree(detected, entries, 4)
+    assert chapter["title"] == "R\u00e9sum\u00e9"
+    assert [child["title"] for child in chapter["nodes"]] == ["Resume"]
+
+
 def test_bookmark_title_printed_a_page_after_its_target_is_no_child():
     """A bookmark can target the page before its title is printed: a detected
     heading with exactly the bookmark's title on the next page is the

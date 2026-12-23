@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import difflib
 import re
+import unicodedata
 from collections import Counter
 from io import BytesIO
 from pathlib import Path
@@ -91,8 +92,13 @@ def _is_roman(token: str) -> bool:
     return bool(_ROMAN.fullmatch(token)) and token not in _ROMAN_EXCLUDED
 
 
+def _title_tokens(title: str) -> list[str]:
+    # PDF text and bookmarks can encode the same accent differently.
+    return _TOKEN.findall(_LATEX_SPAN.sub("", unicodedata.normalize("NFC", title).lower()))
+
+
 def _normalize_title(title: str) -> str:
-    tokens = _TOKEN.findall(_LATEX_SPAN.sub("", title.lower()))
+    tokens = _title_tokens(title)
     return "".join(
         _roman_to_arabic(token) if _is_roman(token) else token
         for token in tokens
@@ -101,7 +107,7 @@ def _normalize_title(title: str) -> str:
 
 def _title_template(title: str) -> str:
     """Collapse every counter (digit run or roman token) to ``#``."""
-    tokens = _TOKEN.findall(_LATEX_SPAN.sub("", title.lower()))
+    tokens = _title_tokens(title)
     return "".join(
         "#" if _is_roman(token) else _DIGIT_RUN.sub("#", token)
         for token in tokens
