@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import unicodedata
 from contextlib import closing
 from string import punctuation
 from typing import Iterable
@@ -15,6 +16,7 @@ Hit = tuple[str, int, float]
 # Characters of the languages written without spaces, each a word of its own here.
 _UNSPACED = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f"
 _UNITS = re.compile(rf"[{_UNSPACED}]|[^\W{_UNSPACED}]+")
+_LIGATURES = re.compile("[\ufb00-\ufb06]")  # ff, fi, fl, ffi, ffl and st, each one character
 #: Words nearly every page has.
 _COMMON = frozenset(
     "the and of a to in for on by as with that is at are from or an this which was its "
@@ -61,14 +63,14 @@ def _index(pages: "Iterable[tuple[str, int, str]]") -> sqlite3.Connection:
                "text, doc_id UNINDEXED, page UNINDEXED, "
                "tokenize = 'porter unicode61 remove_diacritics 2')")
     db.executemany("INSERT INTO pages VALUES (?, ?, ?)", (
-        (re.sub(f"([{_UNSPACED}])", r" \1 ", text), doc_id, page)
+        (re.sub(f"([{_UNSPACED}])", r" \1 ", _spelled_out(text)), doc_id, page)
         for doc_id, page, text in pages))
     return db
 
 
 def _matches(db: sqlite3.Connection, columns: str, question: str) -> "Iterable[tuple]":
     terms: "list[str]" = []
-    for word in re.findall(r"\w+", question):
+    for word in re.findall(r"\w+", _spelled_out(question)):
         units = _UNITS.findall(word)
         terms += [f'"{unit}"' for unit in units if len(units) == 1 or not _is_unspaced(unit)
                   if not _is_common(unit)]
@@ -77,6 +79,11 @@ def _matches(db: sqlite3.Connection, columns: str, question: str) -> "Iterable[t
         terms += [f'"{a} {b}"' for a, b in zip(units, units[1:])]
     return db.execute(f"SELECT {columns} FROM pages WHERE pages MATCH ? ORDER BY rank",
                       (" OR ".join(terms),)) if terms else ()
+
+
+def _spelled_out(text: str) -> str:
+    """With the letters of each ligature. Not all of ``text`` in NFKC: 10⁸ would be 108."""
+    return _LIGATURES.sub(lambda match: unicodedata.normalize("NFKC", match[0]), text)
 
 
 def _is_unspaced(text: str) -> bool:

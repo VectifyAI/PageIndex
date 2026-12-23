@@ -88,6 +88,17 @@ def _read_json(path: Path):
         return None
 
 
+def _read_list(path: Path):
+    """What the library lists in this file, None when there is no file. One that cannot
+    be read is an error: taken for empty, the next change would write over it."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        raise PageIndexAPIError(f"Cannot read {path}: {e}") from e
+
+
 def _is_safe_id(value: str) -> bool:
     return (
         isinstance(value, str)
@@ -258,7 +269,7 @@ class DocStore:
     # ── folders: a document's is its meta's folderId, the folder's path ──
     def folders(self) -> list[str]:
         """Every folder's path."""
-        return _read_json(self._folders) or []
+        return _read_list(self._folders) or []
 
     def create_folder(self, path: str) -> None:
         self._root.mkdir(parents=True, exist_ok=True)
@@ -276,7 +287,7 @@ class DocStore:
     # ── collections: a document's is its meta's collectionId ──
     def collections(self) -> "dict[str, dict]":
         """What is kept of each collection, by its id, oldest first."""
-        return _read_json(self._collections) or {}
+        return _read_list(self._collections) or {}
 
     def create_collection(self, collection_id: str, row: dict) -> None:
         self._root.mkdir(parents=True, exist_ok=True)
