@@ -926,6 +926,13 @@ def _get_folder_structure(client, path: str = "", depth: int = 10,
                 f"Tree was truncated (depth limit {depth} or {_MAX_STRUCTURE_FOLDERS}-"
                 "folder size limit). Use get_folder_structure(path=...) on a deeper "
                 "folder to explore further.")
+    if not folder:  # unsaid, the tree's counts are taken for the whole library's
+        filled = [row["file_count"] for row in _collections(client) if row["file_count"]]
+        if filled:
+            options.append(
+                f"The library holds {files + sum(filled)} document(s): {files} in this "
+                f"tree, and {sum(filled)} in {len(filled)} collection(s), which it does "
+                "not show. See those with list_collections().")
     return _success({"tree": tree, "total_folders": len(shown), "depth": levels,
                      "truncated": truncated}, {"summary": summary, "options": options})
 
