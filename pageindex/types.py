@@ -39,6 +39,7 @@ class LocalIndexConfig(TypedDict, total=False):
     optimize: Literal["full", "merge", "off"]
     backend: dict
     storage_path: Union[str, os.PathLike[str]]
+    search_api_key: str
 
 
 class ChatConfig(TypedDict, total=False):

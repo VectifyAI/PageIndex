@@ -4,6 +4,7 @@ import json
 import sys
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from PyPDF2 import PdfWriter
@@ -14,6 +15,7 @@ from pageindex.agent_tools import _tool_specs, call_tool
 from pageindex.local_api import LocalAPI
 from pageindex.local_search import passages, search
 from pageindex.local_store import DocStore
+from pageindex.meaning_search import listed
 
 TEXT = [(40, 740 - 14 * line, 10, f"Line {line}: the harvest costs of apples.")
         for line in range(40)]
@@ -850,3 +852,108 @@ def test_view_pages(client, submit):
 def test_view_pages_refuses(client, submit, arguments, error):
     submit()
     assert error in _run(client, "view_pages", path="report.pdf", **arguments)["error"]
+
+
+# ── search by meaning ──
+
+@pytest.fixture
+def judge(monkeypatch, client):
+    """The library searched by meaning, by an API that finds a page or document 0.9
+    likely when it was sent the question, 0.1 when not. ``sent``: each request's body."""
+    import requests
+    judge = SimpleNamespace(sent=[], status=200, fails=())
+
+    def post(self, url, headers, data, timeout):
+        assert headers["api_key"] == "search-key"
+        kind = url.removeprefix("https://api.example/").removesuffix("-search/")
+        body = json.loads(data)
+        judge.sent.append(body)
+        key = {"page": "page", "document": "id"}[kind]
+        items = [item for item in body[f"{kind}s"] if item[key] not in judge.fails]
+        answer = {
+            f"{kind}s": [{key: item[key], "scores": [
+                0.9 if question in item["text"] else 0.1 for question in body["questions"]]}
+                for item in items],
+            f"failed_{kind}s": list(judge.fails)}
+        return SimpleNamespace(status_code=judge.status, json=lambda: answer,
+                               text="Insufficient credits")
+    monkeypatch.setattr(requests.Session, "post", post)
+    client._api = PageIndexClient(storage_path=client.storage_path, search_api_key="search-key",
+                                  base_url="https://api.example/")._api
+    return judge
+
+
+def test_search_pages_by_meaning(client, submit, judge):
+    submit(pages=[TEXT, CHART, TEXT])
+    here = {"path": "report.pdf"}
+    found = _run(client, "search_pages", questions=["pears", "zebra"], **here)
+    pears, zebra = found["results"]
+    assert pears["pages"] == [{"page": 2, "relevance": 0.9, "read": "image"}]
+    assert [page["page"] for page in pears["more_pages"]] == [1, 3]
+    assert zebra["pages"] == [] and len(zebra["more_pages"]) == 3
+    texts, chart = judge.sent[0]["pages"][::2], judge.sent[0]["pages"][1]
+    assert all("harvest costs" in page["text"] and "image" not in page for page in texts)
+    assert base64.b64decode(chart["image"]).startswith(b"\xff\xd8")  # a JPEG
+
+    ranged = _run(client, "search_pages", questions=["pears"], start_page=2, end_page=3,
+                  top_k=1, **here)
+    assert [page["page"] for page in judge.sent[-1]["pages"]] == [2, 3]  # it pays for these
+    assert ranged["results"] == [{"question": "pears", "pages": pears["pages"]}]
+    judge.fails = (3,)
+    partly = _run(client, "search_pages", questions=["pears"], **here)
+    assert partly["failed_pages"] == [3] and partly["results"][0]["pages"] == pears["pages"]
+
+
+def test_search_documents_by_meaning(client, submit, judge):
+    papers = client.create_collection("Papers")["collection"]["id"]
+    apples = submit("apples.pdf", metadata={"year": 2026}, collection_id=papers)
+    submit("pears.pdf", [CHART, TEXT])
+    found = _run(client, "search_documents", questions=["Line 3"], collection="Papers")
+    assert found["results"][0]["documents"] == [{
+        "name": "apples.pdf", "collection": "Papers", "pages": 2,
+        "metadata": {"year": 2026}, "relevance": 0.9}]
+    sent, = judge.sent[0]["documents"]
+    assert (sent["id"], sent["name"], sent["metadata"]) == (apples, "apples.pdf", {"year": 2026})
+    assert "Line 3" in sent["text"] and CHART in sent["text"] and "image" not in sent
+    none = _run(client, "search_documents", questions=["zebra"])["results"][0]
+    assert none["documents"] == [] and len(none["more_documents"]) == 2
+    assert {"image" in document for document in judge.sent[-1]["documents"]} == {True, False}
+
+
+def test_a_search_by_meaning_too_big_for_a_request_goes_in_several(
+        client, submit, judge, monkeypatch):
+    submit(pages=[TEXT, CHART, TEXT])
+    monkeypatch.setattr("pageindex.meaning_search._MAX_BYTES", 5000)
+    found = _run(client, "search_pages", path="report.pdf", questions=["harvest"])
+    assert [[page["page"] for page in body["pages"]] for body in judge.sent] == [[1], [2], [3]]
+    assert [page["page"] for page in found["results"][0]["pages"]] == [1, 3]
+
+
+def test_a_refused_search_by_meaning_says_why(client, submit, judge):
+    submit()
+    judge.status = 402
+    for name, more in (("search_pages", {"path": "report.pdf"}), ("search_documents", {})):
+        assert "Insufficient credits" in _run(client, name, questions=["pears"], **more)["error"]
+
+
+@pytest.mark.parametrize("relevance, top_k, expected", [
+    ([0.1, 0.6, 0.24, 0.3], None, ([1, 3], [2, 0])),
+    ([0.1, 0.31, 0.24, 0.0], None, ([1, 2], [0])),  # few, and none clearly likely
+    ([0.26, 0.31, 0.24, 0.3], None, ([1, 3, 0], [2])),  # as shown: 0.26 is 0.3
+    ([0.1, 0.0, 0.24], 2, ([2, 0], [])),
+    ([], None, ([], []))])
+def test_what_a_search_by_meaning_lists(relevance, top_k, expected):
+    assert listed(dict(enumerate(relevance)), top_k) == expected
+
+
+def test_a_search_is_described_as_it_is_done(client, judge, tmp_path):
+    def described(client):
+        return {name: description + json.dumps(schema)
+                for name, description, schema, _ in _tool_specs(client)}
+    by_meaning = described(client)
+    by_words = described(PageIndexClient(storage_path=str(tmp_path / "other")))
+    for name in ("search_pages", "search_documents"):
+        assert "relevance" in by_meaning[name] and "not meaning" in by_words[name]
+    assert "which is priced" in by_meaning["browse_documents"]
+    with pytest.raises(PageIndexAPIError, match="search_api_key"):
+        PageIndexClient("cloud-key", search_api_key="search-key")

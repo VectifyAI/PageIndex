@@ -129,6 +129,12 @@ def test_a_folder_that_is_no_library(tmp_path):
         pagedb_store.open_library(tmp_path)
 
 
+def test_search_by_meaning_needs_a_key(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("PAGEINDEX_API_KEY", raising=False)
+    assert cli.main(["mcp", "--search-by-meaning", "--storage-path", str(tmp_path)]) == 1
+    assert "PAGEINDEX_API_KEY" in capsys.readouterr().err
+
+
 async def _talk(*options):
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client

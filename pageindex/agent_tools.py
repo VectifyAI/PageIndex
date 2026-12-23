@@ -925,6 +925,11 @@ def _get_metadata_schema(client, collection: Optional[str] = None,
         "options": options})
 
 
+_NO_PATH_OPTION = (
+    "A document with a `collection` has no `path`: read it by this `collection` and its "
+    "`name` as `doc_name`, with every document tool")
+
+
 def _parse_questions(questions, top_k) -> "tuple[list[str], int, Optional[_ToolResult]]":
     """The questions, and how many results each gets."""
     if isinstance(questions, str):
@@ -963,6 +968,9 @@ def _search_documents(client, questions: list[str], top_k: Optional[int] = None,
     documents = _scope_documents(_all_documents(client, **scope), _allowed_ids)
     ready = {doc["id"]: doc for doc in documents if doc["status"] == "completed"}
     processing = sum(doc["status"] not in ("completed", "failed") for doc in documents)
+    if client._api.by_meaning and ready:
+        return _documents_by_meaning(client, asked, None if top_k is None else wanted, ready,
+                                     processing, scope, collection)
 
     def listed(doc_id: str, hits: list, about: bool) -> dict[str, Any]:
         doc = ready[doc_id]
@@ -1008,9 +1016,7 @@ def _search_documents(client, questions: list[str], top_k: Optional[int] = None,
         if collection is not None:
             options.append(_collection_option(collection))
         elif any("collection" in row for result in results for row in result["documents"]):
-            options.append("A document with a `collection` has no `path`: read it by this "
-                           "`collection` and its `name` as `doc_name`, with every document "
-                           "tool")
+            options.append(_NO_PATH_OPTION)
         options.append("Read the matching pages of the best documents with "
                        "get_page_content(), or search inside one with search_pages()")
         if any("more_documents" in result for result in results):
@@ -1046,6 +1052,76 @@ def _search_documents(client, questions: list[str], top_k: Optional[int] = None,
         {"summary": summary, "options": options})
 
 
+def _documents_by_meaning(client, asked: list[str], top_k: Optional[int],
+                          ready: dict[str, dict[str, Any]], processing: int,
+                          scope: dict[str, Any], collection: Optional[str]) -> _ToolResult:
+    """What the cloud's search_documents answers, over the local documents ``ready``."""
+    from .meaning_search import MAX_DOCUMENTS, listed
+    if len(ready) > MAX_DOCUMENTS:
+        message = (f"This search covers {len(ready)} documents, and one search looks at "
+                   f"{MAX_DOCUMENTS} at most.")
+        return _failure(message, None, {"summary": message, "options": [
+            "Narrow it with `path` to one folder, `collection` or `filter`",
+            "When a listing alone picks the documents, list them with browse_documents(), "
+            "which has no such limit"]}, "INVALID_INPUT")
+    try:
+        scores, failed = client._api.judge_documents(list(ready.values()), asked)
+    except (PageIndexAPIError, OSError) as exc:
+        return _search_failure(exc, "Pick documents by their names with browse_documents()")
+
+    def row(doc_id: str, relevance: float) -> dict[str, Any]:
+        doc = ready[doc_id]
+        metadata = _flat_metadata(doc.get("metadata"))
+        return {"name": doc["name"], **_place(client, doc), "pages": doc["pageNum"],
+                **({"metadata": metadata} if metadata is not None else {}),
+                "relevance": round(relevance, 1)}
+
+    results = []
+    for k, question in enumerate(asked):
+        relevance = {doc_id: each[k] for doc_id, each in scores.items()}
+        likely, more = listed(relevance, top_k)
+        results.append({
+            "question": question,
+            "documents": [row(doc_id, relevance[doc_id]) for doc_id in likely],
+            **({"more_documents": [row(doc_id, relevance[doc_id]) for doc_id in more]}
+               if more else {})})
+
+    options = []
+    if any(result["documents"] for result in results):
+        summary = f"Searched {len(ready)} document(s)."
+        if collection is not None:
+            options.append(_collection_option(collection))
+        elif any("collection" in found for result in results
+                 for found in result["documents"] + result.get("more_documents", [])):
+            options.append(_NO_PATH_OPTION)
+        if any("more_documents" in result for result in results):
+            options.append("If those listed do not answer, read the more_documents before "
+                           "searching again")
+    else:
+        summary = f"Searched {len(ready)} document(s): none looks likely to answer."
+        if scope.get("folder_id", "root") != "root":
+            options.append("Widen the scope: drop `path` to search the whole library")
+        options.append("Ask in other words, or list what is here with browse_documents()")
+    if processing:
+        options.append("documents_still_processing were not searched: search again "
+                       "once they are ready")
+    if failed:
+        options.append("documents_not_judged could not be judged just now: search again "
+                       "if they may matter")
+    return _success(
+        {"results": results,
+         **({"documents_still_processing": processing} if processing else {}),
+         **({"documents_not_judged": len(failed)} if failed else {})},
+        {"summary": summary, "options": options})
+
+
+def _search_failure(exc: Exception, instead: str) -> _ToolResult:
+    return _failure(str(exc), None, {
+        "summary": "The search could not be done",
+        "options": [f"{instead}, and tell the user what the error says",
+                    "Search again only if the error looks temporary"]}, "INTERNAL_ERROR")
+
+
 def _search_pages(client, path: str, questions: list[str], top_k: Optional[int] = None,
                   start_page: Optional[int] = None, end_page: Optional[int] = None,
                   collection: Optional[str] = None,
@@ -1072,6 +1148,9 @@ def _search_pages(client, path: str, questions: list[str], top_k: Optional[int] 
             "INVALID_INPUT")
 
     pictured = set(client._api.picture_pages(entry["id"]))
+    if client._api.by_meaning:
+        return _pages_by_meaning(client, entry, asked, None if top_k is None else wanted,
+                                 first, last, pictured, _reference(path, collection))
     results = []
     for question, hits in zip(asked, client._api.search(asked, [entry["id"]])):
         found = [page for _, page, _ in hits if first <= page <= last]
@@ -1104,6 +1183,42 @@ def _search_pages(client, path: str, questions: list[str], top_k: Optional[int] 
     return _success(
         {**_reference(path, collection), "doc_name": entry["name"], "results": results},
         {"summary": summary, "options": options})
+
+
+def _pages_by_meaning(client, entry: dict[str, Any], asked: list[str],
+                      top_k: Optional[int], first: int, last: int, pictured: set[int],
+                      reference: dict[str, str]) -> _ToolResult:
+    """What the cloud's search_pages answers, over a local document."""
+    from .meaning_search import listed
+    try:
+        scores, failed = client._api.judge_pages(entry["id"], asked, first, last)
+    except (PageIndexAPIError, OSError) as exc:
+        return _search_failure(exc, "Find the part to read with get_document_structure(), "
+                                    "then read it with get_page_content()")
+    results = []
+    for k, question in enumerate(asked):
+        relevance = {page: each[k] for page, each in scores.items()}
+
+        def rows(pages: list[int]) -> list[dict[str, Any]]:
+            return [{"page": page, "relevance": round(relevance[page], 1),
+                     **({"read": "image"} if page in pictured else {})} for page in pages]
+        likely, more = map(rows, listed(relevance, top_k))
+        results.append({"question": question, "pages": likely,
+                        **({"more_pages": more} if more else {})})
+    found = any(result["pages"] for result in results)
+    return _success(
+        {**reference, "doc_name": entry["name"], "results": results,
+         **({"failed_pages": failed} if failed else {})},
+        {"summary": f'Searched {last - first + 1} page(s) of "{entry["name"]}"'
+                    + ("." if found else ": none looks likely to help."),
+         "options": [
+             *(["failed_pages could not be judged: read them with get_page_content() if "
+                "they may matter"] if failed else []),
+             "Read the most relevant pages, with view_pages() for a page you will cite. If "
+             "they hold the answer, stop searching; if not, read the more_pages before "
+             "searching again" if found else
+             "Ask in other words, or read the document's outline with "
+             "get_document_structure()"]})
 
 
 def _get_document(client, path: str, wait_for_completion: bool = False,
@@ -1733,7 +1848,8 @@ _LOCAL_HIDDEN_PARAMS: dict[str, tuple[str, ...]] = {
 # The cloud requires none because its deprecated `query` stands for them.
 _LOCAL_REQUIRED: dict[str, list[str]] = {"search_documents": ["questions"]}
 
-# The cloud's search reads with a model; a local one matches words.
+# The cloud's search reads with a model; a local one matches words, unless the client
+# has a search_api_key: it is then the cloud's, and described and priced as there.
 _BY_WORDS = (
     "It matches words and their forms (`cost` finds `costs`), not meaning, so ask "
     "with the words the {0} would use (names, terms, figures), in the language of the "
@@ -1775,11 +1891,12 @@ _LOCAL_DESCRIPTIONS: dict[str, str] = {
 # (cloud text, local text) pairs: the cloud's sentences about prices and
 # get_document_image(), which a local library does not have.
 _LOCAL_REWRITES: dict[str, tuple[tuple[str, str], ...]] = {
-    "browse_documents": (
-        ("the bare call lists the library root,",
-         "the bare call lists the library root, with its collections beside its folders,"),
-        ("use `search_documents()`, which is priced, only when a listing",
-         "use `search_documents()` when a listing")),
+    "browse_documents": ((
+        "the bare call lists the library root,",
+        "the bare call lists the library root, with its collections beside its folders,"),),
+    "search_pages": ((
+        "A document listed with `page_search: false` has no page records to search: read "
+        "it with `get_document_structure()` and `get_page_content()` instead. ", ""),),
     "list_collections": ((
         "The folder listing of `browse_documents()` and `get_folder_structure()` never "
         "show a collection or its documents, so when the question names a collection, "
@@ -1817,6 +1934,14 @@ _LOCAL_PARAM_REWRITES: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
         ("the whole library", "the whole library, its collections too"),
         (', including the read-only "Shared with me" and "Following" folders', ""),
         (", directly-shared documents for the read-only folders", "")),
+}
+# Where a search is by words, and free.
+_BY_WORDS_REWRITES: dict[str, tuple[tuple[str, str], ...]] = {
+    "browse_documents": ((
+        "use `search_documents()`, which is priced, only when a listing",
+        "use `search_documents()` when a listing"),),
+}
+_BY_WORDS_PARAM_REWRITES: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
     ("search_pages", "end_page"): (
         (" A part of the document costs only its pages.", ""),),
     **{(tool, "questions"): ((
@@ -1828,17 +1953,20 @@ _LOCAL_PARAM_REWRITES: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
 }
 
 
-def _local_description(name: str) -> str:
-    return _LOCAL_DESCRIPTIONS.get(name) or _rewrite(
-        _contract(name)["description"], _LOCAL_REWRITES.get(name, ()))
+def _local_description(name: str, by_meaning: bool = False) -> str:
+    if not by_meaning and name in _LOCAL_DESCRIPTIONS:
+        return _LOCAL_DESCRIPTIONS[name]
+    return _rewrite(_contract(name)["description"], _LOCAL_REWRITES.get(name, ()) + (
+        () if by_meaning else _BY_WORDS_REWRITES.get(name, ())))
 
 
-def _local_schema(name: str) -> dict[str, Any]:
+def _local_schema(name: str, by_meaning: bool = False) -> dict[str, Any]:
     schema = copy.deepcopy(_contract(name)["schema"])
     schema["properties"].update(copy.deepcopy(_LOCAL_PARAMS.get(name, {})))
     for param in _LOCAL_HIDDEN_PARAMS.get(name, ()):
         schema["properties"].pop(param, None)
-    for (tool_name, param), rewrites in _LOCAL_PARAM_REWRITES.items():
+    for (tool_name, param), rewrites in (*_LOCAL_PARAM_REWRITES.items(), *(
+            () if by_meaning else _BY_WORDS_PARAM_REWRITES.items())):
         if tool_name == name:
             spec = schema["properties"][param]
             spec["description"] = _rewrite(spec["description"], rewrites)
@@ -2183,7 +2311,8 @@ def _tool_specs(client, include_management: bool = False, doc_ids=None,
     if annotations is not None:
         annotations.update({name: _contract(name)["annotations"] for name in names
                             if _contract(name).get("annotations")})
-    return [(name, _local_description(name), _local_schema(name),
+    by_meaning = client is not None and client._api.by_meaning
+    return [(name, _local_description(name, by_meaning), _local_schema(name, by_meaning),
              local_invoke(name)) for name in names]
 
 
