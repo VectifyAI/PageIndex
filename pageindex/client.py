@@ -3298,6 +3298,18 @@ class PageIndexClient:
                            **entry} for i, entry in enumerate(entries, 1)],
         }
 
+    def library_context(self) -> str:
+        """
+        Local-only: what the library holds, as text for your agent's prompt, so
+        that it need not call a tool to find out: the folders, the collections,
+        and the metadata fields with their values. It changes as documents are
+        added, so place it as ``document_context`` is.
+        """
+        if getattr(self, "api_key", None):
+            raise PageIndexAPIError("library_context() is local-only.")
+        from .agent_tools import library_block
+        return library_block(self)
+
     def folder_context(self, folder_id: str) -> str:
         """
         Folder targeting text for the first user message, placed as
