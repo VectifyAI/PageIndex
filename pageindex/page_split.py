@@ -155,12 +155,14 @@ class PageSplitClient:
         interval = 2.0
         poll_failures = 0
         while job["status"] in ("pending", "running"):
-            if time.monotonic() > deadline:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(interval, remaining))
+            if time.monotonic() >= deadline:
                 raise PageIndexAPIError(
                     f"Split job {job['id']} is still {job['status']} after "
                     f"{int(timeout)}s. It goes on running in the cloud — read "
                     "it with get_split(job_id).")
-            time.sleep(interval)
             interval = min(interval * 1.5, 15.0)
             try:
                 job = api.get_split(job["id"])
@@ -187,9 +189,8 @@ class PageSplitClient:
         ``split()`` returns. Raises PageIndexAPIError if it failed or is not
         done within ``timeout`` seconds (it goes on running).
         """
-        return self._done(
-            self.documents._api.get_split(job_id),
-            time.monotonic() + timeout, timeout)
+        deadline = time.monotonic() + timeout
+        return self._done(self.documents._api.get_split(job_id), deadline, timeout)
 
     def get_split(self, job_id: str) -> dict[str, Any]:
         """

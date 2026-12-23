@@ -3504,6 +3504,33 @@ def test_split_refuses_its_options_passed_as_types(splitting, types):
     assert calls == []
 
 
+@pytest.mark.parametrize("resume", [False, True])
+def test_split_stops_polling_when_the_wait_budget_runs_out(splitting, monkeypatch, resume):
+    from types import SimpleNamespace
+
+    client, calls, answers = splitting
+    now = 0.0
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    def respond(method, path, kw):
+        advance(0.75)
+        return (202 if method == "POST" else 200), {"id": "spl_1", "status": "running"}
+
+    monkeypatch.setattr("pageindex.page_split.time",
+                        SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    answers.to = respond
+    with pytest.raises(PageIndexAPIError, match="spl_1 is still running"):
+        if resume:
+            client.wait_split("spl_1", timeout=1)
+        else:
+            client.split("pi-1", timeout=1)
+    assert len(calls) == 1
+    assert now == 1.0
+
+
 def test_split_reads_its_job_again_after_a_failed_read_and_gives_up_on_the_third(
         splitting, monkeypatch):
     client, calls, answers = splitting
