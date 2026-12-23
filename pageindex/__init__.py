@@ -37,11 +37,12 @@ _LAZY = {
     "md_to_tree": ".page_index_md",
 }
 _SUBMODULES = {"agent_tools", "chat_stream", "client", "cloud_api", "errors",
-               "flash", "imaging", "integrations", "library", "library_mcp",
-               "local_api", "local_chat",
-               "local_pages", "local_store", "mcp_bridge", "page_classify",
+               "flash", "imaging", "integrations", "library_mcp",
+               "local_api", "local_chat", "local_search",
+               "local_store", "mcp_bridge", "page_classify",
                "page_extract", "page_index_classic", "page_outline",
-               "page_index_md", "page_search", "page_split", "retry",
+               "page_index_md", "page_search", "page_split", "pagedb_store",
+               "pdf_pages", "retry",
                "tree_optimize", "types", "utils"}
 
 

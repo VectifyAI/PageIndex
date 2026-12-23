@@ -53,6 +53,65 @@
         }
       }
     },
+    "search_documents": {
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      },
+      "description": "Find which documents likely answer each question, most relevant first, with each one's `relevance` (0 to 1), page count and metadata. It reads every document in scope: its name, metadata and first pages. When none is likely to answer, it lists none: the documents most likely do not answer the question; `more_documents` lists the next most relevant, to read only if one plausibly does. Priced by the documents it looks at: when a folder listing alone picks the documents, use `browse_documents()`, which is free, and when a folder narrows them, pass it here as `path`. Then read the documents worth reading, most relevant first, and others only when the question needs them or those did not answer.",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "questions": {
+            "description": "The questions, as a person would ask them: several at once cost much less than one at a time, so ask together the questions you have of the same documents.",
+            "minItems": 1,
+            "maxItems": 10,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2000
+            }
+          },
+          "top_k": {
+            "description": "Leave it out (usually best): the documents likely to help. A number: exactly that many a question, most relevant first, only when that did not find enough.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50
+          },
+          "query": {
+            "description": "Deprecated: ask `questions` instead. Keyword query, used when `questions` is absent: keyword(s) only, every one of which must appear in the file name or description.",
+            "type": "string",
+            "minLength": 1
+          },
+          "path": {
+            "description": "A folder as a library path (e.g. \"Research/2024\"): copy a folder's `path` from a browse_documents() or get_folder_structure() response — a document's `path` names a file, not a folder. \"\" is the library root, and \"Shared with me\" / \"Following\" are the read-only shared folders there. Takes precedence over folder_id.",
+            "type": "string"
+          },
+          "folder_id": {
+            "default": "root",
+            "description": "Deprecated: pass `path` instead. Folder scope ID (default \"root\"); ignored when `path` is given.",
+            "type": "string"
+          },
+          "recursive": {
+            "default": true,
+            "description": "Whether to include documents from descendant folders. When true (default), searches the folder's entire subtree — at the library root that means the whole library, including the read-only \"Shared with me\" and \"Following\" folders. Set false to restrict to the folder's direct contents: root-level documents at the library root, directly-shared documents for the read-only folders.",
+            "type": "boolean"
+          },
+          "limit": {
+            "description": "Deprecated keyword form only; with `questions` use `top_k`. Number of documents to return (0-50, default 10).",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 50
+          },
+          "collection": {
+            "description": "A collection's `name`, copied verbatim from a list_collections() response. A collection is a flat set of documents beside the folder tree; its documents have no `path` — address one by this `collection` and its `doc_name`. Exclusive with `path` and `folder_id`.",
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
     "get_document": {
       "annotations": {
         "readOnlyHint": true,
@@ -144,6 +203,76 @@
             "minLength": 1
           }
         }
+      }
+    },
+    "search_pages": {
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      },
+      "description": "Find the pages of one document that help answer each question, most relevant first, each with its relevance (0 to 1). It returns page numbers, not their text: read the pages with `view_pages()` (their picture and text, what a page you cite needs) or `get_page_content()`. A document listed with `page_search: false` has no page records to search: read it with `get_document_structure()` and `get_page_content()` instead. It finds pages by what they say and cannot tell where a page is, so for questions about order or position (the first figure, page 5, the last section) read the pages in order with `get_page_content()` instead. It reads every page in the range and is paid for by those pages: where `get_document_structure()` shows plainly which part holds the answer, read that part; search for what the outline does not place, leaving out with `start_page` and `end_page` the parts that plainly cannot hold the answer. A page whose `read` is \"image\" is a picture, such as a scan or a chart: its text may be incomplete or empty, so look at it with `view_pages()`. The most relevant pages usually hold the answer: once they do, stop searching. If they do not, `more_pages` lists the next most relevant: read those before searching again. Name the document by its `path`, copied from a listing or a search result; a collection document, which has no path, by `collection` and `doc_name`.",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "description": "The document's `path`, copied verbatim from a browse_documents(), search_documents() or get_document() response (case-sensitive, includes folders and the extension). Example: \"Research/2024/Q3 Report.pdf\". A document at the library root is just its file name.",
+            "type": "string",
+            "minLength": 1
+          },
+          "doc_name": {
+            "description": "With `collection`: the document's file name in that collection, copied from the `name` a browse_documents(collection=…) or search_documents() result gives. Otherwise deprecated: pass `path` instead.",
+            "type": "string",
+            "minLength": 1
+          },
+          "folder_id": {
+            "description": "Deprecated: pass `path` instead. Disambiguates `doc_name`; ignored when `path` is given.",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "questions": {
+            "minItems": 1,
+            "maxItems": 10,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2000
+            },
+            "description": "The questions, as a person would ask them: several at once cost much less than one at a time, so ask together the questions you have of the same document."
+          },
+          "top_k": {
+            "description": "Leave it out (usually best): the pages likely to help. A number: exactly that many, most relevant first, only when that did not find enough.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50
+          },
+          "start_page": {
+            "description": "Search from this page (from 1); without it, from the first.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "end_page": {
+            "description": "Search to this page, included; without it, to the last. A part of the document costs only its pages.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "collection": {
+            "description": "The collection the document is in, by its `name` from list_collections(). Collection documents have no `path`: pass this with the document's file name as `doc_name`. Not with `path` or `folder_id`.",
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "questions"
+        ]
       }
     },
     "get_page_content": {

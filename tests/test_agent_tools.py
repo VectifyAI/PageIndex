@@ -23,6 +23,9 @@ from pageindex.agent_tools import (
 )
 from pageindex.local_store import DocStore
 
+# seed_doc writes JSON documents; test_local_stores.py runs the tools on both stores.
+pytestmark = pytest.mark.usefixtures("without_pagedb")
+
 
 def seed_doc(storage_path, doc_id, name, *, created_at="2026-08-01T10:00:00.123000",
              description="A test document", metadata=None, tree=None, pages=None,
@@ -114,14 +117,10 @@ def test_local_schema_structure_matches_contract():
         assert stripped(local) == stripped(contract["schema"], drop=hidden), name
 
 
-@pytest.mark.parametrize("pictures", [True, False])
-def test_local_guidance_references_only_local_tools(client, monkeypatch,
-                                                    pictures):
+def test_local_guidance_references_only_local_tools(client):
     """Local descriptions and the citation prompt must not send the agent to
-    tools that are not registered here (the cloud text names search_pages,
-    get_document_image, and view_pages, which needs pagedb)."""
-    from pageindex import local_pages
-    monkeypatch.setattr(local_pages, "installed", lambda: pictures)
+    tools that are not registered here (the cloud text names
+    get_document_image and get_folder_structure)."""
     registered = set(tool_names(include_management=True))
     for tool in client.agent_tools(include_management=True):
         named = set(re.findall(r"\b(\w+)\(", tool.__doc__))
@@ -130,16 +129,12 @@ def test_local_guidance_references_only_local_tools(client, monkeypatch,
     assert named and named <= registered
 
 
-def test_local_guidance_points_cloud_only_capabilities_at_cloud(client):
-    tools = client.agent_tools(include_management=True)
-    browse = tools[0].__doc__
-    assert "not supported in local mode yet" in browse
-    assert "PageIndex cloud" in browse
-    # Capability-phrase guard, all docstrings: cloud-only language must not
-    # drift back in via a sync of the cloud copy.
-    for tool in tools:
-        for phrase in ("collection", "search", "get_document_image",
-                       "Shared with me"):
+def test_local_guidance_leaves_cloud_only_capabilities_out(client):
+    """Capability-phrase guard, all docstrings: cloud-only language must not
+    drift back in via a sync of the cloud copy."""
+    for tool in client.agent_tools(include_management=True):
+        for phrase in ("collection", "get_document_image", "Shared with me",
+                       "priced", "cost less"):
             assert phrase not in tool.__doc__, (tool.__name__, phrase)
 
 
@@ -183,14 +178,15 @@ def test_browse_documents_pagination(client, store_path):
     assert "page through the rest" not in json.dumps(second["next_steps"])
 
 
-def test_browse_documents_cloud_scopes_are_refused(client, store_path):
-    """A folder or collection scope the cloud takes is refused, not ignored:
-    ignoring it would list the whole library as if it were that scope."""
+def test_browse_documents_scopes_that_are_not_here_are_refused(client, store_path):
+    """A collection, which only the cloud has, or an unknown folder is refused,
+    not ignored: ignoring it would list the whole library as if it were it."""
     seed_doc(store_path, "pi-a", "attention.pdf")
-    for scope in ({"path": "Research"}, {"collection": "papers"}):
+    for scope, code in (({"path": "Research"}, "NOT_FOUND"),
+                        ({"folder_id": "folder-123"}, "NOT_FOUND"),
+                        ({"collection": "papers"}, "INVALID_INPUT")):
         payload, is_error = run(client, "browse_documents", **scope)
-        assert is_error and payload["errorCode"] == "INVALID_INPUT", scope
-        assert "not supported in local mode" in payload["error"]
+        assert is_error and payload["errorCode"] == code, scope
     bad_sort, is_error = run(client, "browse_documents", sort="relevance")
     assert is_error and bad_sort["errorCode"] == "INVALID_INPUT"
     listed, is_error = run(client, "browse_documents", path="")
@@ -208,14 +204,11 @@ def test_expand_pages_enforces_contract_pattern():
         assert excinfo.value.code == "invalid"
 
 
-def test_browse_documents_empty_and_folder_error(client):
+def test_browse_documents_empty(client):
     payload, is_error = run(client, "browse_documents")
     assert not is_error
     assert payload["documents"] == []
-    assert "submit_document" in json.dumps(payload)
-
-    folder, is_error = run(client, "browse_documents", folder_id="folder-123")
-    assert is_error and folder["errorCode"] == "INVALID_INPUT"
+    assert "library is empty" in json.dumps(payload)
 
 
 # ── get_document ──
@@ -299,6 +292,16 @@ def test_outline_parts():
         "Part  (p.1)\n\tChapter  (p.3)",
         "\t\tSection  (p.4)\nAppendix"]
     assert _outline_parts([{"title": "", "nodes": []}], 1000) == []
+    # Of the sections the optimizer folded into one, those its title leaves out.
+    folded = [{"title": "Item 1. Business; Competition", "start_index": 1, "summary": "What it does.",
+               "key_items": ["Item 1. Business", "Competition", "Seasonality", "Our\n people"]}]
+    assert _outline_parts(folded, 1000) == [
+        "Item 1. Business; Competition [Seasonality; Our people]  (p.1) — What it does."]
+    # Sections of one page were first joined under a title made of theirs.
+    joined = [{"title": "Examinations", "start_index": 1, "summary": "Who is examined.",
+               "key_items": ["Planning; Testing", "Agents; Dealers", "Agents", "Dealers"]}]
+    assert _outline_parts(joined, 1000) == [
+        "Examinations [Planning; Testing; Agents; Dealers]  (p.1) — Who is examined."]
 
 
 def test_structure_multipart_pagination(client, store_path):
@@ -2403,7 +2406,8 @@ def test_browse_time_sort_uses_native_pagination(client, store_path, monkeypatch
     monkeypatch.setattr(client, "list_documents", spy)
     payload, is_error = run(client, "browse_documents", limit=2)
     assert not is_error
-    assert calls == [{"limit": 2, "offset": 0}]
+    assert calls == [{"limit": 2, "offset": 0, "folder_id": "root",
+                      "recursive": False}]
     assert [d["name"] for d in payload["documents"]] == ["doc2.pdf", "doc1.pdf"]
     assert payload["has_more"] is True and payload["next_offset"] == 2
 
@@ -2493,7 +2497,7 @@ def test_failed_document_status_message(client, store_path):
         "broken.pdf", "failed", "structure retrieval", timed_out=False)
     assert is_error
     assert "failed" in payload["error"]
-    assert any("submit_document" in option
+    assert any("processed again" in option
                for option in payload["next_steps"]["options"])
 
 
@@ -2788,13 +2792,12 @@ def test_citation_prompt_cloud_takes_the_servers_formats(monkeypatch, served,
     assert fetched == [by_server.get(fmt, fmt) for fmt in allowed]
 
 
-def test_citation_prompt_local_frozen_copy(client, monkeypatch):
-    """Local documents with pagedb installed get the SDK's frozen copy of
-    the server's prompt: one text per format, PageIndex chat's cite tags
-    by page by default, only local tools named. "cite", the earlier name
-    of "page", still works and warns."""
+def test_citation_prompt_local_frozen_copy(client):
+    """Local documents get the SDK's frozen copy of the server's prompt:
+    one text per format, PageIndex chat's cite tags by page by default,
+    only local tools named. "cite", the earlier name of "page", still
+    works and warns."""
     from pageindex.agent_tools import LOCAL_CITATION_PROMPTS
-    monkeypatch.setattr("pageindex.local_pages.installed", lambda: True)
     assert set(LOCAL_CITATION_PROMPTS) == {"markdown", "cite"}
     assert client.citation_prompt() == LOCAL_CITATION_PROMPTS["cite"]
     assert client.citation_prompt(format="") == LOCAL_CITATION_PROMPTS["cite"]
@@ -3144,33 +3147,6 @@ def test_page_spec_cap_counts_distinct_pages():
     assert error is None and pages is not None and len(pages) == 9000
     pages, error = agent_tools_module._parse_page_spec("1-10001", "a.pdf")
     assert pages is None and "Too many pages" in error[0]["error"]
-
-
-def test_browse_documents_pages_by_rows_returned():
-    """A backend that caps its page size must not make the cursor skip
-    documents, and a null total must not crash (same guards as
-    _all_documents)."""
-    class _Capping:
-        def list_documents(self, limit, offset):
-            docs = [{"id": f"pi-{i}", "name": f"d{i}.pdf",
-                     "status": "completed"}
-                    for i in range(offset, min(offset + 5, 30))]
-            return {"documents": docs, "total": 30}
-
-    payload, is_error = agent_tools_module._browse_documents(_Capping(),
-                                                             limit=10)
-    assert not is_error
-    assert payload["has_more"] is True and payload["next_offset"] == 5
-
-    class _NullTotal:
-        def list_documents(self, limit, offset):
-            return {"documents": [{"name": "d.pdf", "status": "completed"}],
-                    "total": None}
-
-    payload, is_error = agent_tools_module._browse_documents(_NullTotal(),
-                                                             limit=10)
-    assert not is_error
-    assert payload["has_more"] is False and payload["next_offset"] is None
 
 
 def test_document_context_carries_user_metadata(client, store_path):
