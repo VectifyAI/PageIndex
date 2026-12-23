@@ -346,6 +346,8 @@ def test_storage_refuses_what_disagrees_with_it(monkeypatch):
             ({"storage": "./x", "index": {"storage_path": "./y"}}, "use storage="),
             ({"storage": "./x", "chat": "cloud"}, 'and drop storage="./x"'),
             ({"storage": " "}, "names no place"), ({"storage": "Hosted"}, "names no place"),
+            ({"storage": "s3://bucket/index"}, "names no place"),
+            ({"storage": "https://api.pageindex.ai"}, "names no place"),
             ({"storage": 5}, "got int")):
         with pytest.raises(PageIndexAPIError, match=re.escape(msg)):
             PageIndexClient(**kwargs)

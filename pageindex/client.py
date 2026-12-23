@@ -263,7 +263,7 @@ def _resolve_storage(storage) -> "tuple[str, Union[str, os.PathLike[str], None]]
         return "cloud", None
     if word == "local":
         return "local", None
-    if not word or word in _RESERVED_MODE_WORDS:
+    if not word or word in _RESERVED_MODE_WORDS or "://" in word:
         raise PageIndexAPIError(
             f'storage={storage!r} names no place: pass "cloud", or a local '
             "folder such as \"./my-index\".")
@@ -434,9 +434,10 @@ class PageIndexClient:
         storage (str or os.PathLike, optional): Where documents are indexed
             and kept: ``"cloud"``, your PageIndex cloud account, with
             ``api_key`` or the key in the environment; or a folder on this
-            machine, such as ``"./my-index"``. Defaults to the local
-            ``./.pageindex``. Combines with ``index=`` and ``chat=``. A
-            folder that is itself named cloud is ``"./cloud"``.
+            machine, such as ``"./my-index"``. Defaults to ``"local"``,
+            the folder ``./.pageindex``. Combines with ``index=`` and
+            ``chat=``. A folder that is itself named cloud or local is
+            ``"./cloud"`` or ``"./local"``.
         index (str | dict, optional): The index side, grouped —
             ``"cloud"`` / ``"pageindex-cloud"`` (cloud, key from the
             environment), ``"local"``, a local index model name, or a
