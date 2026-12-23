@@ -4,12 +4,13 @@ from __future__ import annotations
 import json
 import logging
 import multiprocessing
+import operator
 import os
 import re
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 # utils, which loads the LLM libraries, is imported where it is used: reading a
 # library (`pageindex mcp`) takes none of them.
@@ -111,10 +112,10 @@ class LocalAPI:
                 "Failed to submit document: beta_headers is not supported in local mode."
             )
         folder = self._folder_path(folder_id, "Failed to submit document")
-        if collection_id is not None:
+        if collection_id is not None and folder_id is not None:
             raise PageIndexAPIError(
-                "Failed to submit document: collections are not supported in local mode."
-            )
+                "Failed to submit document: collection_id cannot be combined with "
+                "folder_id.", status_code=400)
         for name, value in (("outline_structure", outline_structure), ("tier", tier)):
             if value is not None:
                 raise PageIndexAPIError(
@@ -159,22 +160,23 @@ class LocalAPI:
                 "blank or scans, and scans need PageIndex Cloud."
             )
         self._unique_doc_name(doc_name)
+        self._check_collection(collection_id, metadata, "Failed to submit document")
 
         doc_id = "pi-" + uuid.uuid4().hex
         try:
             return self._index(doc_id, file_path, doc_name, page_texts, mode,
-                               folder, metadata)
+                               folder, metadata, collection_id)
         except BaseException:
             self._store.delete_document(doc_id)
             raise
 
     def _index(self, doc_id: str, file_path: str, doc_name: str,
                page_texts: list[str], mode: str, folder: str,
-               metadata: dict | None) -> dict[str, Any]:
+               metadata: dict | None, collection_id: str | None) -> dict[str, Any]:
         from .utils import LLMRetriesExhausted, remove_fields, run_off_loop
         try:
             # Before the model calls: a PDF the store cannot keep costs none.
-            stored_texts = self._store.add_pdf(doc_id, file_path)
+            stored_texts = self._store.add_pdf(doc_id, file_path, collection_id)
         except Exception as e:
             raise PageIndexAPIError(
                 f"Failed to submit document: could not keep the PDF: {e}") from e
@@ -210,9 +212,10 @@ class LocalAPI:
 
         pages = [{"page_index": i + 1, "markdown": text}
                  for i, text in enumerate(stored_texts or page_texts)]
-        # Check-then-write under the store lock; the early pre-check in
-        # submit_document is advisory only.
+        # Check-then-write under the store lock; the early pre-checks in
+        # submit_document are advisory only.
         with self._store.lock():
+            self._check_collection(collection_id, metadata, "Failed to submit document")
             meta = {
                 "id": doc_id,
                 "name": self._unique_doc_name(doc_name),
@@ -222,6 +225,7 @@ class LocalAPI:
                 "pageNum": len(page_texts),
                 # At the library root if its folder was deleted meanwhile.
                 "folderId": folder if folder in self._store.folders() else None,
+                "collectionId": collection_id,
                 "metadata": metadata,
                 "mode": mode,
             }
@@ -422,7 +426,7 @@ class LocalAPI:
                 status_code=404)
         return {**{key: meta.get(key) for key in
                    ("id", "name", "description", "status", "createdAt", "pageNum",
-                    "folderId", "metadata")},
+                    "folderId", "collectionId", "metadata")},
                 **({"error": meta["error"]} if meta.get("error") else {})}
 
     def page_image(self, doc_id: str, page: int,
@@ -484,6 +488,10 @@ class LocalAPI:
         with self._store.lock():
             meta = self._require_doc(doc_id, prefix)
             if folder_id is not None:
+                if meta.get("collectionId"):
+                    raise PageIndexAPIError(
+                        f"{prefix}: a document in a collection cannot be moved to a "
+                        "folder.", status_code=400)
                 changes["folderId"] = self._folder_path(folder_id, prefix) or None
             if metadata is not None:
                 _check_metadata(metadata, prefix)
@@ -491,6 +499,8 @@ class LocalAPI:
                     key: value for key, value in
                     {**(meta.get("metadata") or {}), **metadata}.items()
                     if value is not None}
+                self._check_collection(
+                    meta.get("collectionId"), changes["metadata"], prefix)
             self._store.update_meta(doc_id, **changes)
         meta = {**meta, **changes}
         return {"doc_id": doc_id, "metadata": meta.get("metadata"),
@@ -510,22 +520,34 @@ class LocalAPI:
         name: str | None = None,
         recursive: bool = False,
         collection_id: str | None = None,
+        metadata_filter: dict | None = None,
     ) -> dict[str, Any]:
         if limit < 1 or limit > 10000:
             raise ValueError("limit must be between 1 and 10000")
         if offset < 0:
             raise ValueError("offset must be non-negative")
-        folder = self._folder_path(folder_id, "Failed to list documents")
-        if collection_id is not None:
-            raise PageIndexAPIError(
-                "Failed to list documents: collections are not supported in local mode."
-            )
+        prefix = "Failed to list documents"
+        folder = self._folder_path(folder_id, prefix)
+        try:
+            meets = _filter(metadata_filter) if metadata_filter not in (None, {}) else None
+        except ValueError as e:
+            raise PageIndexAPIError(f"{prefix}: {e}", status_code=400) from e
         metas = sorted(self._store.list_metas(), reverse=True,
                        key=lambda m: m.get("createdAt") or "")
+        if collection_id is not None:
+            if folder_id is not None or recursive:
+                raise PageIndexAPIError(
+                    f"{prefix}: collection_id cannot be combined with folder_id or "
+                    "recursive.", status_code=400)
+            self._require_collection(collection_id, prefix)
+            metas = [m for m in metas if m.get("collectionId") == collection_id]
         if name is not None:
             metas = [m for m in metas if m.get("name") == name]
         if folder_id is not None:
-            metas = [m for m in metas if _in_folder(m.get("folderId"), folder, recursive)]
+            metas = [m for m in metas if not m.get("collectionId")
+                     and _in_folder(m.get("folderId"), folder, recursive)]
+        if meets is not None:
+            metas = [m for m in metas if meets(m.get("metadata") or {})]
         documents = [{
             "id": m.get("id"),
             "name": m.get("name"),
@@ -534,7 +556,9 @@ class LocalAPI:
             "createdAt": m.get("createdAt"),
             "pageNum": m.get("pageNum", 0),
             "folderId": m.get("folderId"),
-            "path": "/".join(filter(None, (m.get("folderId"), m["name"]))),
+            "collectionId": m.get("collectionId"),
+            "path": (None if m.get("collectionId") else
+                     "/".join(filter(None, (m.get("folderId"), m["name"])))),
             "metadata": m.get("metadata"),
             "features": {},
             # Of a document whose processing, by another program, failed.
@@ -612,6 +636,93 @@ class LocalAPI:
         return {"folder_id": folder, "deleted": True, "deleted_documents": documents,
                 "deleted_folders": folders, "surviving_folders": 0}
 
+    # ── collections ──
+
+    def _require_collection(self, collection_id: str, error_prefix: str) -> None:
+        if collection_id not in self._store.collections():
+            raise PageIndexAPIError(
+                f"{error_prefix}: Collection not found: {collection_id!r}.",
+                status_code=404)
+
+    def _check_collection(self, collection_id: str | None, metadata: dict | None,
+                          error_prefix: str) -> None:
+        """That a document's collection is there, and that each value of its metadata
+        is of the type which the documents there have it in."""
+        if collection_id is None:
+            return
+        self._require_collection(collection_id, error_prefix)
+        fields = _fields(self._documents_in(collection_id))
+        for key, value in (metadata or {}).items():
+            kind = _type(value)
+            wanted = fields[key]["type"] if key in fields else kind
+            if kind is None or kind != wanted:
+                raise PageIndexAPIError(
+                    f"{error_prefix}: metadata field {key!r}: expected "
+                    f"{wanted or 'string, number or boolean'}, got "
+                    f"{type(value).__name__}", status_code=400)
+
+    def _documents_in(self, collection_id: str) -> list[dict]:
+        return [meta for meta in self._store.list_metas()
+                if meta.get("collectionId") == collection_id]
+
+    def create_collection(self, name: str,
+                          description: str | None = None) -> dict[str, Any]:
+        prefix = "Failed to create collection"
+        name = name.strip()
+        if not 1 <= len(name) <= 255:
+            raise PageIndexAPIError(
+                f"{prefix}: name must be 1-255 characters.", status_code=400)
+        with self._store.lock():
+            if name.casefold() in map(str.casefold, self.collection_names().values()):
+                raise PageIndexAPIError(
+                    f"{prefix}: A collection with this name already exists.",
+                    status_code=409)
+            collection_id = "col-" + uuid.uuid4().hex
+            row = {"name": name, "description": description}
+            self._store.create_collection(collection_id, {**row, "createdAt": _now_iso()})
+        return {"collection": {"id": collection_id, **row}}
+
+    def collection_names(self) -> dict[str, str]:
+        """Each collection's name, by its id."""
+        return {key: row["name"] for key, row in self._store.collections().items()}
+
+    def list_collections(self) -> dict[str, Any]:
+        rows = self._store.collections()
+        documents: dict[str, list[dict]] = {collection_id: [] for collection_id in rows}
+        for meta in self._store.list_metas():
+            if meta.get("collectionId") in documents:
+                documents[meta["collectionId"]].append(meta)
+        collections = [{
+            "id": collection_id,
+            "name": row["name"],
+            "description": row["description"],
+            "metadata_schema": _learned({
+                key: {"type": field["type"]}
+                for key, field in _fields(documents[collection_id]).items()}),
+            "created_at": row["createdAt"],
+            "document_count": len(documents[collection_id]),
+        } for collection_id, row in reversed(rows.items())]
+        return {"collections": collections, "total": len(collections)}
+
+    def delete_collection(self, collection_id: str) -> dict[str, Any]:
+        with self._store.lock():
+            self._require_collection(collection_id, "Failed to delete collection")
+            documents = len(self._documents_in(collection_id))
+            self._store.delete_collection(collection_id)
+        return {"collection_id": collection_id, "deleted": True,
+                "deleted_documents": documents}
+
+    def get_metadata_schema(self, folder_id: str | None = None,
+                            collection_id: str | None = None) -> dict[str, Any]:
+        if folder_id is not None or collection_id is None:
+            raise PageIndexAPIError(
+                "get_metadata_schema(folder_id) is cloud-only — in local mode, the "
+                "documents of a collection have metadata fields: pass collection_id.")
+        self._require_collection(collection_id, "Failed to get metadata schema")
+        documents = self._documents_in(collection_id)
+        return {"collection_id": collection_id, "documents": len(documents),
+                "schema": _learned(_fields(documents))}
+
 
 def _in_folder(folder_id: str | None, folder: str, recursive: bool) -> bool:
     """Whether a document's folder is ``folder`` ("" for the library root) or, with
@@ -619,6 +730,87 @@ def _in_folder(folder_id: str | None, folder: str, recursive: bool) -> bool:
     if recursive and (not folder or (folder_id or "").startswith(f"{folder}/")):
         return True
     return (folder_id or "") == folder
+
+
+def _fields(documents: list[dict]) -> dict[str, dict]:
+    """The metadata fields of a collection's documents, each with its type, how many
+    documents have it and its values: a number's least and greatest, a string's 20
+    commonest."""
+    values: dict[str, list] = {}
+    for meta in documents:
+        for key, value in (meta.get("metadata") or {}).items():
+            values.setdefault(key, []).append(value)
+    fields = {}
+    for key, found in values.items():
+        fields[key] = field = {"type": _type(found[0]), "documents": len(found)}
+        if field["type"] == "number":
+            field.update(min=min(found), max=max(found))
+        elif field["type"] == "string":
+            commonest = sorted(Counter(found).items(), key=lambda kv: (-kv[1], kv[0]))
+            field["values"] = [{"value": value, "documents": count}
+                               for value, count in commonest[:20]]
+    return fields
+
+
+def _learned(fields: dict) -> dict | None:
+    """A collection's fields as the cloud gives those it learned from its documents."""
+    return {"fields": fields, "learned": True} if fields else None
+
+
+def _type(value) -> str | None:
+    """A metadata value's type, by the cloud's name; None for one it does not take."""
+    return ("boolean" if isinstance(value, bool)
+            else "number" if isinstance(value, (int, float))
+            else "string" if isinstance(value, str) else None)
+
+
+_RANGES = {"$gt": operator.gt, "$gte": operator.ge, "$lt": operator.lt, "$lte": operator.le}
+
+
+def _filter(wanted) -> Callable[[dict], bool]:
+    """Whether a document's metadata meets a filter: the function that tells. As on the
+    cloud, one with a mistake in it raises ValueError, and $ne holds for a document
+    without the key."""
+    if not isinstance(wanted, dict) or not wanted:
+        raise ValueError("a metadata filter is a dict that is not empty")
+    tests: list[Callable[[dict], bool]] = []
+    for key, condition in wanted.items():
+        if key in ("$and", "$or"):
+            if not isinstance(condition, list) or not condition:
+                raise ValueError(f"{key} takes a list of filters that is not empty")
+            tests.append(_joined(all if key == "$and" else any, map(_filter, condition)))
+        elif str(key).startswith("$"):
+            raise ValueError(f"{key} is no filter operator, or needs a metadata key")
+        else:
+            tests.append(_condition(key, condition))
+    return _joined(all, tests)
+
+
+def _joined(join, tests) -> Callable[[dict], bool]:
+    tests = list(tests)
+    return lambda metadata: join(test(metadata) for test in tests)
+
+
+def _condition(key: str, condition) -> Callable[[dict], bool]:
+    if not isinstance(condition, dict):
+        condition = {"$eq": condition}
+    if len(condition) != 1:
+        raise ValueError(f"the filter for {key!r} takes one operator: join two with $and")
+    (sign, value), = condition.items()
+    values = value if sign == "$in" else [value]
+    if not isinstance(values, list) or not values or None in map(_type, values):
+        raise ValueError(f"{sign} for {key!r} takes " + (
+            "a list, not empty, of strings, numbers or booleans" if sign == "$in" else
+            "a string, a number or a boolean"))
+    if sign in ("$eq", "$in", "$ne"):
+        # 1 == True in Python, and not in JSON.
+        listed = [(_type(value), value) for value in values]
+        return lambda metadata: (
+            (_type(metadata.get(key)), metadata.get(key)) in listed) != (sign == "$ne")
+    if sign not in _RANGES or _type(value) == "boolean":
+        raise ValueError(f"{sign} for {key!r}: unknown, or not for a boolean")
+    return lambda metadata: (_type(metadata.get(key)) == _type(value)
+                             and _RANGES[sign](metadata[key], value))
 
 
 def _check_metadata(metadata, error_prefix: str) -> None:
