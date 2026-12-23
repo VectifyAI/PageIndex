@@ -269,6 +269,25 @@ def test_a_library_may_begin_with_a_collection(client, tmp_path):
     assert again.list_collections()["total"] == 1
 
 
+def test_a_list_of_collections_that_cannot_be_read_is_not_written_over(
+        kind, client, submit, tmp_path):
+    papers = client.create_collection("Papers")["collection"]["id"]
+    inside = submit(collection_id=papers)
+    collections = tmp_path / "store" / ("pagedb" if kind == "pagedb" else "") / "collections.json"
+    whole = collections.read_bytes()
+    collections.write_bytes(whole[:-3])
+    for change in (lambda: client.create_collection("New"), client.list_collections,
+                   lambda: client.delete_collection(papers),
+                   lambda: submit("in.pdf", collection_id=papers)):
+        with pytest.raises(PageIndexAPIError, match="collections.json"):
+            change()
+    assert "collections.json" in _run(client, "browse_documents", recursive=True)["error"]
+    assert collections.read_bytes() == whole[:-3]
+    collections.write_bytes(whole)
+    listed, = client.list_documents(collection_id=papers)["documents"]
+    assert listed["id"] == inside
+
+
 def test_a_collection_deleted_meanwhile_takes_no_document(client, submit, monkeypatch):
     papers = client.create_collection("Papers")["collection"]["id"]
 
@@ -362,7 +381,8 @@ def test_the_tools_pick_documents_by_metadata(client, submit):
     assert schema["fields"]["year"] == {"type": "number", "documents": 2,
                                         "min": 2019, "max": 2024}
     assert schema["fields"]["company"]["values"][0] == {"value": "3M", "documents": 2}
-    assert schema["fields"]["note"] == {"type": "string", "documents": 1, "values": []}
+    assert schema["fields"]["note"] == {"type": "string", "documents": 1, "values": [],
+                                        "examples": ["n" * 100 + "…"]}
     assert list(_run(client, "get_metadata_schema", collection="papers")["fields"]) == ["topic"]
 
     def listed(**arguments):
@@ -395,6 +415,10 @@ def test_the_tools_pick_documents_by_metadata(client, submit):
     assert listed(recursive=True, order_by="year") == [
         "Old/c.pdf", "b.pdf", "A.pdf", inside, "d.pdf"]
     assert listed(order_by="-page_count", limit=1) == ["A.pdf"]
+    # A field that only documents elsewhere have.
+    top = _run(client, "browse_documents", order_by="topic")
+    assert _paths(top) == ["d.pdf", "A.pdf", "b.pdf"]
+    assert [folder["path"] for folder in top["folders"]] == ["Old"]
     assert listed(recursive=True, order_by="created_at", limit=1, offset=1) == ["A.pdf"]
     for wrong in ({"filter": "year > 2020"}, {"filter": '{"year": {"$near": 1}}'},
                   {"order_by": "price"}, {"order_by": "tags"}):
@@ -550,6 +574,25 @@ def test_get_folder_structure(client, submit):
     assert _run(client, "get_folder_structure", path="None")["errorCode"] == "NOT_FOUND"
 
 
+@pytest.mark.parametrize("damaged", ["", '["Resea', "\udcff"])
+def test_a_list_of_folders_that_cannot_be_read_is_not_written_over(
+        kind, client, submit, tmp_path, damaged):
+    if kind == "pagedb":
+        pytest.skip("PageDB keeps its folders itself")
+    client.create_folder("Research")
+    folders = tmp_path / "store" / "folders.json"
+    folders.write_bytes(damaged.encode("utf-8", "surrogateescape"))
+    before = folders.read_bytes()
+    for change in (lambda: client.create_folder("New"), client.list_folders,
+                   lambda: client.delete_folder("Research"),
+                   lambda: submit("in.pdf", folder_id="Research")):
+        with pytest.raises(PageIndexAPIError, match="folders.json"):
+            change()
+    assert folders.read_bytes() == before
+    # Told only once the document is indexed, it would have cost the model calls.
+    assert client.get_document(submit())["folderId"] is None
+
+
 def test_update_document(client, submit):
     doc_id = submit(metadata={"year": 2025, "draft": True})
     client.create_folder("Archive")
@@ -584,6 +627,12 @@ def test_browse_documents(client, submit):
     # The name alone is not a path: the answer says where such a file is.
     wrong = _run(client, "get_document", path="deep.pdf")
     assert wrong["errorCode"] == "NOT_FOUND" and "Research/2024/deep.pdf" in wrong["error"]
+    # Folders and collections come once, with the first page.
+    client.create_collection("Papers")
+    submit("newest.pdf")
+    first, second = (_run(client, "browse_documents", limit=1, offset=n) for n in (0, 1))
+    assert first["folders"] and first["collections"]
+    assert _paths(second) == ["top.pdf"] and not {"folders", "collections"} & second.keys()
 
 
 def test_a_document_without_a_description_is_listed_with_its_beginning(client, submit,
@@ -620,6 +669,8 @@ def test_search_documents(client, submit):
     costs, pears, zebra = found["results"]
     assert costs["documents"] == [{"name": "apples.pdf", "path": "Research/apples.pdf",
                                    "pages": 2, "matching_pages": [1],
+                                   "created_at": _run(client, "get_document", path=
+                                                      "Research/apples.pdf")["created_at"],
                                    "description": "A test document.",
                                    "metadata": {"year": 2026}}]
     assert _paths(pears) == ["pears.pdf", "Research/apples.pdf"]
@@ -735,6 +786,15 @@ def test_search_finds_words_of_languages_without_spaces(question, pages):
     assert passages(question, found) == found
 
 
+@pytest.mark.parametrize("question", ["significant offices", "signiﬁcant oﬃces"])
+def test_search_reads_a_ligature_as_its_letters(question):
+    text = "A signiﬁcant lease of oﬃces, 3×10⁸ dollars"
+    hits, = search([question], [("d", 1, text), ("d", 2, "A lease")])
+    assert [page for _, page, _ in hits] == [1]
+    # Only ligatures are: 10⁸ is not to be read as 108.
+    assert passages(question, {1: text}) == {1: "A significant lease of offices, 3×10⁸ dollars"}
+
+
 def test_a_page_found_by_another_form_of_a_word_has_its_beginning_as_passage():
     text = "本季度数据中心营收同比增长\n" + "其他内容" * 100
     assert passages("營收", {7: text})[7].startswith("本季度数据中心营收同比增长 其他")
@@ -841,8 +901,17 @@ def test_view_pages(client, submit):
     assert "content omitted: ~" in view_pages(path="report.pdf", pages="1")
 
 
+def test_view_pages_shows_five_and_names_the_rest(client, submit):
+    submit(pages=[TEXT] * 8)
+    result, pictures = _pictures(client, "view_pages", path="report.pdf", pages="2-9")
+    assert result["returned_pages"] == "2-6"
+    assert [item["page"] for item in result["content"]] == [2, 3, 4, 5, 6]
+    assert [block["text"] for block in pictures[::2]] == [
+        f"Page {page} of report.pdf:" for page in range(2, 7)]
+    assert "For remaining pages, request: 7-8" in result["next_steps"]["options"]
+
+
 @pytest.mark.parametrize("arguments, error", [
-    ({"pages": "1-6"}, "at most 5 pages"),
     ({"pages": "9"}, "out of range"),
     ({"pages": "1-2", "box": {"x0": 0, "y0": 0, "x1": 1, "y1": 1}}, "single page"),
     ({"pages": "1", "box": {"x0": 0.5, "y0": 0, "x1": 0.1, "y1": 1}}, "not a part"),
