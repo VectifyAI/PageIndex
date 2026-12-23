@@ -319,6 +319,12 @@ def test_a_collection_keeps_a_metadata_key_to_one_type(client, submit):
             assert raised.value.status_code == 400
     assert client.update_document(first, metadata={"year": None, "open": False})[
         "metadata"] == {"by": "Li", "open": False}
+    # A key that only this document has.
+    client.update_document(first, metadata={"part": "7"})
+    with pytest.raises(PageIndexAPIError, match="expected string, got int"):
+        client.update_document(first, metadata={"part": 7})
+    client.update_document(first, metadata={"part": None})
+    assert client.update_document(first, metadata={"part": 7})["metadata"]["part"] == 7
 
 
 def test_documents_by_metadata(client, submit):
