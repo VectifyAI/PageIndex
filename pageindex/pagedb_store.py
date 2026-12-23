@@ -64,7 +64,9 @@ class PageDBStore:
     # ── documents ──
     def add_pdf(self, doc_id: str, pdf: str) -> "list[str] | None":
         collection = self._collection()
-        collection.configure(max_side=PAGE_SIDE)
+        # name_fields: a PDF's own title, which names it by default too, is often a number
+        # or that of another file.
+        collection.configure(max_side=PAGE_SIDE, name_fields=[])
         document = collection.add_document(
             pdf, id=doc_id, path=f"{doc_id}.pdf", metadata={_OURS: {}})
         return [page.text or "" for page in document]
@@ -141,6 +143,14 @@ class PageDBStore:
         # No limit: a range of pages may be picked from these, and none be of the best.
         return [[(hit.doc_id, hit.page, hit.score) for hit in collection.bm25_search_pages(
                  without_common_words(question), doc_ids=doc_ids, limit=sys.maxsize)]
+                for question in questions]
+
+    def search_names(self, questions: "list[str]", doc_ids: "list[str]") -> list:
+        if not doc_ids:
+            return [{} for _ in questions]
+        collection = self._collection()
+        return [dict(collection.bm25_search_names(
+                    without_common_words(question), doc_ids=doc_ids, limit=sys.maxsize))
                 for question in questions]
 
     def picture_pages(self, doc_id: str) -> "list[int]":

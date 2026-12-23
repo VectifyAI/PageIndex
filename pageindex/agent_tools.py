@@ -65,6 +65,7 @@ _MAX_QUESTIONS = TOOL_CONTRACT["search_pages"]["schema"]["properties"][
     "questions"]["maxItems"]
 _MAX_TOP_K = 50
 _SEARCH_RESULTS = 5  # a question's, and as many more named after them
+_PREVIEW_CHARACTERS = 300
 
 
 def _contract(name: str) -> dict[str, Any]:
@@ -589,6 +590,11 @@ def _browse_documents(client, path: str = "", folder_id: str = "root",
             # Not in the cloud's listing: it saves a get_document() call.
             "page_count": doc.get("pageNum") or None,
         }
+        if status == "completed" and not doc.get("description"):
+            # Nor is this: the cloud describes every document it lists.
+            beginning = client._api.beginning(doc["id"])[:_PREVIEW_CHARACTERS]
+            if beginning:
+                item["preview"] = beginning
         metadata = _flat_metadata(doc.get("metadata"))
         if metadata is not None:
             item["metadata"] = metadata
@@ -689,13 +695,16 @@ def _search_documents(client, questions: list[str], top_k: Optional[int] = None,
                 **({"metadata": metadata} if metadata is not None else {})}
 
     results = []
-    for question, hits in zip(asked, client._api.search(asked, list(ready))):
-        found: dict[str, list] = {}
+    for question, hits, named in zip(asked, client._api.search(asked, list(ready)),
+                                     client._api.search_names(asked, list(ready))):
+        found: dict[str, list] = {doc_id: [] for doc_id in named}
         for doc_id, page, score in hits:
             found.setdefault(doc_id, []).append((page, score))
-        # By its best pages, so that a long document does not win by its length.
-        ranked = sorted(found, key=lambda doc_id: -sum(
-            score for _, score in found[doc_id][:3]))
+        # By its name and its best pages: not all, or a long document wins by its length.
+        # The scores are added as they are. As shares of the best one, a name that has
+        # no more of the question than "report" would count as much as the best page.
+        ranked = sorted(found, key=lambda doc_id: -named.get(doc_id, 0) - sum(
+            score for _, score in found[doc_id][:3]) / 3)
         rows = [listed(doc_id, found[doc_id]) for doc_id in ranked[:wanted + _SEARCH_RESULTS]]
         more = rows[wanted:] if top_k is None else []
         results.append({"question": question, "documents": rows[:wanted],
@@ -1365,21 +1374,27 @@ _LOCAL_REQUIRED: dict[str, list[str]] = {
 # The cloud's search reads with a model; a local one matches words.
 _BY_WORDS = (
     "It matches words and their forms (`cost` finds `costs`), not meaning, so ask "
-    "with the words the {} would use: names, terms, figures.")
+    "with the words the {0} would use (names, terms, figures), in the language of the "
+    "{0}, which may not be the user's: a question in Chinese about a report in English "
+    "is asked in English.")
 _LOCAL_DESCRIPTIONS: dict[str, str] = {
     "search_documents": (
         "Find which documents likely answer each question, best match first, by the "
-        f"words on their pages. Free. {_BY_WORDS.format('documents')} Each document "
+        "words of their file names and pages. Free. "
+        f"{_BY_WORDS.format('documents')} Each document "
         "comes with its page count, its metadata and its `matching_pages`, best "
-        "first: read them with `get_page_content()`, or search further inside the "
-        "document with `search_pages()`. `more_documents` lists the next best: read "
-        "them only when the first did not answer. When a folder narrows the "
+        "first (none when only its name matched): read them with "
+        "`get_page_content()`, or search further inside the document with "
+        "`search_pages()`. `more_documents` lists the next best: read them only when "
+        "the first did not answer. When a folder narrows the "
         "documents, pass it here as `path`; when a folder listing alone picks them, "
         "use `browse_documents()`."
     ),
     "search_pages": (
         "Find the pages of one document that help answer each question, best match "
         f"first, each with the passage that matched. Free. {_BY_WORDS.format('document')} "
+        "Any one word is a match, so add other words for the same thing: `revenue net "
+        "sales turnover`. "
         "A passage is not the whole answer: read the pages with `view_pages()` (their "
         "picture and text, what a page you cite needs) or `get_page_content()`. It "
         "cannot tell where a page is, so for questions about order or position (the "

@@ -2608,7 +2608,7 @@ def test_live_cloud_envelope_field_parity(tmp_path):
 
     local_doc = local["browse_documents"]["documents"][0]
     cloud_doc = cloud_browse["documents"][0]
-    assert set(local_doc) - set(cloud_doc) <= {"metadata", "page_count"}
+    assert set(local_doc) - set(cloud_doc) <= {"metadata", "page_count", "preview"}
     # Both outlines are text; local renders it as the cloud does.
     assert isinstance(cloud["get_document_structure"]["structure"], str)
 

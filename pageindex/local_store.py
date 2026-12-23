@@ -276,6 +276,14 @@ class DocStore:
             (doc_id, page["page_index"], page.get("markdown") or "")
             for doc_id in doc_ids for page in self.get_pages(doc_id) or []))
 
+    def search_names(self, questions: list[str], doc_ids: list[str]) -> list:
+        """Each question's {document id: score}, of those named with its words."""
+        wanted = set(doc_ids)
+        names = [(meta["id"], 1, Path(meta["name"]).stem)
+                 for meta in self.list_metas() if meta["id"] in wanted]
+        return [{doc_id: score for doc_id, _, score in hits}
+                for hits in search(questions, names)]
+
     def picture_pages(self, doc_id: str) -> list[int]:
         """The pages that are pictures: scans and charts."""
         return self._read_doc_file(doc_id, "pictures.json") or []

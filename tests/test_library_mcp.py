@@ -63,6 +63,7 @@ def test_another_programs_library(call):
     assert [folder["path"] for folder in top["folders"]] == ["Empty", "Research"]
     assert [(d["path"], d["status"]) for d in top["documents"]] == [
         ("queued.pdf", "queued"), ("failed.pdf", "failed")]  # newest first
+    assert not any("preview" in document for document in top["documents"])
     assert call("get_document", path="failed.pdf")["error"]
     for path, status in (("Research/2024/outlined.pdf", "ready"),
                          ("Research/building.pdf", "building"),
