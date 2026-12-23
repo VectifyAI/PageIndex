@@ -908,6 +908,7 @@ def test_claude_agent_config_local(client):
     assert config["system_prompt"] == AGENT_INSTRUCTIONS
     assert config["allowed_tools"] == ["mcp__pageindex"]
     assert config["mcp_servers"]["pageindex"]["name"] == "pageindex"
+    assert config["max_buffer_size"] == 16 * 2**20  # five page pictures pass the default 1 MiB
     # The SDK server's declared identity follows the registration key.
     renamed = client.claude_agent_config(server_name="docs")
     assert renamed["mcp_servers"]["docs"]["name"] == "docs"

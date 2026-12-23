@@ -724,10 +724,15 @@ def _search_documents(client, questions: list[str], top_k: Optional[int] = None,
                     *(["Widen the scope: drop `path` to search the whole library"]
                       if folder else []),
                     "List what is here with browse_documents()"]
-        summary = f"Searched {len(ready)} document(s): none has these words."
+        summary = (f"Searched {len(ready)} document(s): none has these words in its text "
+                   "or file name.")
     else:
         options.append("List the library with browse_documents()")
         summary = "There are no documents here to search."
+    if ready and not all(result["documents"] for result in results):
+        options.append("Words in a page's picture (a scan, a chart) may be missing from "
+                       "this search: search_pages() in a likely document names its pages "
+                       "that are pictures")
     if processing:
         options.append("documents_still_processing were not searched: search again "
                        "once they are ready")
@@ -773,18 +778,25 @@ def _search_pages(client, path: str, questions: list[str], top_k: Optional[int] 
                       for page in found[:wanted]],
             **({"more_pages": more} if more else {})})
 
-    searched = f'Searched {last - first + 1} page(s) of "{path}"'
+    summary = f'Searched {last - first + 1} page(s) of "{path}"'
     if any(result["pages"] for result in results):
-        return _success({"doc_name": entry["name"], "path": path, "results": results}, {
-            "summary": f"{searched}.",
-            "options": ["Read the best pages, with view_pages() for a page you will "
-                        "cite. If they hold the answer, stop searching; if not, read "
-                        "the more_pages, if any, before searching again"]})
-    return _success({"doc_name": entry["name"], "path": path, "results": results}, {
-        "summary": f"{searched}: none has these words.",
-        "options": ["Ask in other words: the ones the document would use, as this "
-                    "search matches words, not meaning",
-                    "Read the document's outline with get_document_structure()"]})
+        summary += "."
+        options = ["Read the best pages, with view_pages() for a page you will "
+                   "cite. If they hold the answer, stop searching; if not, read "
+                   "the more_pages, if any, before searching again"]
+    else:
+        summary += ": none has these words in its text."
+        options = ["Ask in other words: the ones the document would use, as this "
+                   "search matches words, not meaning",
+                   "Read the document's outline with get_document_structure()"]
+    unsearched = sorted(page for page in pictured if first <= page <= last)
+    if unsearched and not all(result["pages"] for result in results):
+        options.append("Words may be missing from this search on the pages that are "
+                       f"pictures (a scan, a chart): {_format_page_spec(unsearched)}. "
+                       "Look at the likely ones with view_pages() before you say that "
+                       "the document does not have something")
+    return _success({"doc_name": entry["name"], "path": path, "results": results},
+                    {"summary": summary, "options": options})
 
 
 def _get_document(client, path: str, wait_for_completion: bool = False,
