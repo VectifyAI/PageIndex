@@ -80,9 +80,9 @@ class PageDBStore:
     def add_pdf(self, doc_id: str, pdf: str,
                 collection_id: "str | None" = None) -> "list[str] | None":
         collection = self._collection(collection_id)
-        # name_fields: a PDF's own title, which names it by default too, is often a number
-        # or that of another file.
-        collection.configure(max_side=PAGE_SIDE, name_fields=[])
+        # name_fields: found by its description beside its file name, not by the PDF's own
+        # title, PageDB's default, which is often a number or that of another file.
+        collection.configure(max_side=PAGE_SIDE, name_fields=[f"{_OURS}.description"])
         document = collection.add_document(
             pdf, id=doc_id, path=f"{doc_id}.pdf", metadata={_OURS: {}})
         return [page.text or "" for page in document]

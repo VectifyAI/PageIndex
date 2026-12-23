@@ -301,9 +301,10 @@ class DocStore:
             for doc_id in doc_ids for page in self.get_pages(doc_id) or []))
 
     def search_names(self, questions: list[str], doc_ids: list[str]) -> list:
-        """Each question's {document id: score}, of those named with its words."""
+        """Each question's {document id: score}, of those with its words in their names or
+        descriptions."""
         wanted = set(doc_ids)
-        names = [(meta["id"], 1, Path(meta["name"]).stem)
+        names = [(meta["id"], 1, f"{Path(meta['name']).stem} {meta.get('description') or ''}")
                  for meta in self.list_metas() if meta["id"] in wanted]
         return [{doc_id: score for doc_id, _, score in hits}
                 for hits in search(questions, names)]

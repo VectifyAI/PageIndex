@@ -29,6 +29,7 @@ import re
 import threading
 import time
 import weakref
+from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -84,8 +85,8 @@ _LOCAL_PARAMS: dict[str, dict[str, Any]] = {
         "filter": {"type": "string", "description": (
             "Only the documents whose metadata meets this, as JSON: "
             '`{"company": "3M", "year": {"$gte": 2020}}`. A field takes a value, or '
-            "one of $eq, $ne, $in (a list), $gt, $gte, $lt and $lte; $and and $or take "
-            "a list of filters. get_metadata_schema() gives the fields.")},
+            "$eq, $ne, $in (a list), $gt, $gte, $lt and $lte; $and and $or take a list "
+            "of filters. get_metadata_schema() gives the fields.")},
         "order_by": {"type": "string", "description": (
             'What to sort by in place of newest first: "name", "created_at", '
             '"page_count" or a metadata field, with "-" before it from the highest: '
@@ -191,11 +192,12 @@ def _normalize_created_at(value: Any) -> str:
 
 
 def _flat_metadata(value: Any) -> Optional[dict[str, Any]]:
-    """User-facing string|number|boolean metadata fields only, or None."""
+    """User-facing string|number|boolean metadata fields, and lists of these, or None."""
     if not isinstance(value, dict):
         return None
     flat = {key: val for key, val in value.items()
-            if isinstance(val, (str, int, float, bool))}
+            if all(isinstance(item, (str, int, float, bool))
+                   for item in (val if isinstance(val, list) else [val]))}
     return flat or None
 
 
@@ -335,7 +337,7 @@ def _ordered(documents: list[dict[str, Any]], order_by: str) -> list[dict[str, A
     having = [doc for doc in documents if key(doc)[0]]
     if documents and not having:
         raise PageIndexAPIError(
-            f'order_by: no document here has a field "{field}": it is "name", '
+            f'order_by: no document here has a "{field}" to sort by: it is "name", '
             '"created_at", "page_count" or a field get_metadata_schema() gives',
             status_code=400)
     return (sorted(having, key=key, reverse=field != order_by)
@@ -348,6 +350,20 @@ def _beginning(client, doc: dict[str, Any]) -> dict[str, str]:
     text = "" if doc.get("description") or doc["status"] != "completed" else (
         client._api.beginning(doc["id"])[:_PREVIEW_CHARACTERS])
     return {"preview": text} if text else {}
+
+
+def _folders(client) -> list[dict[str, Any]]:
+    """Every folder, with how many documents are in it and under it as `file_count`: by
+    those directly in it alone, one that only holds folders would seem empty."""
+    rows = client.list_folders()["folders"]
+    counts: Counter = Counter()
+    for row in rows:
+        path = row["id"]
+        while path:
+            counts[path] += row["file_count"]
+            path = path.rpartition("/")[0]
+    return [{**row, "file_count": counts[row["id"]], "directly": row["file_count"]}
+            for row in rows]
 
 
 def _place(client, doc: dict[str, Any]) -> dict[str, str]:
@@ -696,8 +712,8 @@ def _browse_documents(client, path: str = "", folder_id: str = "root",
         window, total = documents[offset:offset + limit], len(documents)
     if not recursive:
         folders = [{key: row[key] for key in ("name", "children_count", "file_count")}
-                   | {"path": row["id"]}
-                   for row in client.list_folders(scope["folder_id"])["folders"]]
+                   | {"path": row["id"]} for row in _folders(client)
+                   if (row["parent_folder_id"] or "root") == scope["folder_id"]]
     window_end = offset + len(window)
     has_more = bool(window) and window_end < total
     next_offset = window_end if has_more else None
@@ -729,6 +745,7 @@ def _browse_documents(client, path: str = "", folder_id: str = "root",
     data: dict[str, Any] = {
         **({"collection": collection} if collection is not None else {}),
         "documents": items,
+        "total": total,
         "sort": order_by or sort,
         "next_offset": next_offset,
         "has_more": has_more,
@@ -820,9 +837,8 @@ def _get_folder_structure(client, path: str = "", depth: int = 10,
         depth = min(max(int(depth), 1), 10)
     except (TypeError, ValueError):
         depth = 10
-    rows = client.list_folders()["folders"]
     children: dict[str, list] = {}
-    for row in rows:
+    for row in _folders(client):
         children.setdefault(row["parent_folder_id"] or "", []).append(row)
     shown: list[tuple[int, dict]] = []
     truncated = False
@@ -842,7 +858,9 @@ def _get_folder_structure(client, path: str = "", depth: int = 10,
             nodes.append(node)
         return nodes
 
-    files = client.list_documents(limit=1, folder_id=folder or "root")["total"]
+    directly, files = (client.list_documents(
+        limit=1, folder_id=folder or "root", recursive=recursive)["total"]
+        for recursive in (False, True))
     tree = {"name": folder.rpartition("/")[2] or "root",
             **({"path": folder} if folder else {}),
             "file_count": files, "children_count": len(children.get(folder, [])),
@@ -856,11 +874,11 @@ def _get_folder_structure(client, path: str = "", depth: int = 10,
     else:
         summary = (f"{len(shown)} folder(s), {levels} level(s) deep"
                    + (" (truncated)" if truncated else ""))
-        filled = [(folder or "root", files)] if files else []
-        filled += [(row["id"], row["file_count"]) for _, row in shown if row["file_count"]]
+        filled = [(folder or "root", directly)] if directly else []
+        filled += [(row["id"], row["directly"]) for _, row in shown if row["directly"]]
         if filled:
             options.append(
-                "Folders with documents: "
+                "Folders with documents directly in them: "
                 + ", ".join(f"{name} ({count} file{'' if count == 1 else 's'})"
                             for name, count in filled[:10])
                 + " — browse each with browse_documents(path=…) before concluding a "
@@ -1701,10 +1719,11 @@ _BY_WORDS = (
 _LOCAL_DESCRIPTIONS: dict[str, str] = {
     "search_documents": (
         "Find which documents likely answer each question, best match first, by the "
-        "words of their file names and pages. Free. "
+        "words of their file names, descriptions and pages. Free. "
         f"{_BY_WORDS.format('documents')} Each document "
         "comes with its page count, its metadata, what it is about and its "
-        "`matching_pages`, best first (none when only its name matched): read them with "
+        "`matching_pages`, best first (none when only its name or description "
+        "matched): read them with "
         "`get_page_content()`, or search further inside the document with "
         "`search_pages()`. `more_documents` lists the next best: read them only when "
         "the first did not answer. When a folder narrows the "
@@ -2280,7 +2299,7 @@ def library_block(client) -> str:
     of a local library, as text for an agent's prompt."""
     from .local_api import _fields
     documents = _all_documents(client, folder_id="root", recursive=True)
-    folders = client.list_folders()["folders"]
+    folders = _folders(client)
     collections = client.list_collections()["collections"]
     lines = [f"The library holds {len(documents)} document(s)"
              + (" outside its collections." if collections else ".")]
@@ -2291,7 +2310,7 @@ def library_block(client) -> str:
         if len(rows) > _CONTEXT_ROWS:
             lines.append(f"- and {len(rows) - _CONTEXT_ROWS} more")
 
-    section("Its folders, each with how many documents are directly in it:",
+    section("Its folders, each with how many documents are in it and under it:",
             [f"- {row['id']} ({row['file_count']})" for row in folders])
     section("Its collections, each with how many documents it has:",
             [f"- {row['name']} ({row['document_count']})"
@@ -2302,9 +2321,9 @@ def library_block(client) -> str:
         known = [json.dumps(row["value"], ensure_ascii=False)
                  for row in field.get("values", ())
                  if len(row["value"]) <= _VALUE_CHARACTERS]
+        kind = f"list of {field['items']['type']}" if "items" in field else field["type"]
         rows.append(
-            f"- {json.dumps(key, ensure_ascii=False)} ({field['type']}, in "
-            f"{field['documents']})"
+            f"- {json.dumps(key, ensure_ascii=False)} ({kind}, in {field['documents']})"
             + (f": {field['min']} to {field['max']}" if "min" in field else
                f": {', '.join(known[:5])}{', …' if len(known) > 5 else ''}" if known
                else ""))

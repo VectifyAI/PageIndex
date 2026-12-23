@@ -304,7 +304,7 @@ def test_a_collection_keeps_a_metadata_key_to_one_type(client, submit):
 
 def test_documents_by_metadata(client, submit):
     client.create_folder("Old")
-    submit("a.pdf", metadata={"year": 2024, "by": "Li", "open": True, "tags": ["x"]})
+    submit("a.pdf", metadata={"year": 2024, "by": "Li", "open": True, "tags": ["x", "y"]})
     submit("b.pdf", folder_id="Old", metadata={"year": 2019, "by": "Ada"})
     submit("c.pdf")
     papers = client.create_collection("Papers")["collection"]["id"]
@@ -321,14 +321,19 @@ def test_documents_by_metadata(client, submit):
             ({"year": {"$gte": "2019"}}, ""),  # a text is no year
             ({"by": {"$in": ["Li", "Ada"]}}, "ab"),
             ({"year": {"$ne": 2024}}, "bc"),  # one without the key too
-            ({"open": True}, "a"), ({"open": 1}, ""), ({"tags": "x"}, ""),
+            ({"open": True}, "a"), ({"open": 1}, ""),
+            ({"year": {"$gte": 2019, "$lt": 2024}}, "b"),
+            ({"year": {"$gte": 2019, "$ne": 2019}}, "ad"),
+            # A list meets a condition when one of its items does.
+            ({"tags": "x"}, "a"), ({"tags": "z"}, ""), ({"tags": {"$in": ["z", "y"]}}, "a"),
+            ({"tags": {"$ne": "x"}}, "bcd"), ({"tags": {"$gt": "x"}}, "a"),
             ({"$or": [{"by": "Ada"}, {"open": True}]}, "ab"),
             ({"$and": [{"year": {"$gte": 2019}}, {"year": {"$lt": 2024}}]}, "b")):
         assert found(filter) == names, filter
     assert found({"year": 2024}, collection_id=papers) == "d"
     assert found({"year": {"$gte": 2000}}, folder_id="root", recursive=True) == "ab"
     for wrong in ([], {"$or": []}, {"$gte": 3}, {"year": None}, {"year": {}},
-                  {"year": {"$gte": 1, "$lt": 9}}, {"year": {"$in": []}},
+                  {"year": {"$gte": 1, "$near": 9}}, {"year": {"$in": []}},
                   {"year": {"$gte": True}}, {"year": {"$near": 3}},
                   {"$or": [{"year": 2024}, {"year": {"$near": 3}}]}):
         with pytest.raises(PageIndexAPIError) as raised:
@@ -338,7 +343,7 @@ def test_documents_by_metadata(client, submit):
 
 def test_the_tools_pick_documents_by_metadata(client, submit):
     client.create_folder("Old")
-    submit("b.pdf", metadata={"company": "3M", "year": 2024, "tags": ["x"]})
+    submit("b.pdf", metadata={"company": "3M", "year": 2024, "tags": ["x", "y", "x"]})
     submit("A.pdf", [TEXT, CHART, TEXT], metadata={"company": "3M", "year": "2021"})
     submit("c.pdf", folder_id="Old", metadata={"company": "Apple", "year": 2019})
     submit("d.pdf", metadata={"note": "n" * 200})
@@ -346,7 +351,10 @@ def test_the_tools_pick_documents_by_metadata(client, submit):
     submit("e.pdf", collection_id=papers, metadata={"topic": "rice"})
 
     schema = _run(client, "get_metadata_schema")
-    assert schema["documents"] == 4 and "tags" not in schema["fields"]
+    assert schema["documents"] == 4
+    assert schema["fields"]["tags"] == {
+        "type": "array", "items": {"type": "string"}, "documents": 1,
+        "values": [{"value": "x", "documents": 1}, {"value": "y", "documents": 1}]}
     assert schema["fields"]["year"] == {"type": "number", "documents": 2,
                                         "min": 2019, "max": 2024}
     assert schema["fields"]["company"]["values"][0] == {"value": "3M", "documents": 2}
@@ -356,7 +364,11 @@ def test_the_tools_pick_documents_by_metadata(client, submit):
     def listed(**arguments):
         return _paths(_run(client, "browse_documents", **arguments))
     assert listed(filter='{"company": "3M"}') == ["A.pdf", "b.pdf"]
-    assert listed(filter={"company": "3M"}, limit=1, offset=1) == ["b.pdf"]
+    page = _run(client, "browse_documents", filter={"company": "3M"}, limit=1, offset=1)
+    assert (_paths(page), page["total"]) == (["b.pdf"], 2)
+    assert page["documents"][0]["metadata"]["tags"] == ["x", "y", "x"]
+    assert _run(client, "browse_documents", recursive=True, order_by="year",
+                limit=1)["total"] == 4
     assert listed(filter='{"year": {"$gte": 2000}}', recursive=True) == ["Old/c.pdf", "b.pdf"]
     assert _run(client, "browse_documents", collection="Papers",
                 filter='{"topic": "rice"}')["documents"][0]["name"] == "e.pdf"
@@ -374,7 +386,7 @@ def test_the_tools_pick_documents_by_metadata(client, submit):
     assert listed(order_by="-page_count", limit=1) == ["A.pdf"]
     assert listed(recursive=True, order_by="created_at", limit=1, offset=1) == ["A.pdf"]
     for wrong in ({"filter": "year > 2020"}, {"filter": '{"year": {"$near": 1}}'},
-                  {"order_by": "price"}):
+                  {"order_by": "price"}, {"order_by": "tags"}):
         refused = _run(client, "browse_documents", **wrong)
         assert refused["errorCode"] == "INVALID_INPUT", wrong
 
@@ -382,18 +394,23 @@ def test_the_tools_pick_documents_by_metadata(client, submit):
 def test_library_context(client, submit):
     assert client.library_context() == "The library holds 0 document(s)."
     client.create_folder("Research")
-    submit("a.pdf", folder_id="Research", metadata={"company": "3M", "year": 2024})
-    submit("b.pdf", metadata={"company": "Apple", "year": 2019, "draft": True})
+    client.create_folder("2024", parent_folder_id="Research")
+    submit("a.pdf", folder_id="Research/2024",
+           metadata={"company": "3M", "year": 2024})
+    submit("b.pdf", metadata={"company": "Apple", "year": 2019, "tags": ["x"],
+                              "draft": True})
     client.create_collection("Papers", "On rice")
     assert client.library_context() == """\
 The library holds 2 document(s) outside its collections.
-Its folders, each with how many documents are directly in it:
+Its folders, each with how many documents are in it and under it:
 - Research (1)
+- Research/2024 (1)
 Its collections, each with how many documents it has:
 - Papers (0): On rice
 The metadata of the documents in its folders, for `filter` and `order_by`:
 - "company" (string, in 2): "3M", "Apple"
 - "year" (number, in 2): 2019 to 2024
+- "tags" (list of string, in 1): "x"
 - "draft" (boolean, in 1)"""
 
 
@@ -487,8 +504,10 @@ def test_get_folder_structure(client, submit):
     assert whole["tree"]["children"] == [
         {"name": "Legal", "path": "Legal", "file_count": 0, "children_count": 0,
          "children": []},
-        {"name": "Research", "path": "Research", "file_count": 0, "children_count": 1,
+        {"name": "Research", "path": "Research", "file_count": 1, "children_count": 1,
          "children": [year]}]
+    assert whole["tree"]["file_count"] == 1
+    assert "directly in them: Research/2024 (1 file)" in whole["next_steps"]["options"][0]
     assert _run(client, "get_folder_structure", path="Research/2024")["tree"] == year
     top = _run(client, "get_folder_structure", depth=1, include_counts=False)
     assert top["truncated"] and top["tree"]["children"] == [
@@ -522,7 +541,7 @@ def test_browse_documents(client, submit):
     top = _run(client, "browse_documents")
     assert _paths(top) == ["top.pdf"]
     assert top["folders"] == [{"name": "Research", "path": "Research",
-                               "children_count": 1, "file_count": 0}]
+                               "children_count": 1, "file_count": 1}]
     inner = _run(client, "browse_documents", path="/Research/2024/")
     assert _paths(inner) == ["Research/2024/deep.pdf"] and inner["folders"] == []
     everything = _run(client, "browse_documents", recursive=True)
@@ -600,6 +619,15 @@ def test_search_documents_leaves_out_those_that_match_far_less(client, submit):
     assert any("top_k" in option for option in found["next_steps"]["options"])
     every = _run(client, "search_documents", top_k=5, **question)
     assert _paths(every["results"][0]) == ["orchard.pdf", "visitors.pdf"]
+
+
+def test_search_documents_by_their_descriptions(client, submit, monkeypatch):
+    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (
+        json.loads(json.dumps(TREE)), "A handbook of photosynthesis."))
+    submit("scan.pdf")
+    found, = _run(client, "search_documents", questions=["photosynthesis"])["results"]
+    document, = found["documents"]
+    assert (document["name"], document["matching_pages"]) == ("scan.pdf", [])
 
 
 def test_a_pdfs_own_title_does_not_name_it(client, tmp_path):
