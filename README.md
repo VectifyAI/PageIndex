@@ -92,10 +92,7 @@ from pageindex import PageIndexClient
 
 os.environ["OPENAI_API_KEY"] = "your-openai-key"
 
-client = PageIndexClient(
-    index="gpt-6-luna",                 # model to build the tree index
-    chat="gpt-6.2-sol",                 # model to search the tree
-)
+client = PageIndexClient(chat="gpt-6.2-sol")  # model to search the tree
 doc_id = client.submit_document("report.pdf")["doc_id"]
 
 answer = client.chat("What was the 2023 operating margin?", doc_id=doc_id)
@@ -104,10 +101,10 @@ print(answer)
 
 ### Model Recommendations
 
-- **`index=`: a basic model is sufficient.** The tree structure itself is extracted from the document layout without an LLM; the index model only summarizes and refines it, which a basic model does well.
 - **`chat=`: use the best model you can afford.** The chat model searches the tree to retrieve information. See [Query cost and accuracy](#query-cost-and-accuracy).
+- **`index=` is optional.** The tree structure is extracted from the document layout without an LLM. Name a model, e.g., `index="gpt-6-luna"`, and it also summarizes and refines the tree, which a basic model does well.
 
-**Have a Claude subscription?** PageIndex can use your subscription to call Claude models through Claude Code: usage is covered by your plan, no API key needed. Install with `pip install -U "pageindex[claude]"`, then prefix model names with `claude-code/`, e.g., `index="claude-code/haiku"`, `chat="claude-code/opus"`.
+**Have a Claude subscription?** PageIndex can use your subscription to call Claude models through Claude Code: usage is covered by your plan, no API key needed. Install with `pip install -U "pageindex[claude]"`, then prefix the model name with `claude-code/`, e.g., `chat="claude-code/opus"`.
 
 # PageIndex Cloud
 
@@ -196,10 +193,7 @@ from pageindex import PageIndexClient
 
 os.environ["OPENAI_API_KEY"] = "your-openai-key"
 
-client = PageIndexClient(
-    index="gpt-6-luna",                 # model to build the tree index
-    chat="gpt-6.2-sol",                 # model to search the tree
-)
+client = PageIndexClient(chat="gpt-6.2-sol")  # model to search the tree
 ```
 
 </details>
@@ -208,19 +202,19 @@ client = PageIndexClient(
 <summary>Models and API keys:</summary>
 <br>
 
-- **`index=`: a basic model is sufficient.** The tree structure itself is extracted from the document layout without an LLM; the index model only summarizes and refines it, which a basic model does well.
 - **`chat=`: use the best model you can afford.** The chat model searches the tree to retrieve information. See [Query cost and accuracy](#query-cost-and-accuracy).
+- **`index=` is optional.** The tree structure is extracted from the document layout without an LLM. Name a model, e.g., `index="gpt-6-luna"`, and it also summarizes and refines the tree, which a basic model does well.
 
 Model names follow [LiteLLM's naming](https://docs.litellm.ai/docs/providers). The two models can come from different providers; set the API key of each provider you use:
 
-| Provider | `index=` | `chat=` | API key |
+| Provider | `chat=` | `index=` (optional) | API key |
 |---|---|---|---|
-| OpenAI | `gpt-6-luna` | `gpt-6.2-sol` | `OPENAI_API_KEY` |
-| Anthropic | `anthropic/claude-haiku-5-5` | `anthropic/claude-opus-5-5` | `ANTHROPIC_API_KEY` |
-| OpenRouter | `openrouter/anthropic/claude-haiku-5-5` | `openrouter/anthropic/claude-opus-5-5` | `OPENROUTER_API_KEY` |
-| Claude subscription | `claude-code/haiku` | `claude-code/opus` | none; install `pageindex[claude]` |
+| OpenAI | `gpt-6.2-sol` | `gpt-6-luna` | `OPENAI_API_KEY` |
+| Anthropic | `anthropic/claude-opus-5-5` | `anthropic/claude-haiku-5-5` | `ANTHROPIC_API_KEY` |
+| OpenRouter | `openrouter/anthropic/claude-opus-5-5` | `openrouter/anthropic/claude-haiku-5-5` | `OPENROUTER_API_KEY` |
+| Claude subscription | `claude-code/opus` | `claude-code/haiku` | none; install `pageindex[claude]` |
 
-Leave out `index=`, and indexing uses `gpt-6-luna`, which needs `OPENAI_API_KEY`. For other providers, see the [LiteLLM provider list](https://docs.litellm.ai/docs/providers).
+For other providers, see the [LiteLLM provider list](https://docs.litellm.ai/docs/providers).
 
 Indexed documents are kept in `./.pageindex`. To keep them elsewhere, name a folder: `storage="./my-index"`.
 
@@ -232,7 +226,7 @@ Indexed documents are kept in `./.pageindex`. To keep them elsewhere, name a fol
 doc_id = client.submit_document("report.pdf")["doc_id"]
 ```
 
-`submit_document` builds the tree on your machine: the structure comes from the PDF's own layout, without an LLM, and the index model only writes node summaries and refines the tree.
+`submit_document` builds the tree on your machine: the structure comes from the PDF's own layout, without an LLM. If you named an index model, it then writes node summaries and refines the tree.
 
 Local mode works with text-based PDFs. For scanned files and image understanding, use [PageIndex Cloud](#pageindex-cloud).
 
@@ -250,7 +244,7 @@ docs = client.list_documents()                  # every indexed document
 
 To remove a document, call `client.delete_document(doc_id)`.
 
-A PageIndex tree looks like a table of contents optimized for LLMs and agents:
+A PageIndex tree looks like a table of contents optimized for LLMs and agents. With an index model, each node has a summary too:
 
 ```jsonc
 {

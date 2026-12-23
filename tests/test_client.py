@@ -101,7 +101,8 @@ def test_model_resolution_covers_every_generation(tmp_path):
     umbrella and mixed forms."""
     from pageindex.utils import DEFAULT_CHAT_MODEL, DEFAULT_INDEX_MODEL
     cases = [
-        ({}, DEFAULT_INDEX_MODEL, DEFAULT_INDEX_MODEL, DEFAULT_CHAT_MODEL),
+        ({}, DEFAULT_INDEX_MODEL, None, DEFAULT_CHAT_MODEL),
+        ({"chat_model": "c"}, DEFAULT_INDEX_MODEL, None, "c"),
         ({"model": "m"}, "m", "m", "m"),
         ({"model": "m", "retrieve_model": "r"}, "m", "m", "r"),
         ({"model": "m", "summary_model": "s", "retrieve_model": "r"},
@@ -712,10 +713,11 @@ def test_get_tree_keeps_each_index_self_consistent(local_client, tmp_path,
     assert "Alpha body" in root["text"] and "Beta body" not in root["text"]
 
 
-def test_flash_description_reads_only_the_top_level(local_client, tmp_path, monkeypatch):
+def test_flash_description_reads_only_the_top_level(tmp_path, monkeypatch):
     """A parent's summary already covers its subtree, so the description
     prompt carries the top level alone."""
     from conftest import build_pdf
+    local_client = PageIndexClient(storage_path=str(tmp_path / "store"), index_model="m")
     pdf = tmp_path / "report.pdf"
     pdf.write_bytes(build_pdf(["Alpha body", "Beta body"]))
     structure = [{"title": "Report", "start_index": 1, "end_index": 2,
@@ -732,12 +734,43 @@ def test_flash_description_reads_only_the_top_level(local_client, tmp_path, monk
     assert "report summary" in prompts[0] and "alpha summary" not in prompts[0]
 
 
-def test_local_submit_reports_the_indexing_token_usage(local_client, tmp_path, monkeypatch):
+@pytest.mark.parametrize("settings, uses_model", [
+    ({}, False), ({"chat_model": "c"}, False), ({"use_embedded_toc": False}, False),
+    ({"optimize": "merge"}, False),
+    ({"index_model": "m"}, True), ({"model": "m"}, True), ({"summary_model": "m"}, True),
+    ({"optimize": "full"}, True), ({"summary_max_words": 80}, True),
+    ({"summary_concurrency": 4}, True), ({"summary_reasoning_effort": "low"}, True),
+    ({"index_backend": {"api_key": "k"}}, True)])
+def test_flash_indexing_calls_a_model_only_when_one_is_named_or_set_up(
+        tmp_path, monkeypatch, settings, uses_model):
+    from conftest import build_pdf
+    pdf = tmp_path / "long.pdf"
+    pdf.write_bytes(build_pdf([[(72, 740 - 14 * i, 10, f"{fruit} line {i} " * 6) for i in range(45)]
+                               for fruit in ("apples", "bananas")]))
+    called = []
+
+    async def summarize(model, prompt, **kw):
+        called.append(model)
+        return '{"summary": "s", "subsections": []}'
+    monkeypatch.setattr(pageindex.utils, "llm_acompletion", summarize)
+    monkeypatch.setattr(pageindex.utils, "llm_completion",
+                        lambda model, prompt, **kw: called.append(model) or "d")
+    client = PageIndexClient(storage_path=str(tmp_path / "store"), **settings)
+    doc_id = client.submit_document(str(pdf))["doc_id"]
+    tree = client.get_document_structure(doc_id)
+    assert tree and bool(called) == uses_model
+    assert all(("summary" in node) == uses_model for node in tree)
+    assert client.get_document(doc_id)["description"] == ("d" if uses_model else None)
+
+
+def test_local_submit_reports_the_indexing_token_usage(tmp_path, monkeypatch):
     """Every model call of one submit, async summaries and the sync
     description alike, is summed into its own result's usage."""
     import litellm
     from types import SimpleNamespace
     from conftest import build_pdf
+    local_client = PageIndexClient(storage_path=str(tmp_path / "store"),
+                                   index_model="gpt-6-luna")
     pdf = tmp_path / "long.pdf"
     pdf.write_bytes(build_pdf([[(72, 740 - 14 * i, 10, f"{fruit} line {i} " * 6) for i in range(45)]
                                for fruit in ("apples", "bananas")]))
@@ -934,7 +967,8 @@ def test_submit_name_exhaustion_rejects_before_indexing(
         local_client.submit_document(sample_pdf, mode="standard")
 
 
-def test_submit_flash(local_client, sample_pdf, monkeypatch):
+def test_submit_flash(tmp_path, sample_pdf, monkeypatch):
+    local_client = PageIndexClient(storage_path=str(tmp_path / "store"), index_model="m")
     calls = {}
     def fake_flash(pdf, summary=True, summary_model=None, **kwargs):
         calls["summary"] = summary
@@ -6707,7 +6741,8 @@ def test_flash_knobs_reach_the_local_indexer(tmp_path, sample_pdf, monkeypatch):
     assert run(index={"summary_concurrency": 8, "summary_max_words": 80,
                       "use_embedded_toc": False, "optimize": "off",
                       "summary_reasoning_effort": "low"}) == (8, 80, False, False, "low")
-    assert run() == (None, None, True, "full", None)
+    assert run(index="m") == (None, None, True, "full", None)
+    assert run() == (None, None, True, False, None)
     for kwargs, msg in (({"index": {"use_embedded_toc": "no"}},
                          r'index\["use_embedded_toc"\] must be a bool'),
                         ({"optimize": "sometimes"},

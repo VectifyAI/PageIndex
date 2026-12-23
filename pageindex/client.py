@@ -179,6 +179,16 @@ def _yaml_names_chat(loader) -> bool:
                for key in ("chat_model", "retrieve_model", "model"))
 
 
+def _uses_index_model(loader, index_conf: dict, overrides: dict) -> bool:
+    # Named in code or in config.yaml, or implied by a setting only a model has.
+    return (any(overrides.get(key) or loader._default_dict.get(key)
+                for key in ("index_model", "summary_model", "model"))
+            or index_conf.get("optimize") == "full"
+            or any(key in index_conf for key in
+                   ("index_backend", "summary_max_words", "summary_concurrency",
+                    "summary_reasoning_effort")))
+
+
 def _needs_model(surface: str) -> PageIndexAPIError:
     # The stock chat_model default is not the user's choice: never send
     # it on an Anthropic-native surface as if it were one.
@@ -465,8 +475,13 @@ class PageIndexClient:
             the ``PAGEINDEX_API_KEY`` environment variable. Always
             optional: the arguments themselves already carry the mode.
         index_model (str, optional): Local mode only — LLM used to index
-            documents (structure and summaries). Defaults to the SDK
-            default (fast and cheap). ``claude-code/<model>`` (e.g.
+            documents: it writes node summaries and a description, and
+            splits large nodes. With none named, flash indexing calls no
+            model. A setting only an index model has (``index_backend``,
+            ``summary_max_words``, ``summary_concurrency``,
+            ``summary_reasoning_effort``, ``optimize="full"``) and
+            ``mode="standard"`` then use the SDK default (fast and
+            cheap). ``claude-code/<model>`` (e.g.
             ``claude-code/haiku``) indexes on your own Claude subscription
             through Claude Code, flash mode only, with backend settings
             not applying (``pip install 'pageindex[claude]'``; for your
@@ -557,7 +572,8 @@ class PageIndexClient:
             trustworthy. Defaults to True.
         optimize (str, optional): Local mode only — the flash tree
             refinement pass: ``"full"`` (merge + model expand, the
-            default), ``"merge"`` (deterministic merge only) or ``"off"``.
+            default with an index model), ``"merge"`` (deterministic merge
+            only) or ``"off"`` (the default without one).
         retrieve_model (str, optional): Legacy name for ``chat_model`` —
             same meaning everywhere, cloud clients included.
         storage_path (str or os.PathLike, optional): Local mode only —
@@ -844,7 +860,9 @@ class PageIndexClient:
             opt = loader.load(overrides or None)
             self.model = opt.model
             self.index_model = opt.index_model
-            self.summary_model = opt.summary_model
+            self.summary_model = (
+                opt.summary_model
+                if _uses_index_model(loader, index_conf, overrides) else None)
             self._chat_model = opt.chat_model
             self._chat_model_stock = (not (overrides.get("chat_model")
                                            or overrides.get("retrieve_model")
@@ -861,7 +879,8 @@ class PageIndexClient:
                 summary_max_words=index_conf.get("summary_max_words"),
                 summary_concurrency=index_conf.get("summary_concurrency"),
                 use_embedded_toc=index_conf.get("use_embedded_toc", True),
-                optimize=index_conf.get("optimize", "full"),
+                optimize=index_conf.get(
+                    "optimize", "full" if self.summary_model else "off"),
                 summary_reasoning_effort=index_conf.get("summary_reasoning_effort"),
             )
             # LiteLLM's multi-second import would otherwise land on the
@@ -956,11 +975,11 @@ class PageIndexClient:
 
         Local: indexes the document in this call and stores it under
         ``storage_path``. Defaults to Flash indexing: layout-based extraction,
+        with no model. With an index model on the client, the tree is also
         refined for retrieval (a deterministic merge, then an LLM expansion
-        pass); node summaries, the expansion pass, and the document
-        description use ``summary_model``. Pass ``mode="standard"`` for a
-        full LLM-built tree (slower). ``beta_headers`` and ``folder_id`` are
-        cloud-only.
+        pass) and gets node summaries and a document description. Pass
+        ``mode="standard"`` for a full LLM-built tree (slower).
+        ``beta_headers`` and ``folder_id`` are cloud-only.
 
         Args:
             file_path (str): Path to the PDF file.
