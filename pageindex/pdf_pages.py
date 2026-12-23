@@ -3,11 +3,15 @@ from __future__ import annotations
 
 import ctypes
 import io
+import os
 import threading
 from contextlib import closing
 
 #: PDFium is not thread-safe, not even across documents: hold this in any call to it.
 PDFIUM_LOCK = threading.RLock()
+if hasattr(os, "register_at_fork"):
+    # a forked child lacks the thread that would release it
+    os.register_at_fork(after_in_child=PDFIUM_LOCK._at_fork_reinit)
 
 # PageDB's rules for a page better seen than read, near enough: little text, or
 # photos or drawings over more than this share of the page. A drawing's is above
