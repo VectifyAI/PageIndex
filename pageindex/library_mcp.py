@@ -22,9 +22,11 @@ class _Reader(PageIndexLocalClient):
 def definitions() -> "list[dict[str, Any]]":
     """The tools as `tools/list` gives them, for a program that lists them itself:
     the desktop app does, without starting a server."""
+    from .integrations.claude_agent_sdk import MAX_RESULT_CHARS
     annotations: "dict[str, Any]" = {}
     return [{"name": name, "description": description, "inputSchema": schema,
-             "annotations": annotations[name]}
+             "annotations": annotations[name],
+             "_meta": {"anthropic/maxResultSizeChars": MAX_RESULT_CHARS}}
             for name, description, schema, _ in _tool_specs(None, annotations=annotations)]
 
 
