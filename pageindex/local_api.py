@@ -733,16 +733,18 @@ def _in_folder(folder_id: str | None, folder: str, recursive: bool) -> bool:
 
 
 def _fields(documents: list[dict]) -> dict[str, dict]:
-    """The metadata fields of a collection's documents, each with its type, how many
-    documents have it and its values: a number's least and greatest, a string's 20
-    commonest."""
-    values: dict[str, list] = {}
+    """The metadata fields of documents, each with its type, how many documents have it
+    and its values: a number's least and greatest, a string's 20 commonest. In a
+    collection a field has one type; elsewhere this is the commonest."""
+    values: dict[str, dict[str, list]] = {}
     for meta in documents:
         for key, value in (meta.get("metadata") or {}).items():
-            values.setdefault(key, []).append(value)
+            if kind := _type(value):
+                values.setdefault(key, {}).setdefault(kind, []).append(value)
     fields = {}
-    for key, found in values.items():
-        fields[key] = field = {"type": _type(found[0]), "documents": len(found)}
+    for key, kinds in values.items():
+        kind, found = max(kinds.items(), key=lambda item: len(item[1]))
+        fields[key] = field = {"type": kind, "documents": len(found)}
         if field["type"] == "number":
             field.update(min=min(found), max=max(found))
         elif field["type"] == "string":
@@ -772,7 +774,7 @@ def _filter(wanted) -> Callable[[dict], bool]:
     cloud, one with a mistake in it raises ValueError, and $ne holds for a document
     without the key."""
     if not isinstance(wanted, dict) or not wanted:
-        raise ValueError("a metadata filter is a dict that is not empty")
+        raise ValueError("a metadata filter is a dict (a JSON object), not empty")
     tests: list[Callable[[dict], bool]] = []
     for key, condition in wanted.items():
         if key in ("$and", "$or"):

@@ -96,11 +96,12 @@ def test_tool_surface_and_docstrings(client):
 
 def test_local_schema_structure_matches_contract():
     """The local surface is the contract minus the documented cloud-only
-    params; the surviving params' names, types, defaults and bounds stay
+    params, and with a metadata filter and order of its own; the surviving params' names, types, defaults and bounds stay
     byte-identical. Only descriptions change, and required: a search needs its
     questions, without the cloud's deprecated query in their place."""
     import copy
-    from pageindex.agent_tools import _LOCAL_HIDDEN_PARAMS, _local_schema
+    from pageindex.agent_tools import (_LOCAL_HIDDEN_PARAMS, _LOCAL_PARAMS,
+                                       _local_schema)
 
     def stripped(schema, drop=()):
         schema = copy.deepcopy(schema)
@@ -117,7 +118,8 @@ def test_local_schema_structure_matches_contract():
         assert not (set(hidden) & set(contract["schema"].get("required", []))), name
         assert set(contract["schema"].get("required", [])) <= set(
             local.get("required", [])) <= set(local["properties"]), name
-        assert stripped(local) == stripped(contract["schema"], drop=hidden), name
+        assert stripped(local, drop=_LOCAL_PARAMS.get(name, ())) == stripped(
+            contract["schema"], drop=hidden), name
 
 
 def test_local_guidance_references_only_local_tools(client):
@@ -565,13 +567,19 @@ def test_tools_never_raise(client, store_path, monkeypatch):
     assert "boom" in payload["error"]
 
 
-def test_unknown_argument_is_passed_over(client, store_path):
-    """As on the cloud; but a path beside a collection, which has none, is
-    refused."""
+def test_unknown_argument_is_refused(client, store_path):
+    """Passed over, an argument that was to narrow the answer would widen it."""
     seed_doc(store_path, "pi-a", "report.pdf")
-    payload, is_error = run(client, "get_document", path="report.pdf",
-                            bogus=True)
-    assert not is_error and payload["name"] == "report.pdf"
+    for name, arguments, wrong in (
+            ("browse_documents", {"metadata_filter": '{"year": 2024}'}, "metadata_filter"),
+            ("get_document", {"path": "report.pdf", "bogus": True}, "bogus"),
+            ("get_document", {"doc_name": "report.pdf"}, "doc_name without collection"),
+            ("get_folder_structure", {"collection": "papers"}, "collection")):
+        payload, is_error = run(client, name, **arguments)
+        assert is_error and payload["errorCode"] == "INVALID_INPUT"
+        assert payload["error"] == f"{name}() does not take {wrong}"
+    payload, is_error = run(client, "browse_documents", folder_id="root", sort="time")
+    assert not is_error  # what the cloud's tools still take
     scoped, is_error = run(client, "get_page_content", path="report.pdf",
                            pages="1", collection="papers")
     assert is_error and "name the document by `doc_name`" in scoped["error"]

@@ -3652,6 +3652,11 @@ def test_get_collection(served):
     assert raised.value.status_code == 404
 
 
+def test_library_context_is_local_only(served):
+    with pytest.raises(PageIndexAPIError, match="local-only"):
+        served[0].library_context()
+
+
 def test_page_image_url_is_cloud_only(local_client):
     with pytest.raises(PageIndexAPIError, match="cloud-only"):
         local_client.page_image_url("d", 1)
