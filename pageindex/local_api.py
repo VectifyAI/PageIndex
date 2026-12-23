@@ -461,6 +461,16 @@ class LocalAPI:
         first, as (doc_id, page, score)."""
         return self._store.search(questions, doc_ids)
 
+    def search_names(self, questions: list[str], doc_ids: list[str]) -> list:
+        """Per question, those of these documents whose file names have its words,
+        as {doc_id: score}."""
+        return self._store.search_names(questions, doc_ids)
+
+    def beginning(self, doc_id: str) -> str:
+        """The first page's text on one line, "" when it has none."""
+        pages = self._store.get_pages(doc_id) or [{}]
+        return " ".join((pages[0].get("markdown") or "").split())
+
     def passages(self, doc_id: str, question: str, pages: list[int]) -> dict[int, str]:
         """Where each of these pages has the question's words, by page number."""
         return passages(question, {

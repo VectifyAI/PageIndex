@@ -271,7 +271,7 @@ client.chat("What do these papers agree on?", folder_id=folder)
 claude mcp add pageindex-local -- pageindex mcp --storage-path "$PWD/.pageindex"
 ```
 
-An MCP client may start the server in another folder, so give the full path. The tools list and search the documents, and read their outlines, page text and page pictures. Search is by words, not meaning. A document indexed before its PDF was kept has no page pictures until you submit it again.
+An MCP client may start the server in another folder, so give the full path. The tools list and search the documents, and read their outlines, page text and page pictures. Search is by the words of file names and pages, not meaning. A document indexed before its PDF was kept has no page pictures until you submit it again.
 
 A PageIndex tree looks like a table of contents optimized for LLMs and agents:
 

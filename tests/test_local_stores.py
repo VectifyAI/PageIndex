@@ -2,9 +2,11 @@
 import base64
 import json
 import sys
+from io import BytesIO
 from pathlib import Path
 
 import pytest
+from PyPDF2 import PdfWriter
 
 from conftest import build_pdf
 from pageindex import PageIndexAPIError, PageIndexClient, agent_tools, pagedb_store
@@ -245,6 +247,17 @@ def test_browse_documents(client, submit):
     assert wrong["errorCode"] == "NOT_FOUND" and "Research/2024/deep.pdf" in wrong["error"]
 
 
+def test_a_document_without_a_description_is_listed_with_its_beginning(client, submit,
+                                                                       monkeypatch):
+    submit("described.pdf")
+    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (TREE, None))
+    submit("plain.pdf")
+    plain, described = _run(client, "browse_documents")["documents"]
+    assert plain["preview"].startswith("Line 0: the harvest costs of apples. Line 1")
+    assert len(plain["preview"]) == 300
+    assert "preview" not in described
+
+
 def test_a_chat_held_to_some_documents_sees_only_those(client, submit):
     client.create_folder("Research")
     mine = submit("mine.pdf", folder_id="Research")
@@ -278,6 +291,26 @@ def test_search_documents(client, submit):
                             ({"questions": list("abcdefghijklmnopqrstuvwxyz")}, "INVALID_INPUT"),
                             ({}, "INVALID_INPUT")):
         assert _run(client, "search_documents", **arguments)["errorCode"] == code
+
+
+def test_search_documents_by_their_names(client, submit):
+    submit("Tencent_2024 report.pdf")
+    submit("notes.pdf")
+    found = _run(client, "search_documents", questions=["Tencent 2024", "costs at Tencent"])
+    named, both = found["results"]
+    assert _paths(named) == ["Tencent_2024 report.pdf"]
+    assert named["documents"][0]["matching_pages"] == []
+    assert _paths(both) == ["Tencent_2024 report.pdf", "notes.pdf"]
+
+
+def test_a_pdfs_own_title_does_not_name_it(client, tmp_path):
+    writer = PdfWriter()
+    writer.append(BytesIO(build_pdf([TEXT, CHART])))
+    writer.add_metadata({"/Title": "Zebra"})
+    writer.write(tmp_path / "report.pdf")
+    client.submit_document(str(tmp_path / "report.pdf"))
+    found = _run(client, "search_documents", questions=["zebra"])
+    assert found["results"][0]["documents"] == []
 
 
 def test_search_pages(client, submit):
