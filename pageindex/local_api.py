@@ -317,7 +317,7 @@ class LocalAPI:
         from .flash.api import flash_rejection_reason
         from .utils import (create_clean_structure_for_description,
                             generate_doc_description, write_node_id)
-        result = page_index_flash(file_path, summary=True,
+        result = page_index_flash(file_path, summary=self._summary_model is not None,
                                   summary_model=self._summary_model,
                                   optimize=False if self._optimize == "off" else self._optimize,
                                   optimize_model=self._summary_model,
@@ -330,6 +330,8 @@ class LocalAPI:
         if reason:
             raise PageIndexAPIError(f"Failed to submit document: {reason}")
         write_node_id(structure)
+        if self._summary_model is None:
+            return structure, None
         description = generate_doc_description(
             create_clean_structure_for_description(structure, top_level_only=True),
             model=self._summary_model,
