@@ -2,18 +2,21 @@
 import base64
 import json
 import sys
+import threading
 from io import BytesIO
 from pathlib import Path
 
 import pytest
 from PyPDF2 import PdfWriter
 
-from conftest import build_pdf
+from conftest import build_pdf, exit_code_in_forked_child
 from pageindex import PageIndexAPIError, PageIndexClient, agent_tools, pagedb_store
 from pageindex.agent_tools import _tool_specs, call_tool
+from pageindex.flash import page_index_flash
 from pageindex.local_api import LocalAPI
 from pageindex.local_search import passages, search
 from pageindex.local_store import DocStore
+from pageindex.pdf_pages import PDFIUM_LOCK, draw
 
 TEXT = [(40, 740 - 14 * line, 10, f"Line {line}: the harvest costs of apples.")
         for line in range(40)]
@@ -320,6 +323,12 @@ def test_a_collection_keeps_a_metadata_key_to_one_type(client, submit):
             assert raised.value.status_code == 400
     assert client.update_document(first, metadata={"year": None, "open": False})[
         "metadata"] == {"by": "Li", "open": False}
+    # A key that only this document has.
+    client.update_document(first, metadata={"part": "7"})
+    with pytest.raises(PageIndexAPIError, match="expected string, got int"):
+        client.update_document(first, metadata={"part": 7})
+    client.update_document(first, metadata={"part": None})
+    assert client.update_document(first, metadata={"part": 7})["metadata"]["part"] == 7
 
 
 def test_documents_by_metadata(client, submit):
@@ -855,6 +864,27 @@ def test_page_image(client, submit):
             client.page_image(doc_id, page, box=box)
     with pytest.raises(PageIndexAPIError, match="not found"):
         client.page_image("pi-none", 1)
+
+
+@pytest.mark.parametrize("read", [
+    lambda pdf: draw(pdf, 1, 100),
+    lambda pdf: page_index_flash(pdf, summary=False, optimize=False)], ids=["draw", "index"])
+def test_a_process_forked_while_a_pdf_is_read_reads_pdfs(sample_pdf, read):
+    read(sample_pdf)  # macOS ends a child that is the first to load what PDFium uses
+    held, done = threading.Event(), threading.Event()
+
+    def reading():
+        with PDFIUM_LOCK:
+            held.set()
+            done.wait()
+    thread = threading.Thread(target=reading)
+    thread.start()
+    held.wait()
+    try:
+        assert exit_code_in_forked_child(lambda: read(sample_pdf)) == 0
+    finally:
+        done.set()
+        thread.join()
 
 
 def test_get_page_content_attaches_picture_pages(client, submit, monkeypatch):

@@ -2638,7 +2638,10 @@ class PageIndexClient:
         """
         Set metadata keys on a document: a key set to None is removed, and
         the keys not named stay. The metadata rules of ``submit_document()``
-        apply: a breach raises PageIndexAPIError (HTTP 400).
+        apply: a breach raises PageIndexAPIError (HTTP 400). Local: in a
+        collection, the document's own value counts for a key's type too;
+        when no other document has the key, remove it first to set another
+        type.
 
             client.update_document(doc_id, metadata={"year": 2025, "draft": None})
 
