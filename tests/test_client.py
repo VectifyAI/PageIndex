@@ -306,6 +306,60 @@ def test_index_slot_spellings(tmp_path, monkeypatch):
         PageIndexClient(index="pageindex-cloud")
 
 
+def test_storage_says_where_documents_live(tmp_path, monkeypatch):
+    from pageindex import PageIndexLocalClient
+    monkeypatch.setenv("PAGEINDEX_API_KEY", "pi-env")
+    for cloud in ("cloud", " Cloud ", "pageindex-cloud"):
+        assert PageIndexClient(storage=cloud).api_key == "pi-env"
+    client = PageIndexClient(storage="cloud", api_key="pi-k", chat="openai/m")
+    assert (client.api_key, client.chat_model) == ("pi-k", "openai/m")
+    # It agrees with the other spellings of cloud.
+    assert PageIndexClient(storage="cloud", index={"api_key": "pi-x"}).api_key == "pi-x"
+    assert PageIndexClient(storage="cloud", mode="cloud").api_key == "pi-env"
+
+    folder = tmp_path / "s"
+    for client in (PageIndexClient(storage=str(folder), index="i", chat="openai/m"),
+                   PageIndexClient(storage=folder, index={"model": "i"}),
+                   PageIndexClient(storage=str(folder), index_model="i"),
+                   PageIndexLocalClient(storage=str(folder), index="i")):
+        assert str(client.storage_path) == str(folder)
+        assert client.index_model == "i" and not hasattr(client, "api_key")
+    monkeypatch.chdir(tmp_path)
+    assert PageIndexClient(storage="local").storage_path == PageIndexClient().storage_path
+    # A folder that is itself named cloud stays reachable.
+    for named in ("./cloud", Path("cloud")):
+        assert not hasattr(PageIndexClient(storage=named), "api_key")
+
+
+def test_storage_refuses_what_disagrees_with_it(monkeypatch):
+    from pageindex import PageIndexLocalClient
+    monkeypatch.setattr("pageindex.client._env_cloud_key", lambda *a: (
+        pytest.fail("environment read before the cross-check")))
+    for kwargs, msg in (
+            ({"storage": "cloud", "mode": "local"}, 'mode="local" disagrees with storage="cloud"'),
+            ({"storage": "./x", "mode": "cloud"}, 'mode="cloud" disagrees with storage="./x"'),
+            ({"storage": "./x", "index": "cloud"}, 'storage="./x" disagrees with index='),
+            ({"storage": "cloud", "index": "i"}, 'storage="cloud" disagrees with index='),
+            ({"storage": "./x", "api_key": "k"}, 'storage="./x" conflicts with api_key'),
+            ({"storage": "cloud", "api_key": "k", "index_model": "i"}, "nothing to configure"),
+            ({"storage": "./x", "storage_path": "./y"}, "use storage="),
+            ({"storage": "./x", "index": {"storage_path": "./y"}}, "use storage="),
+            ({"storage": "./x", "chat": "cloud"}, 'and drop storage="./x"'),
+            ({"storage": " "}, "names no place"), ({"storage": "Hosted"}, "names no place"),
+            ({"storage": 5}, "got int")):
+        with pytest.raises(PageIndexAPIError, match=re.escape(msg)):
+            PageIndexClient(**kwargs)
+    with pytest.raises(PageIndexAPIError, match="PageIndexLocalClient pins local documents"):
+        PageIndexLocalClient(storage="cloud")
+
+
+def test_storage_cloud_without_a_key_names_a_way_out(monkeypatch):
+    monkeypatch.delenv("PAGEINDEX_API_KEY", raising=False)
+    monkeypatch.setattr("pageindex.client._env_key", lambda *a: None)
+    with pytest.raises(PageIndexAPIError, match='storage="cloud" reads.*api_key=...'):
+        PageIndexClient(storage="cloud")
+
+
 def test_chat_slot_spellings():
     assert PageIndexClient(chat="openai/m").chat_model == "openai/m"
     full = PageIndexClient(chat={"model": "m", "backend": {"base_url": "u"}})

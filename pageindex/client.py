@@ -248,6 +248,28 @@ def _declared_mode(value, side: str):
     return value
 
 
+def _resolve_storage(storage) -> "tuple[str, Union[str, os.PathLike[str], None]]":
+    """``storage=`` as (mode, local folder); no folder means the default one."""
+    from .types import PAGEINDEX_CLOUD
+    if isinstance(storage, os.PathLike):
+        return "local", storage
+    if not isinstance(storage, str):
+        raise PageIndexAPIError(
+            f'storage must be "cloud" or a folder, got {type(storage).__name__}.')
+    # Normalized compare: a case/whitespace variant of "cloud" must never
+    # silently become a local folder.
+    word = storage.strip().lower()
+    if word in (PAGEINDEX_CLOUD, "cloud"):
+        return "cloud", None
+    if word == "local":
+        return "local", None
+    if not word or word in _RESERVED_MODE_WORDS:
+        raise PageIndexAPIError(
+            f'storage={storage!r} names no place: pass "cloud", or a local '
+            "folder such as \"./my-index\".")
+    return "local", storage
+
+
 _CloudKey = Union[str, Callable[[], str], None]
 
 
@@ -374,11 +396,12 @@ class PageIndexClient:
 
     Two independent sides, each locally run or cloud-managed:
 
-    - **index** — where documents live. With an ``api_key`` they live in
-      your PageIndex cloud account, indexed by the managed pipeline,
-      exactly like the 0.2.x SDK. Without one they are indexed on your
-      machine by the open-source pipeline (your own LLM provider key,
-      e.g. ``OPENAI_API_KEY``) and stored under ``storage_path``.
+    - **index** — where documents live. With ``storage="cloud"``, or an
+      ``api_key``, they live in your PageIndex cloud account, indexed by
+      the managed pipeline, exactly like the 0.2.x SDK. Without either
+      they are indexed on your machine by the open-source pipeline (your
+      own LLM provider key, e.g. ``OPENAI_API_KEY``) and stored in the
+      folder ``storage`` names.
     - **chat** — who answers. With a chat model configured
       (``chat_model=`` / ``chat=``), the document-QA agent runs in your
       process against your own model and credentials — in both index
@@ -393,22 +416,27 @@ class PageIndexClient:
     Usage:
         client = PageIndexClient()                  # local docs + your model
         client = PageIndexClient(api_key="...")     # cloud docs + managed chat
-        client = PageIndexClient(api_key="...",     # cloud docs + your model
-                                 chat_model="openai/gpt-6-sol")
+        client = PageIndexClient(storage="cloud",   # cloud docs + your model
+                                 chat="openai/gpt-6-sol")
 
     ``index=`` / ``chat=`` are the grouped spelling of the same flat
     arguments — a string as shorthand, a dict for the full config; each
-    side picks one spelling per client. ``index="cloud"`` (or the label
-    ``"pageindex-cloud"``) is the keyless cloud spelling (the key comes
-    from the ``PAGEINDEX_API_KEY`` environment variable — which is read
+    side picks one spelling per client. ``storage="cloud"`` reads the key
+    from the ``PAGEINDEX_API_KEY`` environment variable, which is read
     only when the code explicitly says cloud; a bare ``PageIndexClient()``
-    stays local regardless of the environment).
+    stays local regardless of the environment.
 
     Args:
         api_key (str, optional): PageIndex cloud API key
             (https://developer.pageindex.ai/api-keys). Omit for local mode.
         base_url (str, optional): The PageIndex API's address, for a
             cloud client. Defaults to https://api.pageindex.ai.
+        storage (str or os.PathLike, optional): Where documents are indexed
+            and kept: ``"cloud"``, your PageIndex cloud account, with
+            ``api_key`` or the key in the environment; or a folder on this
+            machine, such as ``"./my-index"``. Defaults to the local
+            ``./.pageindex``. Combines with ``index=`` and ``chat=``. A
+            folder that is itself named cloud is ``"./cloud"``.
         index (str | dict, optional): The index side, grouped —
             ``"cloud"`` / ``"pageindex-cloud"`` (cloud, key from the
             environment), ``"local"``, a local index model name, or a
@@ -532,8 +560,7 @@ class PageIndexClient:
         retrieve_model (str, optional): Legacy name for ``chat_model`` —
             same meaning everywhere, cloud clients included.
         storage_path (str or os.PathLike, optional): Local mode only —
-            directory where indexed documents are stored. Defaults to
-            ``./.pageindex``.
+            the older name for a folder in ``storage``.
         index_backend (dict, optional): Local mode only — connection
             overrides for the indexing lane's LLM calls. Keys are
             LiteLLM's own connection params — ``api_key``, ``api_base``,
@@ -595,6 +622,7 @@ class PageIndexClient:
         api_key: Optional[str] = None,
         *,
         base_url: Optional[str] = None,
+        storage: Optional[Union[str, os.PathLike[str]]] = None,
         index: Optional[Union[Mapping[str, Any], str]] = None,
         chat: Optional[Union[Mapping[str, Any], str]] = None,
         mode: Optional[str] = None,
@@ -668,6 +696,18 @@ class PageIndexClient:
         # class, never a mode= the user did not write.
         declared = _declared_mode(mode, "client") or self._pin
         pinned = type(self).__name__ if self._pin else None
+        stated = f'mode="{declared}"'
+        folder = None
+        if storage is not None:
+            where, folder = _resolve_storage(storage)
+            if declared not in (None, where):
+                raise PageIndexAPIError(
+                    f'{pinned} pins local documents. Drop storage="cloud", '
+                    "or use PageIndexClient."
+                    if pinned else
+                    f'{stated} disagrees with storage="{os.fspath(storage)}". '
+                    "Drop one of them.")
+            declared, stated = where, f'storage="{os.fspath(storage)}"'
         if index is not None:
             cloud_key, index_conf = _resolve_index_slot(index)
             if declared == "local" and cloud_key is not None:
@@ -675,7 +715,7 @@ class PageIndexClient:
                     f"{pinned} pins local documents — that index= selects "
                     "cloud documents. Drop it, or use PageIndexCloudClient."
                     if pinned else
-                    'mode="local" disagrees with index= — that index '
+                    f"{stated} disagrees with index= — that index "
                     "selects cloud documents. Drop one of them.")
             if declared == "cloud" and cloud_key is None:
                 raise PageIndexAPIError(
@@ -683,7 +723,7 @@ class PageIndexClient:
                     "configures the local store. Drop it, or use "
                     "PageIndexLocalClient."
                     if pinned else
-                    'mode="cloud" disagrees with index= — that index '
+                    f"{stated} disagrees with index= — that index "
                     "configures the local store. Drop one of them.")
             if callable(cloud_key):
                 cloud_key = cloud_key()
@@ -691,12 +731,18 @@ class PageIndexClient:
             cloud_key = api_key
             if declared == "local" and api_key is not None:
                 raise PageIndexAPIError(
-                    'mode="local" conflicts with api_key — an API key '
+                    f"{stated} conflicts with api_key — an API key "
                     "means cloud documents. Drop one of them.")
             if declared == "cloud" and cloud_key is None:
-                cloud_key = _env_cloud_key('mode="cloud"')
+                cloud_key = _env_cloud_key(stated)
             index_conf = {name: value for name, value in index_flat.items()
                           if name != "api_key"}
+        if storage is not None and "storage_path" in index_conf:
+            raise PageIndexAPIError(
+                "storage= and storage_path are two spellings of the same "
+                "thing: use storage=.")
+        if folder is not None:
+            index_conf["storage_path"] = folder
         if chat is not None:
             chat_mode, chat_conf = _resolve_chat_slot(chat)
         else:
@@ -781,9 +827,8 @@ class PageIndexClient:
                              "PageIndexCloudClient (or PageIndexClient("
                              "api_key=...))")
                 else:
-                    exits = ('Go cloud (api_key=... or index="cloud")'
-                             + (' and drop mode="local"' if mode is not None
-                                else ""))
+                    exits = ('Go cloud (api_key=... or storage="cloud")'
+                             + (f" and drop {stated}" if declared else ""))
                 raise PageIndexAPIError(
                     "The managed chat needs cloud documents — it cannot "
                     f"read the local store. {exits}, or set your own chat "
@@ -3704,6 +3749,7 @@ class PageIndexLocalClient(PageIndexClient):
     def __init__(
         self,
         *,
+        storage: Optional[Union[str, os.PathLike[str]]] = None,
         index: Optional[Union[Mapping[str, Any], str]] = None,
         chat: Optional[Union[Mapping[str, Any], str]] = None,
         index_model: Optional[str] = None,
@@ -3721,7 +3767,7 @@ class PageIndexLocalClient(PageIndexClient):
         chat_backend: Optional[dict[str, Any]] = None,
         instructions: Optional[str] = None,
     ):
-        super().__init__(None, index=index, chat=chat,
+        super().__init__(None, storage=storage, index=index, chat=chat,
                          index_model=index_model, chat_model=chat_model,
                          model=model, summary_model=summary_model,
                          summary_max_words=summary_max_words,

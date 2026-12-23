@@ -123,7 +123,7 @@ os.environ["PAGEINDEX_API_KEY"] = "your-pageindex-key"
 os.environ["OPENAI_API_KEY"] = "your-openai-key"
 
 client = PageIndexClient(
-    index="cloud",                       # build and store the index in PageIndex Cloud
+    storage="cloud",                     # build and store the index in PageIndex Cloud
     chat="gpt-6.2-sol",                  # use your preferred compatible model for chat
 )
 doc_id = client.submit_document("report.pdf", wait=True)["doc_id"]
@@ -222,7 +222,7 @@ Model names follow [LiteLLM's naming](https://docs.litellm.ai/docs/providers). T
 
 Leave out `index=`, and indexing uses `gpt-6-luna`, which needs `OPENAI_API_KEY`. For other providers, see the [LiteLLM provider list](https://docs.litellm.ai/docs/providers).
 
-Indexed documents are kept in `./.pageindex`. To keep them elsewhere, pass the index side as a dict: `index={"model": "gpt-6-luna", "storage_path": "my-index"}`.
+Indexed documents are kept in `./.pageindex`. To keep them elsewhere, name a folder: `storage="./my-index"`.
 
 </details>
 
