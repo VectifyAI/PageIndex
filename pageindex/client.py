@@ -2772,7 +2772,8 @@ class PageIndexClient:
             agent = Agent(**client.openai_agent_config())
 
         Sugar over the explicit form — ``agent_instructions`` as the
-        instructions and ``as_openai_tools`` as the tools; clients with a
+        instructions and ``as_openai_tools`` as the tools (local mode:
+        without page pictures for a model that takes none); clients with a
         configured ``chat_model`` — local mode, or cloud with
         ``chat_model=`` — also carry it (a plain cloud client omits
         ``model`` so the framework default applies). To target a folder,
@@ -2806,9 +2807,9 @@ class PageIndexClient:
         config: dict[str, Any] = {
             "name": name,
             "instructions": _base_instructions(self, include_management),
-            "tools": self.as_openai_tools(include_management),
         }
         model = model or (self.chat_model if self._local_chat else None)
+        pictures = True
         if model:
             config["model"] = _agents_sdk_model_name(model)
             if config["model"].startswith("litellm/"):
@@ -2826,6 +2827,12 @@ class PageIndexClient:
                     from agents import ModelSettings
                     config["model_settings"] = ModelSettings(
                         extra_args=extra_args)
+            if not getattr(self, "api_key", None):
+                from .local_chat import _takes_pictures
+                pictures = _takes_pictures(model)
+        from .integrations.openai_agents import build_openai_tools
+        config["tools"] = build_openai_tools(
+            self, include_management, pictures=pictures)
         if model_settings is not None:
             marks = config.get("model_settings")
             config["model_settings"] = (marks.resolve(model_settings)
@@ -2999,6 +3006,7 @@ class PageIndexClient:
                 mcp_servers={"pageindex": client.as_claude_mcp()},
                 # Pre-approval only — the server itself is already gated.
                 allowed_tools=["mcp__pageindex"],
+                max_buffer_size=16 * 2**20,  # room for page pictures
             )
         """
         from .integrations.claude_agent_sdk import build_claude_mcp
@@ -3022,9 +3030,10 @@ class PageIndexClient:
         itself the tool gate) with its ``allowed_tools`` pre-approval,
         one ``include_management`` and ``server_name`` applied
         everywhere; a chosen model adds ``model`` (and its route's
-        ``env`` switch) — those keys are then taken, so pop them from
-        the result before passing your own ``model=`` or ``env=``
-        alongside the unpack. To target a folder, a collection or
+        ``env`` switch), and local mode ``max_buffer_size``, room for
+        page pictures — those keys are then taken, so pop them from
+        the result before passing your own ``model=``, ``env=`` or
+        ``max_buffer_size=`` alongside the unpack. To target a folder, a collection or
         documents, prepend ``folder_context(folder_id)`` /
         ``collection_context(collection_id)`` /
         ``document_context(doc_id)`` to your prompt; to customize (your own system prompt, extra
@@ -3053,7 +3062,7 @@ class PageIndexClient:
         """
         from .agent_tools import _base_instructions
         from .integrations.claude_agent_sdk import (
-            CLAUDE_CODE_PREFIX, SUBSCRIPTION_ENV, is_claude_code)
+            CLAUDE_CODE_PREFIX, MAX_BUFFER_SIZE, SUBSCRIPTION_ENV, is_claude_code)
         # The stock default is not a choice: leave the SDK's own model.
         if not model and not self._chat_model_stock:
             model = self.chat_model
@@ -3072,6 +3081,8 @@ class PageIndexClient:
             # Pre-approval only — the server itself is already gated (the
             # read-only endpoint on cloud, the registered set locally).
             "allowed_tools": [f"mcp__{server_name}"],
+            **({} if getattr(self, "api_key", None)
+               else {"max_buffer_size": MAX_BUFFER_SIZE}),
             **({"model": model} if model else {}),
             # Claude Code picks its transport from env switches; a route
             # prefix rides along as that one switch (the SDK merges env

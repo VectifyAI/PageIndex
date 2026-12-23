@@ -166,6 +166,8 @@ def test_pageindex_mcp_over_stdio(kind, tmp_path, monkeypatch):
     assert about["instructions"] == AGENT_INSTRUCTIONS
     assert [tool["name"] for tool in tools] == list(tool_names())
     assert all(tool["annotations"]["readOnlyHint"] for tool in tools)
+    # Or Claude Code shows the model 2KB of a result over 50,000 characters.
+    assert {tool["_meta"]["anthropic/maxResultSizeChars"] for tool in tools} == {200_000}
     assert [block["type"] for block in seen["content"]] == ["text", "text", "image"]
     assert all(answer["isError"] for answer in wrong)
     assert client.list_documents()["total"] == 1
