@@ -1035,8 +1035,8 @@ def _search_documents(client, questions: list[str], top_k: Optional[int] = None,
             # that touch on it.
             best = {doc_id: named.get(doc_id, 0) + (pages[0][1] if pages else 0)
                     for doc_id, pages in found.items()}
-            alike = [doc_id for doc_id in ranked
-                     if best[doc_id] >= _LEAST_SHARE * max(best.values())]
+            least = _LEAST_SHARE * max(best.values(), default=0)
+            alike = [doc_id for doc_id in ranked if best[doc_id] >= least]
             left_out |= len(alike) < min(len(ranked), wanted + _SEARCH_RESULTS)
             ranked = alike
         rows = [listed(doc_id, found[doc_id], place < wanted)
