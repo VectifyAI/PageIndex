@@ -583,6 +583,24 @@ def test_get_folder_structure(client, submit):
     assert _run(client, "get_folder_structure", path="None")["errorCode"] == "NOT_FOUND"
 
 
+def test_the_folder_tree_tells_of_the_documents_in_collections(client, submit):
+    def told(**arguments):
+        return [option for option in _run(client, "get_folder_structure", **arguments)[
+            "next_steps"]["options"] if "list_collections" in option]
+
+    client.create_folder("Research")
+    submit(folder_id="Research")
+    papers, filings, _ = (client.create_collection(name)["collection"]["id"]
+                          for name in ("Papers", "Filings", "Empty"))
+    assert told() == []
+    for name, collection in (("a.pdf", papers), ("b.pdf", papers), ("c.pdf", filings)):
+        submit(name, collection_id=collection)
+    assert told() == ["The library holds 4 document(s): 1 in this tree, and 3 in 2 "
+                      "collection(s), which it does not show. See those with "
+                      "list_collections()."]
+    assert told(path="Research") == []
+
+
 @pytest.mark.parametrize("damaged", ["", '["Resea', "\udcff"])
 def test_a_list_of_folders_that_cannot_be_read_is_not_written_over(
         kind, client, submit, tmp_path, damaged):
