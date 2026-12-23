@@ -2041,7 +2041,8 @@ def _annotation_for(spec: dict) -> Any:
                    if isinstance(item_type, str) else None)
         if element is not None:
             base = list[element]
-    elif base is dict and spec.get("properties", {}).keys() == set(spec.get("required", ())):
+    elif base is dict and spec.get("properties") and (
+            spec["properties"].keys() == set(spec.get("required", ()))):
         # It rejects objects whose keys were lost too: view_pages' box.
         # typing's own TypedDict will not do: pydantic refuses it before Python 3.12.
         from typing_extensions import TypedDict
