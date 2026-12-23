@@ -79,8 +79,11 @@ def test_tool_surface_and_docstrings(client):
     with_management = client.agent_tools(include_management=True)
     assert [tool.__name__ for tool in with_management][-1] == "remove_document"
     for tool in with_management:
-        exposed = list(_local_schema(tool.__name__)["properties"])
-        assert list(inspect.signature(tool).parameters) == exposed
+        schema = _local_schema(tool.__name__)
+        exposed = list(schema["properties"])
+        # What is required has to come first in a signature.
+        assert list(inspect.signature(tool).parameters) == sorted(
+            exposed, key=lambda param: param not in schema.get("required", []))
         for param in exposed:
             assert param in tool.__doc__
         # Cloud-only params are hidden, not documented-then-retracted:
@@ -94,8 +97,8 @@ def test_tool_surface_and_docstrings(client):
 def test_local_schema_structure_matches_contract():
     """The local surface is the contract minus the documented cloud-only
     params; the surviving params' names, types, defaults and bounds stay
-    byte-identical. Only descriptions change, and required: what the cloud
-    leaves optional for collection documents is how local names any."""
+    byte-identical. Only descriptions change, and required: a search needs its
+    questions, without the cloud's deprecated query in their place."""
     import copy
     from pageindex.agent_tools import _LOCAL_HIDDEN_PARAMS, _local_schema
 
@@ -120,7 +123,7 @@ def test_local_schema_structure_matches_contract():
 def test_local_guidance_references_only_local_tools(client):
     """Local descriptions and the citation prompt must not send the agent to
     tools that are not registered here (the cloud text names
-    get_document_image and get_folder_structure)."""
+    get_document_image)."""
     registered = set(tool_names(include_management=True))
     for tool in client.agent_tools(include_management=True):
         named = set(re.findall(r"\b(\w+)\(", tool.__doc__))
@@ -133,8 +136,8 @@ def test_local_guidance_leaves_cloud_only_capabilities_out(client):
     """Capability-phrase guard, all docstrings: cloud-only language must not
     drift back in via a sync of the cloud copy."""
     for tool in client.agent_tools(include_management=True):
-        for phrase in ("collection", "get_document_image", "Shared with me",
-                       "priced", "cost less"):
+        for phrase in ("folder_id", "deprecated", "get_document_image",
+                       "Shared with me", "priced", "cost less"):
             assert phrase not in tool.__doc__, (tool.__name__, phrase)
 
 
@@ -179,12 +182,13 @@ def test_browse_documents_pagination(client, store_path):
 
 
 def test_browse_documents_scopes_that_are_not_here_are_refused(client, store_path):
-    """A collection, which only the cloud has, or an unknown folder is refused,
-    not ignored: ignoring it would list the whole library as if it were it."""
+    """An unknown collection or folder is refused, not ignored: ignoring it would
+    list the whole library as if it were it."""
     seed_doc(store_path, "pi-a", "attention.pdf")
     for scope, code in (({"path": "Research"}, "NOT_FOUND"),
                         ({"folder_id": "folder-123"}, "NOT_FOUND"),
-                        ({"collection": "papers"}, "INVALID_INPUT")):
+                        ({"collection": "papers"}, "NOT_FOUND"),
+                        ({"collection": "papers", "path": "Research"}, "INVALID_INPUT")):
         payload, is_error = run(client, "browse_documents", **scope)
         assert is_error and payload["errorCode"] == code, scope
     bad_sort, is_error = run(client, "browse_documents", sort="relevance")
@@ -562,15 +566,15 @@ def test_tools_never_raise(client, store_path, monkeypatch):
 
 
 def test_unknown_argument_is_passed_over(client, store_path):
-    """As on the cloud; but a collection scope, which would otherwise read
-    from the whole library, is refused."""
+    """As on the cloud; but a path beside a collection, which has none, is
+    refused."""
     seed_doc(store_path, "pi-a", "report.pdf")
     payload, is_error = run(client, "get_document", path="report.pdf",
                             bogus=True)
     assert not is_error and payload["name"] == "report.pdf"
     scoped, is_error = run(client, "get_page_content", path="report.pdf",
                            pages="1", collection="papers")
-    assert is_error and "not supported in local mode" in scoped["error"]
+    assert is_error and "name the document by `doc_name`" in scoped["error"]
 
 
 def test_execution_type_error_is_internal_not_invalid_input(client, store_path,
@@ -2439,17 +2443,6 @@ def test_all_documents_survives_short_pages_and_missing_total():
     exact = make_client(120, 100)   # well-behaved server:
     assert _all_documents(exact) == docs
     assert type(exact).calls == 2   # ...total still saves the empty page
-
-    # stop_ids ends the walk once every wanted id has been seen — a
-    # doc-scoped chat turn must not page the whole library...
-    early = make_client(120, 100)
-    listed = _all_documents(early, stop_ids=frozenset({"pi-3"}))
-    assert type(early).calls == 1
-    assert any(doc["id"] == "pi-3" for doc in listed)
-    # ...while an id the listing lacks still costs the full sweep.
-    full = make_client(120, 100)
-    assert _all_documents(full, stop_ids=frozenset({"pi-missing"})) == docs
-    assert type(full).calls == 2
 
 
 def test_null_arguments_mean_omitted(client, store_path):

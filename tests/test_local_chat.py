@@ -6377,6 +6377,23 @@ def test_bridge_collection_id_leads_the_openai_lanes(bridge_client, fake_model,
                              {"questions": ["q"], "collection": "Q3"})] * 3
 
 
+@needs_agents
+def test_a_local_chat_is_held_to_its_collection(client, store_path, fake_model):
+    papers = client.create_collection("Papers")["collection"]["id"]
+    DocStore(store_path).save_document(
+        "pi-in", {"id": "pi-in", "name": "inside.pdf", "description": None,
+                  "status": "completed", "createdAt": "2026-08-01T10:00:00",
+                  "pageNum": 1, "folderId": None, "collectionId": papers,
+                  "metadata": None, "mode": "flash"},
+        [], [{"page_index": 1, "markdown": "Apples"}])
+    fake = fake_model([[_call_item("browse_documents", {})], [_msg_item("ok")]])
+    client.chat("q", collection_id=papers)
+    assert fake.inputs[0][0]["content"].startswith(
+        "The user has specified collection: Papers\n")
+    assert '\\"collection\\": \\"Papers\\"' in json.dumps(fake.inputs[1])
+    assert "inside.pdf" in json.dumps(fake.inputs[1])
+
+
 @needs_anthropic
 def test_bridge_collection_id_reaches_the_messages_lane(bridge_client,
                                                         fake_anthropic,
@@ -6447,9 +6464,9 @@ def test_claude_code_lanes_carry_collection_id(monkeypatch):
 
 @needs_agents
 def test_collection_id_refusals(client, monkeypatch):
-    """collection_id is cloud own-model chat's: a local library, the
-    managed endpoint and extra_body each refuse it before any request."""
-    with pytest.raises(PageIndexAPIError, match="cloud-only"):
+    """collection_id is own-model chat's: one that is not there, the managed
+    endpoint and extra_body are each refused before any request."""
+    with pytest.raises(PageIndexAPIError, match="Collection not found"):
         client.chat_completions("q", collection_id="c-1")
     cloud = PageIndexCloudClient(api_key="pi-test-key")
     monkeypatch.setattr(cloud._api, "chat_completions",
