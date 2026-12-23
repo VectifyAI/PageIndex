@@ -393,6 +393,10 @@ def test_the_tools_pick_documents_by_metadata(client, submit):
     assert listed(recursive=True, order_by="year") == [
         "Old/c.pdf", "b.pdf", "A.pdf", inside, "d.pdf"]
     assert listed(order_by="-page_count", limit=1) == ["A.pdf"]
+    # A field that only documents elsewhere have.
+    top = _run(client, "browse_documents", order_by="topic")
+    assert _paths(top) == ["d.pdf", "A.pdf", "b.pdf"]
+    assert [folder["path"] for folder in top["folders"]] == ["Old"]
     assert listed(recursive=True, order_by="created_at", limit=1, offset=1) == ["A.pdf"]
     for wrong in ({"filter": "year > 2020"}, {"filter": '{"year": {"$near": 1}}'},
                   {"order_by": "price"}, {"order_by": "tags"}):

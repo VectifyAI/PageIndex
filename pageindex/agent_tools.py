@@ -323,8 +323,10 @@ def _no_match_option(collection: Optional[str]) -> str:
             + (f'collection="{collection}")' if collection is not None else ")"))
 
 
-def _ordered(documents: list[dict[str, Any]], order_by: str) -> list[dict[str, Any]]:
-    """Documents by one of their fields, those without it last."""
+def _ordered(client, documents: list[dict[str, Any]], order_by: str,
+             allowed_ids: Optional[frozenset]) -> list[dict[str, Any]]:
+    """Documents by one of their fields, those without it last: all of them, where
+    only documents elsewhere in the library have it."""
     from .local_api import _type
     field = order_by.removeprefix("-")
     own = {"name": "name", "created_at": "createdAt", "page_count": "pageNum"}
@@ -334,9 +336,10 @@ def _ordered(documents: list[dict[str, Any]], order_by: str) -> list[dict[str, A
                  else (doc.get("metadata") or {}).get(field))
         return _type(value), value.casefold() if isinstance(value, str) else value
     having = [doc for doc in documents if key(doc)[0]]
-    if documents and not having:
+    if documents and not having and not any(
+            key(doc)[0] for doc in _scope_documents(_all_documents(client), allowed_ids)):
         raise PageIndexAPIError(
-            f'order_by: no document here has a "{field}" to sort by: it is "name", '
+            f'order_by: no document has a "{field}" to sort by: it is "name", '
             '"created_at", "page_count" or a field get_metadata_schema() gives',
             status_code=400)
     return (sorted(having, key=key, reverse=field != order_by)
@@ -714,7 +717,7 @@ def _browse_documents(client, path: str = "", folder_id: str = "root",
     else:
         documents = _scope_documents(_all_documents(client, **scope), _allowed_ids)
         if order_by:
-            documents = _ordered(documents, order_by)
+            documents = _ordered(client, documents, order_by, _allowed_ids)
         window, total = documents[offset:offset + limit], len(documents)
     if not recursive:
         folders = [{key: row[key] for key in ("name", "children_count", "file_count")}
