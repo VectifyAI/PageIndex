@@ -76,6 +76,7 @@ _MAX_STRUCTURE_FOLDERS = 500
 #: document never had under 0.79.
 _LEAST_SHARE = 0.5
 _VALUE_CHARACTERS = 100  # a longer metadata value is a text, not one to filter by
+_LONG_EXAMPLES = 3  # of such texts, how they begin
 _CONTEXT_ROWS = 200
 
 # What only the local tools have, apart from the copy of the cloud's. The filter is JSON
@@ -98,7 +99,8 @@ _LOCAL_TOOLS: dict[str, dict[str, Any]] = {
     "get_metadata_schema": {
         "description": (
             "The metadata fields of your documents, each with its type, how many "
-            "documents have it, and its range or commonest values. Free. Use it when "
+            "documents have it, and its range or commonest values, or, of long ones, "
+            "`examples` of how they begin. Free. Use it when "
             "the question picks documents by such a field (a company, a year, a type "
             "of report), then pass a `filter` to `browse_documents()` or "
             "`search_documents()`."),
@@ -719,7 +721,7 @@ def _browse_documents(client, path: str = "", folder_id: str = "root",
         if order_by:
             documents = _ordered(client, documents, order_by, _allowed_ids)
         window, total = documents[offset:offset + limit], len(documents)
-    if not recursive:
+    if not recursive and not offset:  # the cloud gives them with every page
         folders = [{key: row[key] for key in ("name", "children_count", "file_count")}
                    | {"path": row["id"]} for row in _folders(client)
                    if (row["parent_folder_id"] or "root") == scope["folder_id"]]
@@ -761,7 +763,7 @@ def _browse_documents(client, path: str = "", folder_id: str = "root",
         "next_offset": next_offset,
         "has_more": has_more,
     }
-    if not recursive:
+    if not recursive and not offset:
         data["folders"] = folders
     if collections:
         data["collections"] = collections
@@ -818,7 +820,7 @@ def _browse_documents(client, path: str = "", folder_id: str = "root",
     summary = ("Showing "
                + "".join(f"{len(rows)} {kind}(s) and " for kind, rows in
                          (("folder", folders), ("collection", collections))
-                         if rows and offset == 0)
+                         if rows)
                + f"{len(items)} document(s)"
                + (f' in collection "{collection}"' if collection is not None else "")
                + (" (more available)" if has_more else "")
@@ -915,8 +917,13 @@ def _get_metadata_schema(client, collection: Optional[str] = None,
     fields = _fields(documents)
     for field in fields.values():
         if "values" in field:
-            field["values"] = [row for row in field["values"]
+            values = field["values"]
+            field["values"] = [row for row in values
                                if len(row["value"]) <= _VALUE_CHARACTERS]
+            if len(field["values"]) < len(values):
+                field["examples"] = [
+                    row["value"][:_VALUE_CHARACTERS] + "…" for row in values
+                    if len(row["value"]) > _VALUE_CHARACTERS][:_LONG_EXAMPLES]
     options = ["Pick documents by these with the `filter` of browse_documents() or "
                "search_documents()"] if fields else [
                "Find documents by their words with search_documents(), or by their "
@@ -972,8 +979,10 @@ def _search_documents(client, questions: list[str], top_k: Optional[int] = None,
         metadata = _flat_metadata(doc.get("metadata"))
         described = {"description": doc["description"]} if doc.get("description") else {}
         return {"name": doc["name"], **_place(client, doc), "pages": doc["pageNum"],
-                # Not in the cloud's results: where this search found the words.
+                # Not in the cloud's results, these two: where this search found the
+                # words, and when the document was added.
                 "matching_pages": [page for page, _ in hits[:_SEARCH_RESULTS]],
+                "created_at": _normalize_created_at(doc.get("createdAt")),
                 # What it is about, as in a listing.
                 **({**described, **_beginning(client, doc)} if about else {}),
                 **({"metadata": metadata} if metadata is not None else {})}
@@ -1343,9 +1352,11 @@ def _get_page_content(client, path: str, pages: str,
 
     content = []
     included: list[int] = []
-    remaining: list[int] = []
+    # view_pages() draws every page it gets here. The cloud's refuses more than it draws.
+    shown = valid_pages if _pictures else valid_pages[:_MAX_PAGES_VIEWED]
+    remaining = valid_pages[len(shown):]
     budget = _CHAR_BUDGET
-    for page in valid_pages:
+    for page in shown:
         item = by_index.get(page)
         text = item.get("text") if item else None
         if not isinstance(text, str):
@@ -1461,13 +1472,6 @@ def _view_pages(client, path: str, pages: str, box: Optional[dict] = None,
     if error is not None:
         return error
     assert requested is not None
-    if len(requested) > _MAX_PAGES_VIEWED:
-        return _failure(
-            f"view_pages() takes at most {_MAX_PAGES_VIEWED} pages at a time, "
-            f"and {len(requested)} were requested", {"doc_name": path},
-            {"summary": "Too many pages requested",
-             "options": [f"Request {_MAX_PAGES_VIEWED} pages or fewer in one call"]},
-            "INVALID_INPUT")
     region = None
     if box is not None:
         if len(requested) != 1:
@@ -1747,8 +1751,8 @@ _LOCAL_DESCRIPTIONS: dict[str, str] = {
         "Find which documents likely answer each question, best match first, by the "
         "words of their file names, descriptions and pages. Free. "
         f"{_BY_WORDS.format('documents')} Each document "
-        "comes with its page count, its metadata, what it is about and its "
-        "`matching_pages`, best first (none when only its name or description "
+        "comes with its page count, when it was added, its metadata, what it is about "
+        "and its `matching_pages`, best first (none when only its name or description "
         "matched): read them with "
         "`get_page_content()`, or search further inside the document with "
         "`search_pages()`. `more_documents` lists the next best: read them only when "

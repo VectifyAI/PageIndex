@@ -360,7 +360,8 @@ def test_the_tools_pick_documents_by_metadata(client, submit):
     assert schema["fields"]["year"] == {"type": "number", "documents": 2,
                                         "min": 2019, "max": 2024}
     assert schema["fields"]["company"]["values"][0] == {"value": "3M", "documents": 2}
-    assert schema["fields"]["note"] == {"type": "string", "documents": 1, "values": []}
+    assert schema["fields"]["note"] == {"type": "string", "documents": 1, "values": [],
+                                        "examples": ["n" * 100 + "…"]}
     assert list(_run(client, "get_metadata_schema", collection="papers")["fields"]) == ["topic"]
 
     def listed(**arguments):
@@ -586,6 +587,12 @@ def test_browse_documents(client, submit):
     # The name alone is not a path: the answer says where such a file is.
     wrong = _run(client, "get_document", path="deep.pdf")
     assert wrong["errorCode"] == "NOT_FOUND" and "Research/2024/deep.pdf" in wrong["error"]
+    # Folders and collections come once, with the first page.
+    client.create_collection("Papers")
+    submit("newest.pdf")
+    first, second = (_run(client, "browse_documents", limit=1, offset=n) for n in (0, 1))
+    assert first["folders"] and first["collections"]
+    assert _paths(second) == ["top.pdf"] and not {"folders", "collections"} & second.keys()
 
 
 def test_a_document_without_a_description_is_listed_with_its_beginning(client, submit,
@@ -622,6 +629,8 @@ def test_search_documents(client, submit):
     costs, pears, zebra = found["results"]
     assert costs["documents"] == [{"name": "apples.pdf", "path": "Research/apples.pdf",
                                    "pages": 2, "matching_pages": [1],
+                                   "created_at": _run(client, "get_document", path=
+                                                      "Research/apples.pdf")["created_at"],
                                    "description": "A test document.",
                                    "metadata": {"year": 2026}}]
     assert _paths(pears) == ["pears.pdf", "Research/apples.pdf"]
@@ -843,8 +852,17 @@ def test_view_pages(client, submit):
     assert "content omitted: ~" in view_pages(path="report.pdf", pages="1")
 
 
+def test_view_pages_shows_five_and_names_the_rest(client, submit):
+    submit(pages=[TEXT] * 8)
+    result, pictures = _pictures(client, "view_pages", path="report.pdf", pages="2-9")
+    assert result["returned_pages"] == "2-6"
+    assert [item["page"] for item in result["content"]] == [2, 3, 4, 5, 6]
+    assert [block["text"] for block in pictures[::2]] == [
+        f"Page {page} of report.pdf:" for page in range(2, 7)]
+    assert "For remaining pages, request: 7-8" in result["next_steps"]["options"]
+
+
 @pytest.mark.parametrize("arguments, error", [
-    ({"pages": "1-6"}, "at most 5 pages"),
     ({"pages": "9"}, "out of range"),
     ({"pages": "1-2", "box": {"x0": 0, "y0": 0, "x1": 1, "y1": 1}}, "single page"),
     ({"pages": "1", "box": {"x0": 0.5, "y0": 0, "x1": 0.1, "y1": 1}}, "not a part"),
