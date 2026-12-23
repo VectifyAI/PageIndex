@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .errors import PageIndexAPIError
 from .local_search import without_common_words
-from .local_store import (COLLECTIONS, PAGE_SIDE, _read_json, _write_json_atomic,
+from .local_store import (COLLECTIONS, PAGE_SIDE, _read_list, _write_json_atomic,
                           locked)
 
 #: The key in a PageDB document's metadata for what this SDK keeps of its own. It
@@ -153,7 +153,7 @@ class PageDBStore:
 
     # ── collections ──
     def collections(self) -> "dict[str, dict]":
-        return _read_json(self._collections) or {}
+        return _read_list(self._collections) or {}
 
     def create_collection(self, collection_id: str, row: dict) -> None:
         self._collection()  # the library, by which a store is known to be there

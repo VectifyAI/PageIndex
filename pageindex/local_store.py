@@ -289,7 +289,7 @@ class DocStore:
     # ── collections: a document's is its meta's collectionId ──
     def collections(self) -> "dict[str, dict]":
         """What is kept of each collection, by its id, oldest first."""
-        return _read_json(self._collections) or {}
+        return _read_list(self._collections) or {}
 
     def create_collection(self, collection_id: str, row: dict) -> None:
         self._root.mkdir(parents=True, exist_ok=True)

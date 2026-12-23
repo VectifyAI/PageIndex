@@ -266,6 +266,25 @@ def test_a_library_may_begin_with_a_collection(client, tmp_path):
     assert again.list_collections()["total"] == 1
 
 
+def test_a_list_of_collections_that_cannot_be_read_is_not_written_over(
+        kind, client, submit, tmp_path):
+    papers = client.create_collection("Papers")["collection"]["id"]
+    inside = submit(collection_id=papers)
+    collections = tmp_path / "store" / ("pagedb" if kind == "pagedb" else "") / "collections.json"
+    whole = collections.read_bytes()
+    collections.write_bytes(whole[:-3])
+    for change in (lambda: client.create_collection("New"), client.list_collections,
+                   lambda: client.delete_collection(papers),
+                   lambda: submit("in.pdf", collection_id=papers)):
+        with pytest.raises(PageIndexAPIError, match="collections.json"):
+            change()
+    assert "collections.json" in _run(client, "browse_documents", recursive=True)["error"]
+    assert collections.read_bytes() == whole[:-3]
+    collections.write_bytes(whole)
+    listed, = client.list_documents(collection_id=papers)["documents"]
+    assert listed["id"] == inside
+
+
 def test_a_collection_deleted_meanwhile_takes_no_document(client, submit, monkeypatch):
     papers = client.create_collection("Papers")["collection"]["id"]
 
