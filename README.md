@@ -476,6 +476,7 @@ options = ClaudeAgentOptions(
     system_prompt=instructions,
     mcp_servers={"pageindex": client.as_claude_mcp()},
     allowed_tools=["mcp__pageindex"],
+    max_buffer_size=16 * 2**20,  # room for page pictures
 )
 
 async def input_messages():

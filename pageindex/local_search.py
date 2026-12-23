@@ -24,9 +24,14 @@ _UNSPACED_PASSAGE_WORDS = 64  # the most FTS5 gives
 _PASSAGE_CHARACTERS = 200
 
 
+def _is_common(word: str) -> bool:
+    """Not in capitals: WHO is a name."""
+    return word.lower() in _COMMON and not (len(word) > 1 and word.isupper())
+
+
 def without_common_words(question: str) -> str:
     return " ".join(word for word in question.split()
-                    if word.strip(punctuation).lower() not in _COMMON)
+                    if not _is_common(word.strip(punctuation)))
 
 
 def search(questions: "list[str]", pages: "Iterable[tuple[str, int, str]]") -> "list[list[Hit]]":
@@ -66,7 +71,7 @@ def _matches(db: sqlite3.Connection, columns: str, question: str) -> "Iterable[t
     for word in re.findall(r"\w+", question):
         units = _UNITS.findall(word)
         terms += [f'"{unit}"' for unit in units if len(units) == 1 or not _is_unspaced(unit)
-                  if unit.lower() not in _COMMON]
+                  if not _is_common(unit)]
         # Neighbours as phrases, of two scripts too ("A股", "5月"): a whole run of
         # characters is seldom repeated.
         terms += [f'"{a} {b}"' for a, b in zip(units, units[1:])]

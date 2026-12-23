@@ -653,6 +653,30 @@ def test_search_pages(client, submit):
                 start_page=3, end_page=2)["errorCode"] == "INVALID_INPUT"
 
 
+def test_a_name_in_capitals_is_no_common_word(client, submit):
+    submit("WHO.pdf", [CHART, "Guidelines of the WHO"])
+    submit("other.pdf", [CHART, TEXT])
+    questions = ["WHO", "World Health Organization (WHO)", "who is it"]
+    found = _run(client, "search_pages", path="WHO.pdf", questions=questions)
+    assert [[page["page"] for page in result["pages"]] for result in found["results"]] == [
+        [2], [2], []]
+    found = _run(client, "search_documents", questions=questions)
+    assert [_paths(result) for result in found["results"]] == [["WHO.pdf"], ["WHO.pdf"], []]
+
+
+@pytest.mark.parametrize("questions, pages, named", [
+    (["zebra"], {}, True), (["cost", "zebra"], {}, True), (["cost"], {}, False),
+    (["zebra"], {"start_page": 3}, False)])
+def test_a_search_that_finds_nothing_names_the_pages_that_are_pictures(
+        client, submit, questions, pages, named):
+    submit(pages=[TEXT, CHART, TEXT])
+    found = _run(client, "search_pages", path="report.pdf", questions=questions, **pages)
+    assert ("(a scan, a chart): 2." in str(found["next_steps"]["options"])) is named
+    found = _run(client, "search_documents", questions=questions)
+    assert ("search_pages() in a likely document names" in str(
+        found["next_steps"]["options"])) is ("zebra" in questions)
+
+
 @pytest.mark.parametrize("question, pages", [
     ("去年的净利润是多少", [1, 2]), ("売上", [3]), ("Profit", [2]), ("汇率", [])])
 def test_search_finds_words_of_languages_without_spaces(question, pages):

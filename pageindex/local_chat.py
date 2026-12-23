@@ -886,9 +886,13 @@ def _takes_pictures(model_name: str) -> bool:
     is taken to be new, and new models see. Asked for local documents only: the
     map leaves some models that see unmarked, and a cloud chat sends them pictures."""
     import litellm
+    name = model_name.removeprefix("litellm/")
     entries = [entry for entry in map(litellm.model_cost.get, (
-        model_name, model_name.rsplit("/", 1)[-1])) if entry]
-    return not entries or any(entry.get("supports_vision") for entry in entries)
+        name, name.rsplit("/", 1)[-1])) if entry is not None]
+    # The provider's own mark comes before that of the model's bare name.
+    marks = [entry["supports_vision"] for entry in entries
+             if entry.get("supports_vision") is not None]
+    return bool(marks[0]) if marks else not entries
 
 
 def _openai_agent(client, protocol: str, model_name: str, instructions: str,
