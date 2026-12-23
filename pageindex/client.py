@@ -189,7 +189,8 @@ def _needs_model(surface: str) -> PageIndexAPIError:
 
 _LOCAL_INDEX_KEYS = ("model", "summary_model", "backend", "storage_path",
                      "summary_max_words", "summary_concurrency",
-                     "summary_reasoning_effort", "use_embedded_toc", "optimize")
+                     "summary_reasoning_effort", "use_embedded_toc", "optimize",
+                     "search_api_key")
 
 # Near-synonyms of "cloud" that would otherwise parse as model names —
 # a silent wrong mode. They error, pointing at the real word.
@@ -235,7 +236,7 @@ _ARG_TYPES: "dict[str, tuple[type, ...]]" = {
     "chat_model": (str,), "retrieve_model": (str,), "summary_max_words": (int,),
     "summary_concurrency": (int,), "summary_reasoning_effort": (str,),
     "use_embedded_toc": (bool,), "optimize": (str,),
-    "storage_path": (str, os.PathLike), "index_backend": (dict,),
+    "storage_path": (str, os.PathLike), "search_api_key": (str,), "index_backend": (dict,),
     "chat_backend": (dict,)}
 
 
@@ -578,6 +579,14 @@ class PageIndexClient:
             combines with any ``chat=`` and never selects own-model chat.
             ``chat(instructions=...)`` adds to it per call. Indexing
             has no prompt to extend.
+        search_api_key (str, optional): Local documents only. A PageIndex
+            API key, for the agent to search them by meaning instead of by
+            words. A search then sends the API the text of the pages it
+            looks at, and pictures of those that are scans or charts.
+            search_documents also sends the name and metadata of each
+            document. None of it is stored there. It costs what a cloud
+            search does: by the page in search_pages, by the document in
+            search_documents.
 
     PageIndexCloudClient / PageIndexLocalClient pin the index side at
     construction instead of inferring it from api_key.
@@ -614,6 +623,7 @@ class PageIndexClient:
         index_backend: Optional[dict[str, Any]] = None,
         chat_backend: Optional[dict[str, Any]] = None,
         instructions: Optional[str] = None,
+        search_api_key: Optional[str] = None,
     ):
         if api_key == "":
             raise PageIndexAPIError(
@@ -640,7 +650,8 @@ class PageIndexClient:
              ("use_embedded_toc", use_embedded_toc),
              ("optimize", optimize),
              ("index_backend", index_backend),
-             ("storage_path", storage_path), ("model", model))
+             ("storage_path", storage_path),
+             ("search_api_key", search_api_key), ("model", model))
             if value is not None}
         chat_flat: dict[str, Any] = {
             name: value for name, value in
@@ -731,6 +742,17 @@ class PageIndexClient:
                     raise PageIndexAPIError(
                         f"{shown} must be a positive int, got {value!r}.")
 
+        search_key = index_conf.get("search_api_key")
+        if base_url is not None and (cloud_key is not None or search_key):
+            if not isinstance(base_url, str):
+                raise PageIndexAPIError(
+                    f"base_url must be a str, got {type(base_url).__name__}.")
+            base_url = base_url.strip().rstrip("/")
+            if not base_url:
+                raise PageIndexAPIError(
+                    "base_url is empty — it configures nothing. Pass a "
+                    "real value, or drop the argument.")
+            self.BASE_URL = base_url
         if cloud_key is not None:
             if index_conf:
                 raise PageIndexAPIError(
@@ -741,16 +763,6 @@ class PageIndexClient:
                     "stay yours: they run the chat agent in your process "
                     "with your own model.)")
             self.api_key = cloud_key
-            if base_url is not None:
-                if not isinstance(base_url, str):
-                    raise PageIndexAPIError(
-                        f"base_url must be a str, got {type(base_url).__name__}.")
-                base_url = base_url.strip().rstrip("/")
-                if not base_url:
-                    raise PageIndexAPIError(
-                        "base_url is empty — it configures nothing. Pass a "
-                        "real value, or drop the argument.")
-                self.BASE_URL = base_url
             from .cloud_api import CloudAPI
             self._api = CloudAPI(self)
             if chat_mode == "own":
@@ -772,11 +784,12 @@ class PageIndexClient:
                 self._chat_model_stock = True
                 self.chat_backend = None
         else:
-            if base_url is not None:
+            if base_url is not None and not search_key:
                 raise PageIndexAPIError(
                     "base_url is the PageIndex API's address, and this "
                     "client keeps local documents: pass api_key=... for "
-                    "the cloud, or drop base_url.")
+                    "the cloud, or search_api_key=... to search them by "
+                    "meaning, or drop base_url.")
             if chat_mode == "managed":
                 if pinned:
                     exits = (f"{pinned} pins local documents: use "
@@ -808,7 +821,7 @@ class PageIndexClient:
                                       and not _yaml_names_chat(loader))
             self.chat_backend = chat_conf.get("chat_backend")
             self.storage_path = index_conf.get("storage_path") or ".pageindex"
-            from .local_api import LocalAPI
+            from .local_api import LocalAPI, search_api
             self._api = LocalAPI(
                 storage_path=self.storage_path,
                 model=self.model,
@@ -819,6 +832,7 @@ class PageIndexClient:
                 use_embedded_toc=index_conf.get("use_embedded_toc", True),
                 optimize=index_conf.get("optimize", "full"),
                 summary_reasoning_effort=index_conf.get("summary_reasoning_effort"),
+                search_api=search_api(search_key, self.BASE_URL),
             )
             # LiteLLM's multi-second import would otherwise land on the
             # first chat call; failures resurface there with real context.
@@ -3709,6 +3723,7 @@ class PageIndexLocalClient(PageIndexClient):
         index_backend: Optional[dict[str, Any]] = None,
         chat_backend: Optional[dict[str, Any]] = None,
         instructions: Optional[str] = None,
+        search_api_key: Optional[str] = None,
     ):
         super().__init__(None, index=index, chat=chat,
                          index_model=index_model, chat_model=chat_model,
@@ -3719,7 +3734,7 @@ class PageIndexLocalClient(PageIndexClient):
                          use_embedded_toc=use_embedded_toc, optimize=optimize,
                          retrieve_model=retrieve_model, storage_path=storage_path,
                          index_backend=index_backend, chat_backend=chat_backend,
-                         instructions=instructions)
+                         instructions=instructions, search_api_key=search_api_key)
 
 
 def _cloud_client(api_key: Optional[str], client: Optional[PageIndexClient],

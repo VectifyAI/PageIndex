@@ -995,6 +995,21 @@ class CloudAPI:
                 status_code=response.status_code)
         return response.json()
 
+    def score(self, kind: str, body: bytes) -> Dict[str, Any]:
+        """The score of each page or document in ``body``, for each question in it.
+        ``kind``: "page" or "document"."""
+        response = self._http.post(
+            f"{self.BASE_URL}/{kind}-search/",
+            headers={**self._headers(), "Content-Type": "application/json"},
+            data=body,
+            timeout=UPLOAD_TIMEOUT
+        )
+        if response.status_code != 200:
+            raise PageIndexAPIError(
+                f"Failed to search {kind}s: {response.text}",
+                status_code=response.status_code)
+        return response.json()
+
     # ---------- EXTRACT ----------
 
     def _start_job(self, kind: str, configuration: Dict[str, Any],
