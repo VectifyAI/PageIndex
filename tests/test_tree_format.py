@@ -15,6 +15,7 @@ from conftest import build_pdf
 from pageindex import PageIndexClient
 
 classic = importlib.import_module("pageindex.page_index_classic")
+pytestmark = pytest.mark.usefixtures("without_pagedb")
 
 
 def shape(nodes):

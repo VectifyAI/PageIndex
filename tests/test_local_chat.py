@@ -27,6 +27,7 @@ import pageindex.local_chat as local_chat
 from pageindex import (PageIndexAPIError, PageIndexClient,
                        PageIndexCloudClient, PageIndexLocalClient,
                        ChatObject)
+from pageindex.agent_tools import tool_names
 from pageindex.local_chat import CHAT_HEADER
 from pageindex.local_store import DocStore
 
@@ -4141,8 +4142,7 @@ def test_responses_envelope_fields_and_cache_group(client, store_path,
     fake_model([[_msg_item("ok")]])
     result = client._responses("q")
     names = {tool["name"] for tool in result["tools"]}
-    assert names == {"browse_documents", "get_document",
-                     "get_document_structure", "get_page_content"}
+    assert names == set(tool_names())
     assert all(tool["type"] == "function" for tool in result["tools"])
     assert result["instructions"].startswith(CHAT_HEADER)
     # No transport echo attached here, so these are the fallbacks.
