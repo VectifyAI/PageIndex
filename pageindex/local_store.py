@@ -155,11 +155,9 @@ class DocStore:
         return locked(self._root)
 
     # ── documents ──
-    def add_pdf(self, doc_id: str, pdf: str,
-                collection_id: "str | None" = None) -> "list[str] | None":
-        """Keeps the PDF under an id ``save_document`` then makes a document of, in the
-        collection that its meta names too. Returns its pages' texts, when the store
-        reads them itself."""
+    def add_pdf(self, doc_id: str, pdf: str) -> "list[str] | None":
+        """Keeps the PDF under an id ``save_document`` then makes a document of. Returns
+        its pages' texts, when the store reads them itself."""
         from pypdfium2 import PdfiumError
         doc_dir = self._docs / doc_id
         doc_dir.mkdir(parents=True)

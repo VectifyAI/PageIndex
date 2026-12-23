@@ -61,7 +61,8 @@ def _pictures(client, name, **arguments):
 
 
 def _paths(answer):
-    return [document["path"] for document in answer["documents"]]
+    return [document.get("path") or (document["collection"], document["name"])
+            for document in answer["documents"]]
 
 
 # ── which store a storage path has ──
@@ -351,7 +352,8 @@ def test_the_tools_pick_documents_by_metadata(client, submit):
     submit("e.pdf", collection_id=papers, metadata={"topic": "rice"})
 
     schema = _run(client, "get_metadata_schema")
-    assert schema["documents"] == 4
+    assert schema["documents"] == 5
+    assert schema["fields"]["topic"]["values"] == [{"value": "rice", "documents": 1}]
     assert schema["fields"]["tags"] == {
         "type": "array", "items": {"type": "string"}, "documents": 1,
         "values": [{"value": "x", "documents": 1}, {"value": "y", "documents": 1}]}
@@ -368,21 +370,28 @@ def test_the_tools_pick_documents_by_metadata(client, submit):
     assert (_paths(page), page["total"]) == (["b.pdf"], 2)
     assert page["documents"][0]["metadata"]["tags"] == ["x", "y", "x"]
     assert _run(client, "browse_documents", recursive=True, order_by="year",
-                limit=1)["total"] == 4
+                limit=1)["total"] == 5
     assert listed(filter='{"year": {"$gte": 2000}}', recursive=True) == ["Old/c.pdf", "b.pdf"]
+    assert listed(filter='{"topic": "rice"}', recursive=True) == [("Papers", "e.pdf")]
     assert _run(client, "browse_documents", collection="Papers",
                 filter='{"topic": "rice"}')["documents"][0]["name"] == "e.pdf"
-    found, = _run(client, "search_documents", questions=["apples"],
-                  filter='{"company": "Apple"}')["results"]
-    assert _paths(found) == ["Old/c.pdf"]
+    for wanted, path in (({"company": "Apple"}, "Old/c.pdf"),
+                         ({"topic": "rice"}, ("Papers", "e.pdf"))):
+        found, = _run(client, "search_documents", questions=["apples"],
+                      filter=json.dumps(wanted))["results"]
+        assert _paths(found) == [path]
     for tool, more in (("browse_documents", {}), ("browse_documents", {"recursive": True}),
                        ("search_documents", {"questions": ["apples"]})):
         none = _run(client, tool, filter='{"company": "Sony"}', **more)
         assert "get_metadata_schema()" in json.dumps(none["next_steps"]), (tool, more)
 
-    assert listed(recursive=True, order_by="name") == ["A.pdf", "b.pdf", "Old/c.pdf", "d.pdf"]
-    assert listed(recursive=True, order_by="-year") == ["A.pdf", "b.pdf", "Old/c.pdf", "d.pdf"]
-    assert listed(recursive=True, order_by="year") == ["Old/c.pdf", "b.pdf", "A.pdf", "d.pdf"]
+    inside = ("Papers", "e.pdf")
+    assert listed(recursive=True, order_by="name") == [
+        "A.pdf", "b.pdf", "Old/c.pdf", "d.pdf", inside]
+    assert listed(recursive=True, order_by="-year") == [
+        "A.pdf", "b.pdf", "Old/c.pdf", inside, "d.pdf"]
+    assert listed(recursive=True, order_by="year") == [
+        "Old/c.pdf", "b.pdf", "A.pdf", inside, "d.pdf"]
     assert listed(order_by="-page_count", limit=1) == ["A.pdf"]
     assert listed(recursive=True, order_by="created_at", limit=1, offset=1) == ["A.pdf"]
     for wrong in ({"filter": "year > 2020"}, {"filter": '{"year": {"$near": 1}}'},
@@ -399,15 +408,17 @@ def test_library_context(client, submit):
            metadata={"company": "3M", "year": 2024})
     submit("b.pdf", metadata={"company": "Apple", "year": 2019, "tags": ["x"],
                               "draft": True})
-    client.create_collection("Papers", "On rice")
+    papers = client.create_collection("Papers", "On rice")["collection"]["id"]
+    submit("c.pdf", collection_id=papers, metadata={"topic": "rice"})
     assert client.library_context() == """\
-The library holds 2 document(s) outside its collections.
+The library holds 3 document(s).
 Its folders, each with how many documents are in it and under it:
 - Research (1)
 - Research/2024 (1)
 Its collections, each with how many documents it has:
-- Papers (0): On rice
-The metadata of the documents in its folders, for `filter` and `order_by`:
+- Papers (1): On rice
+The metadata of its documents, for `filter` and `order_by`:
+- "topic" (string, in 1): "rice"
 - "company" (string, in 2): "3M", "Apple"
 - "year" (number, in 2): 2019 to 2024
 - "tags" (list of string, in 1): "x"
@@ -425,7 +436,20 @@ def test_the_tools_in_a_collection(client, submit):
         {"name": "Papers", "description": None, "file_count": 1},
         {"name": "年报 2024", "description": "Annual reports", "file_count": 1}]
 
-    assert _paths(_run(client, "browse_documents", recursive=True)) == ["outside.pdf"]
+    # The library's own level shows them beside its folders, with their documents
+    # when it lists every one; a folder has none.
+    root = _run(client, "browse_documents")
+    assert _paths(root) == ["outside.pdf"]
+    assert root["collections"] == _run(client, "list_collections")["collections"]
+    assert "1 document(s)" in root["next_steps"]["summary"]
+    assert "2 collection(s)" in root["next_steps"]["summary"]
+    every = _run(client, "browse_documents", recursive=True)
+    assert "collections" not in every and _paths(every) == [
+        ("Papers", "other.pdf"), ("年报 2024", "harvest.pdf"), "outside.pdf"]
+    client.create_folder("Empty")
+    for scope in ({"path": "Empty"}, {"path": "Empty", "recursive": True}):
+        nothing = _run(client, "browse_documents", **scope)
+        assert "collections" not in nothing and nothing["documents"] == []
     listing = _run(client, "browse_documents", collection="年报 2024")
     document, = listing["documents"]
     assert "folders" not in listing and "path" not in document
@@ -433,8 +457,15 @@ def test_the_tools_in_a_collection(client, submit):
     found, = _run(client, "search_documents", questions=["harvest costs"],
                   collection="年报 2024")["results"]
     assert [d["name"] for d in found["documents"]] == ["harvest.pdf"]
-    found, = _run(client, "search_documents", questions=["harvest costs"])["results"]
-    assert _paths(found) == ["outside.pdf"]
+    everywhere = _run(client, "search_documents", questions=["harvest costs", "apples"])
+    named, alike = map(_paths, everywhere["results"])
+    assert named == [("年报 2024", "harvest.pdf")]
+    assert set(alike) == {named[0], ("Papers", "other.pdf"), "outside.pdf"}
+    assert "`collection`" in everywhere["next_steps"]["options"][0]
+    for scope in ({"path": "Empty"}, {"recursive": False}):
+        found, = _run(client, "search_documents", questions=["harvest costs"],
+                      **scope)["results"]
+        assert _paths(found) == ([] if "path" in scope else ["outside.pdf"])
 
     here = {"collection": "年报 2024", "doc_name": "harvest.pdf"}
     details = _run(client, "get_document", **here)
@@ -455,6 +486,8 @@ def test_the_tools_in_a_collection(client, submit):
                             ({**here, "path": "harvest.pdf"}, "INVALID_INPUT")):
         assert _run(client, "get_document", **arguments)["errorCode"] == code, arguments
 
+    refused = _run(client, "remove_document", paths=["harvest.pdf"])["results"]
+    assert [row["status"] for row in refused] == ["not_found"]
     removed = _run(client, "remove_document", collection="年报 2024",
                    doc_names=["harvest.pdf", "outside.pdf"])["results"]
     assert [row["status"] for row in removed] == ["deleted", "not_found"]
@@ -619,6 +652,18 @@ def test_search_documents_leaves_out_those_that_match_far_less(client, submit):
     assert any("top_k" in option for option in found["next_steps"]["options"])
     every = _run(client, "search_documents", top_k=5, **question)
     assert _paths(every["results"][0]) == ["orchard.pdf", "visitors.pdf"]
+
+
+def test_a_small_collection_is_scored_as_the_rest_of_the_library(client, submit):
+    # How rare a word is, which its score is by, is counted over the whole library:
+    # in a small collection no word is rare.
+    submit("report.pdf", ["The lease of the warehouse is short.", *[TEXT] * 7])
+    contracts = client.create_collection("Contracts")["collection"]["id"]
+    submit("acme.pdf", ["The lease of the warehouse in Reno with Acme ends in May.",
+                        "Signed by both."], collection_id=contracts)
+    found, = _run(client, "search_documents", questions=[
+        "When does the lease of the warehouse in Reno with Acme end?"])["results"]
+    assert _paths(found)[0] == ("Contracts", "acme.pdf")
 
 
 def test_search_documents_by_their_descriptions(client, submit, monkeypatch):

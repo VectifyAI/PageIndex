@@ -176,7 +176,7 @@ class LocalAPI:
         from .utils import LLMRetriesExhausted, remove_fields, run_off_loop
         try:
             # Before the model calls: a PDF the store cannot keep costs none.
-            stored_texts = self._store.add_pdf(doc_id, file_path, collection_id)
+            stored_texts = self._store.add_pdf(doc_id, file_path)
         except Exception as e:
             raise PageIndexAPIError(
                 f"Failed to submit document: could not keep the PDF: {e}") from e

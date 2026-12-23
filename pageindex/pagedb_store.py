@@ -1,7 +1,8 @@
 """Local documents kept in PageDB, whose collection is a folder of PDFs with folders of
 its own: ``pip install "pageindex[pagedb]"``. The methods are those of local_store's
-DocStore. One PageDB collection is the library and its folders; each of the SDK's
-collections, which have none, is another beside it, named by its id.
+DocStore. One PageDB collection is the whole library, as PageDB scores a page against
+the others of its collection only: what is in one of the SDK's collections is under a
+folder named by its id, which ``folders`` leaves out.
 
 The library may also be one that another program keeps, whose documents may be
 waiting to be processed, or have an outline still being built."""
@@ -46,40 +47,28 @@ class PageDBStore:
     def exists(self) -> bool:
         return (self._folder / "collection.db").is_file()
 
-    def _database(self):
+    def _collection(self):
         import pagedb
-        return pagedb.PageDB(self._folder.parent)
-
-    def _collection(self, collection_id: "str | None" = None):
-        """PageDB's collection for one of the SDK's, or for the library."""
-        return self._database().create_collection(
-            collection_id or self._folder.name, exist_ok=True)
-
-    def _every(self) -> list:
-        """PageDB's collection for the library, and for each of the SDK's."""
-        return [self._collection(collection_id) for collection_id in
-                (None, *self.collections())] if self.exists() else []
+        return pagedb.PageDB(self._folder.parent).create_collection(
+            self._folder.name, exist_ok=True)
 
     def _document(self, doc_id: str):
         """The document, or None when there is none, or none yet."""
-        if not isinstance(doc_id, str):
+        if not isinstance(doc_id, str) or not self.exists():
             return None
         import pagedb
-        for collection in self._every():
-            try:
-                document = collection.get_document(doc_id)
-            except pagedb.NotFoundError:
-                continue
-            return None if document.metadata.get(_OURS) == {} else document
-        return None
+        try:
+            document = self._collection().get_document(doc_id)
+        except pagedb.NotFoundError:
+            return None
+        return None if document.metadata.get(_OURS) == {} else document
 
     def lock(self):
         return locked(self._folder.parent)
 
     # ── documents ──
-    def add_pdf(self, doc_id: str, pdf: str,
-                collection_id: "str | None" = None) -> "list[str] | None":
-        collection = self._collection(collection_id)
+    def add_pdf(self, doc_id: str, pdf: str) -> "list[str] | None":
+        collection = self._collection()
         # name_fields: found by its description beside its file name, not by the PDF's own
         # title, PageDB's default, which is often a number or that of another file.
         collection.configure(max_side=PAGE_SIDE, name_fields=[f"{_OURS}.description"])
@@ -89,7 +78,7 @@ class PageDBStore:
 
     def save_document(self, doc_id: str, meta: dict, tree: list, pages: list) -> None:
         """Of the document ``add_pdf`` left: PageDB has the pages already."""
-        document = self._collection(meta["collectionId"]).get_document(doc_id)
+        document = self._collection().get_document(doc_id)
         document.set_outline(_encodable(tree))
         document.move(_path(meta))
         document.update_metadata({_OURS: _encodable({
@@ -130,19 +119,21 @@ class PageDBStore:
 
     def list_metas(self) -> "list[dict]":
         # Last added first: another program's may have been added in the same second.
-        return [_meta(document) for collection in self._every()
-                for document in reversed(collection.list_documents())
-                if document.metadata.get(_OURS) != {}]
+        return [_meta(document) for document in reversed(self._collection().list_documents())
+                if document.metadata.get(_OURS) != {}] if self.exists() else []
 
     def delete_document(self, doc_id: str) -> bool:
-        return any(collection.delete_document(doc_id) for collection in self._every())
+        return self.exists() and self._collection().delete_document(doc_id)
 
     # ── folders ──
     def folders(self) -> "list[str]":
+        collections = self.collections()
+
         def paths(tree):
             for folder in tree["folders"].values():
-                yield folder["path"]
-                yield from paths(folder)
+                if folder["path"] not in collections:
+                    yield folder["path"]
+                    yield from paths(folder)
         return sorted(paths(self._collection().get_folder_tree())) if self.exists() else []
 
     def create_folder(self, path: str) -> None:
@@ -160,7 +151,11 @@ class PageDBStore:
         _write_json_atomic(self._collections, {**self.collections(), collection_id: row})
 
     def delete_collection(self, collection_id: str) -> None:
-        self._database().delete_collection(collection_id)
+        import pagedb
+        try:
+            self.delete_folder(collection_id)
+        except pagedb.NotFoundError:
+            pass  # it never had a document
         _write_json_atomic(self._collections, {
             key: row for key, row in self.collections().items() if key != collection_id})
 
@@ -168,22 +163,18 @@ class PageDBStore:
     def search(self, questions: "list[str]", doc_ids: "list[str]") -> list:
         if not doc_ids:
             return [[] for _ in questions]
-        collections = self._every()
+        collection = self._collection()
         # No limit: a range of pages may be picked from these, and none be of the best.
-        return [sorted(((hit.doc_id, hit.page, hit.score) for collection in collections
-                        for hit in collection.bm25_search_pages(
-                            without_common_words(question), doc_ids=doc_ids,
-                            limit=sys.maxsize)), key=lambda hit: -hit[2])
+        return [[(hit.doc_id, hit.page, hit.score) for hit in collection.bm25_search_pages(
+                    without_common_words(question), doc_ids=doc_ids, limit=sys.maxsize)]
                 for question in questions]
 
     def search_names(self, questions: "list[str]", doc_ids: "list[str]") -> list:
         if not doc_ids:
             return [{} for _ in questions]
-        collections = self._every()
-        return [dict(hit for collection in collections
-                     for hit in collection.bm25_search_names(
-                         without_common_words(question), doc_ids=doc_ids,
-                         limit=sys.maxsize))
+        collection = self._collection()
+        return [dict(collection.bm25_search_names(
+                    without_common_words(question), doc_ids=doc_ids, limit=sys.maxsize))
                 for question in questions]
 
     def picture_pages(self, doc_id: str) -> "list[int]":
@@ -217,11 +208,12 @@ def open_library(path) -> PageDBStore:
 
 
 def _path(meta: dict) -> str:
-    return "/".join(filter(None, (meta.get("folderId"), meta["name"])))
+    return "/".join(filter(None, (
+        meta.get("collectionId") or meta.get("folderId"), meta["name"])))
 
 
 def _meta(document) -> dict:
-    ours = document.metadata.get(_OURS)
+    ours = document.metadata.get(_OURS) or {}
     status = document.status
     return {
         "id": document.id,
@@ -231,7 +223,8 @@ def _meta(document) -> dict:
         "error": document.error,
         "createdAt": document.created_at,
         "pageNum": document.page_count or 0,
-        "folderId": document.path.rpartition("/")[0] or None,
+        "folderId": (None if ours.get("collectionId") else
+                     document.path.rpartition("/")[0] or None),
         **(ours or {"metadata": document.metadata or None}),
     }
 
