@@ -704,6 +704,7 @@ def test_as_openai_tools_cloud_object_params_survive(monkeypatch):
     assert len(tools) == 1
     assert tools[0].params_json_schema == schema
     assert tools[0].params_json_schema is not schema  # copied, not aliased
+    assert [tool.__name__ for tool in cloud.agent_tools()] == ["get_document_image"]
 
 
 def _claude_session(server, *requests):
