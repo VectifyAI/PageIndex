@@ -289,7 +289,7 @@ An MCP client may start the server in another folder, so give the full path. The
 client = PageIndexClient(search_api_key="YOUR_API_KEY")
 ```
 
-Your library stays on your machine. Each search sends the PageIndex API the text of the pages it looks at, and pictures of those that are scans or charts. The API scores them and does not store them. A search costs what it does on PageIndex Cloud: by the page inside a document, by the document across a library.
+Your library stays on your machine. Each search sends the PageIndex API the text of the pages it looks at, and pictures of those that are scans or charts. A search across documents also sends the name and metadata of each one. The API scores what it is sent and does not store it. A search costs what it does on PageIndex Cloud: by the page inside a document, by the document across a library.
 
 For an MCP client, add `--search-by-meaning` to `pageindex mcp` and set `PAGEINDEX_API_KEY` in its environment.
 

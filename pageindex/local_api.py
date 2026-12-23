@@ -502,7 +502,7 @@ class LocalAPI:
             {"page": page["page_index"],
              "text": (page.get("markdown") or "")[:_JUDGED_PAGE_CHARACTERS],
              **self._picture(doc_id, page["page_index"], pictured)}
-            for page in self._store.get_pages(doc_id) or []
+            for page in self._require_pages(doc_id, "Failed to search pages")
             if first <= page["page_index"] <= last))
 
     def judge_documents(self, documents: list[dict], questions: list[str],

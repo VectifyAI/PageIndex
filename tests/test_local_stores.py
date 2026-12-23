@@ -936,6 +936,14 @@ def test_a_refused_search_by_meaning_says_why(client, submit, judge):
         assert "Insufficient credits" in _run(client, name, questions=["pears"], **more)["error"]
 
 
+def test_pages_that_cannot_be_read_are_not_said_to_be_searched(
+        client, submit, judge, monkeypatch):
+    submit()
+    monkeypatch.setattr(type(client._api._store), "get_pages", lambda self, doc_id: None)
+    found = _run(client, "search_pages", path="report.pdf", questions=["pears"])
+    assert "unreadable" in found["error"] and not judge.sent
+
+
 @pytest.mark.parametrize("relevance, top_k, expected", [
     ([0.1, 0.6, 0.24, 0.3], None, ([1, 3], [2, 0])),
     ([0.1, 0.31, 0.24, 0.0], None, ([1, 2], [0])),  # few, and none clearly likely

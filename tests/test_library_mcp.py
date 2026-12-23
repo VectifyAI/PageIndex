@@ -135,6 +135,17 @@ def test_search_by_meaning_needs_a_key(tmp_path, monkeypatch, capsys):
     assert "PAGEINDEX_API_KEY" in capsys.readouterr().err
 
 
+def test_the_key_to_search_by_meaning_is_taken_without_its_newline(monkeypatch):
+    """Requests refuses a header with one, in an error that quotes the key to the agent."""
+    keys = []
+    monkeypatch.setattr("pageindex.local_store.open_store",
+                        lambda path: SimpleNamespace(exists=lambda: True))
+    monkeypatch.setattr("pageindex.library_mcp.serve", lambda store, key: keys.append(key))
+    monkeypatch.setenv("PAGEINDEX_API_KEY", " search-key\n")
+    assert cli.main(["mcp", "--search-by-meaning"]) == 0
+    assert keys == ["search-key"]
+
+
 async def _talk(*options):
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client

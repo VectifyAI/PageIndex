@@ -15,7 +15,7 @@ def _mcp(arguments) -> None:
     from .pagedb_store import open_library
     search_api_key = None
     if arguments.search_by_meaning:
-        search_api_key = os.environ.get("PAGEINDEX_API_KEY")
+        search_api_key = os.environ.get("PAGEINDEX_API_KEY", "").strip()
         if not search_api_key:
             raise PageIndexAPIError("--search-by-meaning needs a PageIndex API key in the "
                                     "PAGEINDEX_API_KEY environment variable.")
@@ -46,8 +46,8 @@ def main(argv: "list[str] | None" = None) -> int:
                        help="the folder of a PageDB collection that another program keeps")
     mcp.add_argument("--search-by-meaning", action="store_true",
                      help="search with the PageIndex API, by the key in PAGEINDEX_API_KEY: "
-                          "each search sends it the pages it looks at, and is priced as a "
-                          "cloud search")
+                          "each search sends it the pages it looks at, or each document's "
+                          "name, metadata and first pages, and is priced as a cloud search")
     mcp.set_defaults(run=_mcp)
     arguments = parser.parse_args(argv)
     try:

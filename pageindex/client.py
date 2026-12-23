@@ -582,9 +582,11 @@ class PageIndexClient:
         search_api_key (str, optional): Local documents only. A PageIndex
             API key, for the agent to search them by meaning instead of by
             words. A search then sends the API the text of the pages it
-            looks at, and pictures of those that are scans or charts; they
-            are not stored there. It costs what a cloud search does: by the
-            page in search_pages, by the document in search_documents.
+            looks at, and pictures of those that are scans or charts.
+            search_documents also sends the name and metadata of each
+            document. None of it is stored there. It costs what a cloud
+            search does: by the page in search_pages, by the document in
+            search_documents.
 
     PageIndexCloudClient / PageIndexLocalClient pin the index side at
     construction instead of inferring it from api_key.
