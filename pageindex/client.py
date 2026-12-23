@@ -2615,6 +2615,8 @@ class PageIndexClient:
                 whose metadata meets it, e.g. ``{"year": {"$gte": 2023}}``.
                 A key alone is equality; the operators are $eq, $ne, $in,
                 $gt, $gte, $lt, $lte, and $and / $or over a list of filters.
+                In local mode a key may have several at once, and a list
+                meets a condition when one of its items does.
 
         Returns:
             dict: {'documents': [...], 'total', 'limit', 'offset'}.

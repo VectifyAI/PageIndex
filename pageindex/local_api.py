@@ -734,20 +734,27 @@ def _in_folder(folder_id: str | None, folder: str, recursive: bool) -> bool:
 
 def _fields(documents: list[dict]) -> dict[str, dict]:
     """The metadata fields of documents, each with its type, how many documents have it
-    and its values: a number's least and greatest, a string's 20 commonest. In a
-    collection a field has one type; elsewhere this is the commonest."""
-    values: dict[str, dict[str, list]] = {}
+    and its values: a number's least and greatest, a string's 20 commonest, by the
+    documents that have them. In a collection a field has one type; elsewhere this is
+    the commonest, and may be a list."""
+    values: dict[str, dict[tuple, list]] = {}
     for meta in documents:
         for key, value in (meta.get("metadata") or {}).items():
-            if kind := _type(value):
-                values.setdefault(key, {}).setdefault(kind, []).append(value)
+            items = _items(value)
+            kind = _type(items[0]) if items else None
+            if kind:
+                values.setdefault(key, {}).setdefault((isinstance(value, list), kind), []).append(
+                    {item for item in items if _type(item) == kind})
     fields = {}
     for key, kinds in values.items():
-        kind, found = max(kinds.items(), key=lambda item: len(item[1]))
-        fields[key] = field = {"type": kind, "documents": len(found)}
-        if field["type"] == "number":
+        (listed, kind), sets = max(kinds.items(), key=lambda item: len(item[1]))
+        fields[key] = field = {
+            **({"type": "array", "items": {"type": kind}} if listed else {"type": kind}),
+            "documents": len(sets)}
+        found = [item for items in sets for item in items]
+        if kind == "number":
             field.update(min=min(found), max=max(found))
-        elif field["type"] == "string":
+        elif kind == "string":
             commonest = sorted(Counter(found).items(), key=lambda kv: (-kv[1], kv[0]))
             field["values"] = [{"value": value, "documents": count}
                                for value, count in commonest[:20]]
@@ -766,13 +773,19 @@ def _type(value) -> str | None:
             else "string" if isinstance(value, str) else None)
 
 
+def _items(value) -> list:
+    """What a condition is tried on: a list's items, or the value."""
+    return value if isinstance(value, list) else [value]
+
+
 _RANGES = {"$gt": operator.gt, "$gte": operator.ge, "$lt": operator.lt, "$lte": operator.le}
 
 
 def _filter(wanted) -> Callable[[dict], bool]:
     """Whether a document's metadata meets a filter: the function that tells. As on the
     cloud, one with a mistake in it raises ValueError, and $ne holds for a document
-    without the key."""
+    without the key. The cloud takes one operator for a key, and has no lists: here a
+    key takes several, and a list meets a condition when one of its items does."""
     if not isinstance(wanted, dict) or not wanted:
         raise ValueError("a metadata filter is a dict (a JSON object), not empty")
     tests: list[Callable[[dict], bool]] = []
@@ -796,9 +809,12 @@ def _joined(join, tests) -> Callable[[dict], bool]:
 def _condition(key: str, condition) -> Callable[[dict], bool]:
     if not isinstance(condition, dict):
         condition = {"$eq": condition}
-    if len(condition) != 1:
-        raise ValueError(f"the filter for {key!r} takes one operator: join two with $and")
-    (sign, value), = condition.items()
+    if not condition:
+        raise ValueError(f"the filter for {key!r} has no operator")
+    return _joined(all, [_comparison(key, *one) for one in condition.items()])
+
+
+def _comparison(key: str, sign: str, value) -> Callable[[dict], bool]:
     values = value if sign == "$in" else [value]
     if not isinstance(values, list) or not values or None in map(_type, values):
         raise ValueError(f"{sign} for {key!r} takes " + (
@@ -807,12 +823,14 @@ def _condition(key: str, condition) -> Callable[[dict], bool]:
     if sign in ("$eq", "$in", "$ne"):
         # 1 == True in Python, and not in JSON.
         listed = [(_type(value), value) for value in values]
-        return lambda metadata: (
-            (_type(metadata.get(key)), metadata.get(key)) in listed) != (sign == "$ne")
+        return lambda metadata: any(
+            (_type(item), item) in listed for item in _items(metadata.get(key))
+        ) != (sign == "$ne")
     if sign not in _RANGES or _type(value) == "boolean":
         raise ValueError(f"{sign} for {key!r}: unknown, or not for a boolean")
-    return lambda metadata: (_type(metadata.get(key)) == _type(value)
-                             and _RANGES[sign](metadata[key], value))
+    return lambda metadata: any(
+        _type(item) == _type(value) and _RANGES[sign](item, value)
+        for item in _items(metadata.get(key)))
 
 
 def _check_metadata(metadata, error_prefix: str) -> None:

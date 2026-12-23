@@ -2602,7 +2602,8 @@ def test_live_cloud_envelope_field_parity(tmp_path):
 
     for name in cloud:
         assert cloud[name].get("success") is True, name
-        missing = set(local[name]) - set(cloud[name])
+        # `total` is a local addition.
+        missing = set(local[name]) - set(cloud[name]) - {"total"}
         assert not missing, (name, missing)
         assert (set(local[name]["next_steps"])
                 <= set(cloud[name]["next_steps"]) | {"auto_retry"}), name
