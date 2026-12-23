@@ -221,7 +221,7 @@ class LocalAPI:
                 "createdAt": _now_iso(),
                 "pageNum": len(page_texts),
                 # At the library root if its folder was deleted meanwhile.
-                "folderId": folder if folder in self._store.folders() else None,
+                "folderId": folder if folder and folder in self._store.folders() else None,
                 "metadata": metadata,
                 "mode": mode,
             }
