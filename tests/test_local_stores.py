@@ -435,6 +435,25 @@ def test_get_folder_structure(client, submit):
     assert _run(client, "get_folder_structure", path="None")["errorCode"] == "NOT_FOUND"
 
 
+@pytest.mark.parametrize("damaged", ["", '["Resea', "\udcff"])
+def test_a_list_of_folders_that_cannot_be_read_is_not_written_over(
+        kind, client, submit, tmp_path, damaged):
+    if kind == "pagedb":
+        pytest.skip("PageDB keeps its folders itself")
+    client.create_folder("Research")
+    folders = tmp_path / "store" / "folders.json"
+    folders.write_bytes(damaged.encode("utf-8", "surrogateescape"))
+    before = folders.read_bytes()
+    for change in (lambda: client.create_folder("New"), client.list_folders,
+                   lambda: client.delete_folder("Research"),
+                   lambda: submit("in.pdf", folder_id="Research")):
+        with pytest.raises(PageIndexAPIError, match="folders.json"):
+            change()
+    assert folders.read_bytes() == before
+    # Told only once the document is indexed, it would have cost the model calls.
+    assert client.get_document(submit())["folderId"] is None
+
+
 def test_update_document(client, submit):
     doc_id = submit(metadata={"year": 2025, "draft": True})
     client.create_folder("Archive")
@@ -583,6 +602,15 @@ def test_search_finds_words_of_languages_without_spaces(question, pages):
     assert [page for _, page, _ in hits] == pages
     found = {page: texts[page - 1] for page in pages}
     assert passages(question, found) == found
+
+
+@pytest.mark.parametrize("question", ["significant offices", "signiﬁcant oﬃces"])
+def test_search_reads_a_ligature_as_its_letters(question):
+    text = "A signiﬁcant lease of oﬃces, 3×10⁸ dollars"
+    hits, = search([question], [("d", 1, text), ("d", 2, "A lease")])
+    assert [page for _, page, _ in hits] == [1]
+    # Only ligatures are: 10⁸ is not to be read as 108.
+    assert passages(question, {1: text}) == {1: "A significant lease of offices, 3×10⁸ dollars"}
 
 
 def test_a_page_found_by_another_form_of_a_word_has_its_beginning_as_passage():
