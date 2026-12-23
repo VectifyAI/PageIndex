@@ -6,7 +6,7 @@ library, folders and name, as on the cloud's MCP server. The tools only read, an
 need no LLM: search is by words, and an outline is one stored with the document.
 
 ``agent_tools`` is the other set of local tools, which a chat in this process calls
-on a PageIndexClient, by ``doc_name``.
+on a PageIndexClient, by ``path`` too.
 """
 from __future__ import annotations
 
