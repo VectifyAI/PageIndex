@@ -267,6 +267,20 @@ def _scope_documents(documents: list[dict[str, Any]],
     return [doc for doc in documents if doc.get("id") in allowed_ids]
 
 
+def _similar_paths(documents: list[dict[str, Any]], path: str) -> list[str]:
+    """The files with path's name in another folder first, then whatever reads alike."""
+    name = str(path).rsplit("/", 1)[-1]
+    return list(dict.fromkeys(
+        [doc["path"] for doc in documents if doc.get("name") == name]
+        + difflib.get_close_matches(str(path), [doc["path"] for doc in documents],
+                                    n=_SIMILAR_NAMES_LIMIT, cutoff=0.5)
+    ))[:_SIMILAR_NAMES_LIMIT]
+
+
+def _did_you_mean(similar: list[str]) -> str:
+    return "Did you mean: " + ", ".join(f'"{name}"' for name in similar) + "?"
+
+
 def _resolve_document(
     client, path: str,
     documents: Optional[list[dict[str, Any]]] = None,
@@ -293,11 +307,13 @@ def _resolve_document(
                  or [doc for doc in documents if doc["name"] == path])
         if len(found) == 1:
             return found[0], None
+        similar = [doc["path"] for doc in found] or _similar_paths(documents, path)
         return None, _failure(
             f'{len(found)} documents in collection "{collection}" are named "{path}"'
-            if found else f'Document not found in collection "{collection}": "{path}"',
+            if found else f'Document not found in collection "{collection}": "{path}"'
+            + (f". {_did_you_mean(similar)}" if similar else ""),
             {"collection": collection, "doc_name": path,
-             **({"similar_files": [doc["path"] for doc in found]} if found else {})},
+             **({"similar_files": similar} if similar else {})},
             {
                 "summary": ("Several documents of this collection have this file name."
                             if found else
@@ -313,19 +329,12 @@ def _resolve_document(
     matches = [doc for doc in documents if doc["path"] == path]
     if matches:
         return max(matches, key=lambda d: d.get("createdAt") or ""), None
-    # The file by its name in another folder first, then whatever reads alike.
-    name = str(path).rsplit("/", 1)[-1]
-    named = [doc for doc in documents if doc.get("name") == name]
-    if name == path and len(named) == 1:
+    named = [doc for doc in documents if doc.get("name") == path]
+    if len(named) == 1:
         return named[0], None
-    similar = list(dict.fromkeys(
-        [doc["path"] for doc in named]
-        + difflib.get_close_matches(str(path), [doc["path"] for doc in documents],
-                                    n=_SIMILAR_NAMES_LIMIT, cutoff=0.5)
-    ))[:_SIMILAR_NAMES_LIMIT]
+    similar = _similar_paths(documents, path)
     message = (
-        "Document not found. Did you mean: "
-        + ", ".join(f'"{name}"' for name in similar) + "?"
+        f"Document not found. {_did_you_mean(similar)}"
         if similar else "Document not found or you do not have access to it"
     )
     return None, _failure(
