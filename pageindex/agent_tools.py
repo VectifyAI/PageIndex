@@ -1525,15 +1525,22 @@ def _read_pictures(client, path: str, pages: str, wait_for_completion: bool = Fa
     assert entry is not None
     path = entry["path"] or path
     try:
-        pictures = [block for page in _expand_pages(payload["returned_pages"])
-                    for block in _draw(client, entry["id"], path, page, _region)]
-    except PageIndexAPIError as exc:
+        payload["_pictures"] = [
+            block for page in _expand_pages(payload["returned_pages"])
+            for block in _draw(client, entry["id"], path, page, _region)]
+    except Exception as exc:
+        if _region is None:  # a failure here must not cost the caller the text
+            logger.warning("Page pictures failed for %s", entry["id"], exc_info=True)
+            payload["next_steps"]["options"].insert(
+                0, f"This is the text alone, as the pages could not be drawn: {exc}")
+            return payload, False
+        if not isinstance(exc, PageIndexAPIError):
+            raise
         return _failure(
             f"The pages could not be drawn: {exc}", {"doc_name": path},
             {"summary": "No pictures for this document",
              "options": ['Read its text with read_pages(mode="text")']},
             "NOT_FOUND")
-    payload["_pictures"] = pictures
     return payload, False
 
 
