@@ -213,8 +213,11 @@ def test_an_mcp_client_deletes_documents_only_with_manage(tmp_path, monkeypatch)
     assert client.list_documents()["total"] == 0
 
 
-def test_manage_is_not_for_another_programs_library(collection, capsys):
-    assert cli.main(["mcp", "--manage", "--library", str(collection.path)]) == 1
+@pytest.mark.parametrize("library", [None, ""])  # "" as from a variable that is not set
+def test_manage_is_not_for_another_programs_library(library, collection, capsys):
+    if library is None:
+        library = str(collection.path)
+    assert cli.main(["mcp", "--manage", "--library", library]) == 1
     assert "deleted by the program that keeps it" in capsys.readouterr().err
 
 

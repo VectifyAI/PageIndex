@@ -26,7 +26,7 @@ def _mcp(arguments) -> int:
     from .library_mcp import serve
     from .local_store import open_store
     from .pagedb_store import open_library
-    if arguments.library:
+    if arguments.library is not None:
         if arguments.manage:
             raise PageIndexAPIError("--manage is for --storage-path: the documents of a "
                                     "--library are deleted by the program that keeps it.")
