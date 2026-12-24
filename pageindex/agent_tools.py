@@ -778,7 +778,7 @@ def _list_documents(client, path: str = "", folder_id: str = "root",
                         "INVALID_INPUT")
 
     folders, collections = [], []
-    if filter:
+    if filter not in (None, ""):
         scope["filter"] = _as_object(filter)
     if _allowed_ids is None and not order_by:
         listing = client.list_documents(limit=limit, offset=offset, **scope)
@@ -1047,7 +1047,7 @@ def _search_documents(client, questions: list[str], top_k: Optional[int] = None,
                                   _allowed_ids)
     if error is not None:
         return error
-    if filter:
+    if filter not in (None, ""):
         scope["filter"] = _as_object(filter)
     documents = _scope_documents(_all_documents(client, **scope), _allowed_ids)
     ready = {doc["id"]: doc for doc in documents if doc["status"] == "completed"}
