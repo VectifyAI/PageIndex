@@ -51,8 +51,8 @@ def search_api(api_key: str | None, base_url: str):
     """The API that searches by meaning, given the key for it."""
     if api_key is None:
         return None
-    from .cloud_api import CloudAPI
-    return CloudAPI(SimpleNamespace(api_key=api_key, BASE_URL=base_url))
+    from .cloud_api import CloudAPI, clean_key
+    return CloudAPI(SimpleNamespace(api_key=clean_key(api_key), BASE_URL=base_url))
 
 
 class LocalAPI:

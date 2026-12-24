@@ -69,14 +69,16 @@ def test_empty_api_key_raises():
 
 
 @pytest.mark.parametrize("arguments", [
-    lambda key: {"api_key": key}, lambda key: {"index": {"api_key": key}}])
+    lambda key: {"api_key": key}, lambda key: {"index": {"api_key": key}},
+    lambda key: {"api_key": key, "storage": "local"}])
 def test_a_key_that_no_request_can_send_is_refused_unquoted(arguments):
     for wrong in ("pi-SECRET\n123", "pi-SECRET 123", "“pi-SECRET”", " \n"):
         with pytest.raises(PageIndexAPIError, match="not a PageIndex API key") as raised:
             PageIndexClient(**arguments(wrong))
         assert "SECRET" not in str(raised.value)
     client = PageIndexClient(**arguments(" pi-SECRET-123\n"))
-    assert client._api._headers() == {"api_key": "pi-SECRET-123"}
+    api = getattr(client._api, "_search_api", client._api)
+    assert api._headers() == {"api_key": "pi-SECRET-123"}
 
 
 def test_cloud_rejects_local_args():
