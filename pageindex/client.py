@@ -1045,7 +1045,7 @@ class PageIndexClient:
                 "standard" (the default), a model reading each page, at $1
                 flat and $2 hierarchical; "pro", our most accurate model, at
                 $3 flat and $5 hierarchical.
-            path (str, optional): Local-only for now, with ``collection_id``:
+            path (str, optional): With ``collection_id``:
                 where the document goes in the collection, folders and name,
                 ``"2024/Q3/report.pdf"``. A collection has the folders its
                 documents' paths name, and no others. Without it, the document
@@ -1061,7 +1061,9 @@ class PageIndexClient:
         Returns:
             dict: {'doc_id': ..., 'name': ...}. 'name' is the stored document
                 name: a taken name gains a numeric suffix (name_1..name_99)
-                and a UserWarning is emitted; with ``path``, its last part.
+                and a UserWarning is emitted. With ``path`` there is no
+                warning: local, the name is the path's last part; cloud, the
+                name is still the file's, and the path is as given.
                 Older cloud servers omit 'name'.
                 Cloud also returns 'status': "queued". With ``wait=True``,
                 the document as ``wait_document()`` gives it, with 'doc_id'
@@ -1069,23 +1071,16 @@ class PageIndexClient:
                 indexing model's tokens summed over every call, in the Chat
                 Completions usage shape LiteLLM returns.
         """
-        self._local_only(path, "submit_document")
         placed: dict[str, Any] = {} if path is None else {"path": path}
         return self._upload(
             os.fspath(file_path), wait, timeout, mode=mode, beta_headers=beta_headers,
             folder_id=folder_id, metadata=metadata, collection_id=collection_id,
             outline_structure=outline_structure, tier=tier, **placed)
 
-    def _local_only(self, path: Optional[str], method: str) -> None:
-        if path is not None and getattr(self, "api_key", None):
-            raise PageIndexAPIError(
-                f"{method}(path=) is local-only for now: PageIndex Cloud does not "
-                "keep paths in a collection yet.")
-
     def _upload(self, file_path: str, wait: bool, timeout: float = 1800.0,
                 *, stacklevel: int = 3, **options) -> dict[str, Any]:
         result = self._api.submit_document(file_path=file_path, **options)
-        if options.get("path") is None:  # with one, the name is the path's, as asked
+        if options.get("path") is None:  # with one, the document is at the path asked
             _warn_stored_as(file_path, result.get("name"), stacklevel + 1)
         if not wait:
             return result
@@ -2724,7 +2719,7 @@ class PageIndexClient:
                 $gt, $gte, $lt, $lte, and $and / $or over a list of filters.
                 In local mode a key may have several at once, and a list
                 meets a condition when one of its items does.
-            path (str, optional): Local-only for now, with ``collection_id``:
+            path (str, optional): With ``collection_id``:
                 list only the documents in this folder of the collection and
                 in those below it, ``"2024/Q3"``, or the one document at this
                 path. Whole parts are compared, as written: ``"2024"`` takes
@@ -2736,11 +2731,10 @@ class PageIndexClient:
         Each document carries ``path``, its folder chain plus its file
         name, ``"Parent/Child/Q3.pdf"`` — what a flat listing otherwise
         loses. Just the file name at the library root; in a collection,
-        local mode gives the path the document has there, its file name
-        unless ``submit_document(path=)`` said another, and the cloud None,
-        as for a folder reached only through a share of something below it.
+        the path the document has there, its file name unless
+        ``submit_document(path=)`` said another. None for a folder reached
+        only through a share of something below it.
         """
-        self._local_only(path, "list_documents")
         return self._api.list_documents(limit=limit, offset=offset,
                                         folder_id=folder_id, recursive=recursive,
                                         collection_id=collection_id,

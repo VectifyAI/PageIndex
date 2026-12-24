@@ -329,14 +329,6 @@ def test_a_document_has_a_path_in_its_collection(client, submit):
     assert client.list_documents()["total"] == 1
 
 
-def test_a_path_in_a_collection_is_local_only(tmp_path):
-    cloud = PageIndexClient(api_key="pi-test")
-    for call in (lambda: cloud.submit_document(str(tmp_path / "a.pdf"), path="2024/a.pdf"),
-                 lambda: cloud.list_documents(collection_id="col-1", path="2024")):
-        with pytest.raises(PageIndexAPIError, match="local-only"):
-            call()
-
-
 def test_a_library_may_begin_with_a_collection(client, tmp_path):
     client.create_collection("Papers")
     again = PageIndexClient(storage_path=str(tmp_path / "store"))
