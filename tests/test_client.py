@@ -2839,6 +2839,15 @@ def test_an_outline_client_works_through_one_client_or_key(monkeypatch):
         PageOutlineClient(mode="Lokal")
 
 
+@pytest.mark.parametrize("pages", [0, "3--1", "9-3", (0, None), (None, -1), (7, 2), (True, 5), (1.5, 4)])
+def test_search_rejects_invalid_page_bounds_before_reading_the_document(served, pages):
+    client, calls, answers = served
+    answers.to = lambda method, path, kw: (400, {"detail": "unexpected request"})
+    with pytest.raises(PageIndexAPIError, match="positive|first page"):
+        PageSearchClient(client=client).search("revenue?", doc_id="pi-1", pages=pages)
+    assert calls == []
+
+
 def test_a_tuple_of_pages_is_a_range_of_two(served):
     client, calls, _ = served
     for read in (
