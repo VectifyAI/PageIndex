@@ -236,19 +236,21 @@ def _encodable(value):
 
 def _nested(headings: "list[dict]", page_count: int) -> list:
     """PageDB's {title, level, page} headings as a tree. A section ends on the page where
-    the next at its level or above starts, which the two may share, or on the last."""
+    the next at its level or above starts, which the two may share, or on the last. A
+    page that the document does not have counts as none."""
+    pages = [heading["page"] if heading["page"] in range(1, page_count + 1) else None
+             for heading in headings]
     tree: list = []
     above: "list[tuple[int, list]]" = []
     for i, heading in enumerate(headings):
-        level, start = heading["level"], heading["page"]
+        level, start = heading["level"], pages[i]
         while above and above[-1][0] >= level:
             above.pop()
         node = {"title": heading["title"], "start_index": start, "nodes": []}
         if start is not None:
-            later = (headings[j] for j in range(i + 1, len(headings)))
             node["end_index"] = max(start, next(
-                (after["page"] for after in later
-                 if after["level"] <= level and after["page"] is not None), page_count))
+                (pages[j] for j in range(i + 1, len(headings))
+                 if headings[j]["level"] <= level and pages[j] is not None), page_count))
         (above[-1][1] if above else tree).append(node)
         above.append((level, node["nodes"]))
     return tree
