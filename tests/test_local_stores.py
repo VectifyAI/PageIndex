@@ -113,10 +113,12 @@ def test_a_library_from_before_pdfs_were_kept(kind, client, tmp_path):
     assert text["content"][0]["text"] == "The harvest of apples"
     result, pictures = _pictures(client, "read_pages", path="Archive/old.pdf", pages="1")
     assert result["content"] == text["content"] and not pictures
-    assert "Submit it again" in result["next_steps"]["options"][0]
-    assert "Submit it again" in _run(client, "zoom_in", path="Archive/old.pdf",
-                                     page_number=1, bbox=[0, 0, 1, 0.3])["error"]
-    with pytest.raises(PageIndexAPIError, match="Submit it again"):
+    # The user is to, not an agent that has remove_document().
+    way_out = "Only the user can change that, by deleting it"
+    assert way_out in result["next_steps"]["options"][0]
+    assert way_out in _run(client, "zoom_in", path="Archive/old.pdf",
+                           page_number=1, bbox=[0, 0, 1, 0.3])["error"]
+    with pytest.raises(PageIndexAPIError, match=way_out):
         client.page_image("pi-old", 1)
 
 
