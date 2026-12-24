@@ -1339,6 +1339,20 @@ def test_a_search_by_meaning_too_big_for_a_request_goes_in_several(
     assert [page["page"] for page in found["results"][0]["pages"]] == [1, 3]
 
 
+def test_a_search_of_too_many_documents_can_be_narrowed_to_the_root(
+        client, submit, judge, monkeypatch):
+    """The documents at the root are in no folder and no collection to name."""
+    monkeypatch.setattr("pageindex.meaning_search.MAX_DOCUMENTS", 1)
+    papers = client.create_collection("Papers")["collection"]["id"]
+    submit("apples.pdf", collection_id=papers)
+    submit("pears.pdf")
+    refused = _run(client, "search_documents", questions=["Line 3"])
+    assert refused["errorCode"] == "INVALID_INPUT" and not judge.sent
+    assert "`recursive=false`" in refused["next_steps"]["options"][0]
+    found = _run(client, "search_documents", questions=["Line 3"], recursive=False)
+    assert [doc["name"] for doc in found["results"][0]["documents"]] == ["pears.pdf"]
+
+
 def test_a_refused_search_by_meaning_says_why(client, submit, judge):
     submit()
     judge.status = 402

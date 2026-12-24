@@ -945,8 +945,8 @@ def _list_documents(client, path: str = "", folder_id: str = "root",
                        'collection with list_documents(collection="<name>"), or every '
                        "document of the library with recursive=true")
     if has_more:
-        options.append("Use list_documents() with `offset: next_offset` to "
-                       "load more documents")
+        options.append("Repeat this call with the same arguments and "
+                       "`offset: next_offset` to load more documents")
     summary = ("Showing "
                + "".join(f"{len(rows)} {kind}(s) and " for kind, rows in
                          (("folder", folders), ("collection", collections))
@@ -1217,7 +1217,8 @@ def _documents_by_meaning(client, asked: list[str], top_k: Optional[int],
         message = (f"This search covers {len(ready)} documents, and one search looks at "
                    f"{MAX_DOCUMENTS} at most.")
         return _failure(message, None, {"summary": message, "options": [
-            "Narrow it with `path` to one folder, `collection` or `filter`",
+            "Narrow it with `path` to one folder, `collection`, `filter`, or "
+            "`recursive=false` to the documents at the library root",
             "When a listing alone picks the documents, list them with list_documents(), "
             "which has no such limit"]}, "INVALID_INPUT")
     try:
