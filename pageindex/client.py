@@ -3274,7 +3274,10 @@ class PageIndexClient:
         server's ``cited_answer`` prompt — what own-model
         ``chat(citations=...)`` adds. Fetch it here to append to
         ``agent_instructions()`` for an agent you build with a framework —
-        it is guidance, so it belongs in the system prompt.
+        it is guidance, so it belongs in the system prompt. It names the
+        tools the SDK serves: an MCP connection you make yourself needs
+        ``tool_names=v2`` in its address (``{BASE_URL}/mcp?tools=read&tool_names=v2``)
+        to serve the same ones.
 
         ``format`` picks how a citation is written: ``"page"`` (the
         ``<cite doc= page= block=/>`` tags PageIndex chat writes and
