@@ -753,6 +753,14 @@ def _one_line(text: str) -> str:
     return " ".join(text.split())
 
 
+def _last_page(node: dict[str, Any]) -> Optional[int]:
+    """The last page of a stored node with all that is under it. A tree stored before
+    v0.2.21 ends a node where its first child starts."""
+    ends = [node.get("end_index"), *(
+        _last_page(child) for child in node.get("nodes") or [] if isinstance(child, dict))]
+    return max((end for end in ends if type(end) is int), default=None)
+
+
 def _sections(tree: Any, level: int = 1,
               found: Optional[list] = None) -> list[dict[str, Any]]:
     """A stored tree's titled nodes in order, each with its level, title, pages
@@ -773,7 +781,7 @@ def _sections(tree: Any, level: int = 1,
                 title += f" [{'; '.join(folded)}]"
             first = next((node[key] for key in ("start_index", "page", "page_index")
                           if type(node.get(key)) is int), None)
-            last = node.get("end_index")
+            last = _last_page(node)
             summary = node.get("summary")
             found.append({
                 "level": level, "title": title,
