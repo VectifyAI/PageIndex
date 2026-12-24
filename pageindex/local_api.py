@@ -64,11 +64,14 @@ class LocalAPI:
         each of `models`, the ones the operation calls, as chosen_effort
         carries it to that one, or fails first."""
         from .integrations.claude_agent_sdk import is_claude_code
+        from .llm_cache import DiskCache, _llm_cache, cache_enabled
         from .utils import _llm_backend, _llm_effort, _llm_usage, chosen_effort
         backend = self._index_backend
         effort = (backend or {}).get("reasoning_effort")
         token = _llm_backend.set(backend)  # chosen_effort reads it
         usage_token = _llm_usage.set(usage)
+        cache_token = _llm_cache.set(
+            DiskCache(self._store._root / "llm_cache") if cache_enabled() else None)
         effort_token = None
         try:
             effort_token = _llm_effort.set({
@@ -79,6 +82,7 @@ class LocalAPI:
         finally:
             if effort_token is not None:
                 _llm_effort.reset(effort_token)
+            _llm_cache.reset(cache_token)
             _llm_usage.reset(usage_token)
             _llm_backend.reset(token)
 
@@ -194,7 +198,9 @@ class LocalAPI:
         doc_id = "pi-" + uuid.uuid4().hex
         pages = [{"page_index": i + 1, "markdown": text}
                  for i, text in enumerate(page_texts)]
+        from .llm_cache import file_sha256
         from .utils import remove_fields
+        file_hash = file_sha256(file_path)
         # Check-then-write under the store lock; the early pre-check above
         # is advisory only.
         with self._store.lock():
@@ -208,6 +214,7 @@ class LocalAPI:
                 "folderId": None,
                 "metadata": metadata,
                 "mode": mode,
+                "fileHash": file_hash,
             }
             self._store.save_document(
                 doc_id, meta, remove_fields(structure, fields=["text"]), pages)

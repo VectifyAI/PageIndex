@@ -165,6 +165,14 @@ class DocStore:
             self._write_manifest(fresh)
         return list(fresh.values())
 
+    def find_by_file_hash(self, file_hash: str) -> dict | None:
+        if not file_hash:
+            return None
+        for meta in self.list_metas():
+            if meta.get("fileHash") == file_hash:
+                return meta
+        return None
+
     def delete_document(self, doc_id: str) -> bool:
         doc_dir = self._doc_dir(doc_id)
         if doc_dir is None:
