@@ -119,8 +119,9 @@ def test_local_schema_structure_matches_contract():
         assert not (set(hidden) & set(contract["schema"].get("required", []))), name
         assert set(contract["schema"].get("required", [])) <= set(
             local.get("required", [])) <= set(local["properties"]), name
-        assert stripped(local, drop=_LOCAL_PARAMS.get(name, ())) == stripped(
-            contract["schema"], drop=hidden), name
+        # A parameter of the contract that is described otherwise here is compared too.
+        own = set(_LOCAL_PARAMS.get(name, ())) - set(contract["schema"]["properties"])
+        assert stripped(local, drop=own) == stripped(contract["schema"], drop=hidden), name
 
 
 def test_local_guidance_references_only_local_tools(client):
@@ -191,7 +192,7 @@ def test_list_documents_scopes_that_are_not_here_are_refused(client, store_path)
     for scope, code in (({"path": "Research"}, "NOT_FOUND"),
                         ({"folder_id": "folder-123"}, "NOT_FOUND"),
                         ({"collection": "papers"}, "NOT_FOUND"),
-                        ({"collection": "papers", "path": "Research"}, "INVALID_INPUT")):
+                        ({"collection": "papers", "path": "Research"}, "NOT_FOUND")):
         payload, is_error = run(client, "list_documents", **scope)
         assert is_error and payload["errorCode"] == code, scope
     bad_sort, is_error = run(client, "list_documents", sort="relevance")
@@ -566,15 +567,15 @@ def test_unknown_argument_is_refused(client, store_path):
             ("list_documents", {"metadata_filter": '{"year": 2024}'}, "metadata_filter"),
             ("get_document", {"path": "report.pdf", "bogus": True}, "bogus"),
             ("get_document", {"doc_name": "report.pdf"}, "doc_name without collection"),
-            ("get_folder_structure", {"collection": "papers"}, "collection")):
+            ("get_metadata_schema", {"path": "Research"}, "path")):
         payload, is_error = run(client, name, **arguments)
         assert is_error and payload["errorCode"] == "INVALID_INPUT"
         assert payload["error"] == f"{name}() does not take {wrong}"
     payload, is_error = run(client, "list_documents", folder_id="root", sort="time")
     assert not is_error  # what the cloud's tools still take
-    scoped, is_error = run(client, "read_pages", mode="text", path="report.pdf",
-                           pages="1", collection="papers")
-    assert is_error and "name the document by `doc_name`" in scoped["error"]
+    scoped, is_error = run(client, "read_pages", mode="text", pages="1",
+                           collection="papers")
+    assert is_error and "name the document by its `path`" in scoped["error"]
 
 
 def test_execution_type_error_is_internal_not_invalid_input(client, store_path,
@@ -3076,7 +3077,7 @@ def test_doc_targeting_is_one_lookup_per_document():
     class Client:
         def get_document(self, doc_id):
             calls.append(doc_id)
-            return {"id": doc_id, "name": f"{doc_id}.pdf",
+            return {"id": doc_id, "name": f"{doc_id}.pdf", "path": f"{doc_id}.pdf",
                     "status": "completed",
                     "metadata": {"quarter": "Q3", "nested": {"x": 1}}}
 

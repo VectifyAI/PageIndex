@@ -268,6 +268,13 @@ client.list_documents(collection_id=papers, filter={"year": {"$gte": 2023}})
 client.chat("What do these papers agree on?", collection_id=papers)
 ```
 
+A document can have a path in its collection, which gives the collection folders:
+
+```python
+client.submit_document("q3.pdf", collection_id=papers, path="2024/Q3/report.pdf")
+client.list_documents(collection_id=papers, path="2024")      # those in 2024 and below it
+```
+
 **Use them from an MCP client.** `pageindex mcp` lets Claude Code, Codex and other MCP clients read your indexed documents. It runs on your machine over stdio and needs no API key:
 
 ```bash

@@ -983,6 +983,7 @@ class PageIndexClient:
         outline_structure: Optional[Literal["flat", "hierarchical"]] = None,
         timeout: float = 1800.0,
         tier: Optional[Literal["lite", "standard", "pro"]] = None,
+        path: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Submit a PDF document for processing. Returns {'doc_id': ..., 'name': ...}.
@@ -1044,26 +1045,48 @@ class PageIndexClient:
                 "standard" (the default), a model reading each page, at $1
                 flat and $2 hierarchical; "pro", our most accurate model, at
                 $3 flat and $5 hierarchical.
+            path (str, optional): Local-only for now, with ``collection_id``:
+                where the document goes in the collection, folders and name,
+                ``"2024/Q3/report.pdf"``. A collection has the folders its
+                documents' paths name, and no others. Without it, the document
+                goes at its file name. A path is kept in one form however it
+                is written: ``/`` between its parts, none empty, and ``.``
+                and ``..`` refused. Submitting a file that is there already,
+                at this path or, without a path, anywhere in the collection,
+                returns the document it is, unchanged; the same file at
+                another path is another document. A path another file is at,
+                or one that is a folder where a document is or a document
+                where a folder is, raises PageIndexAPIError (HTTP 409).
 
         Returns:
             dict: {'doc_id': ..., 'name': ...}. 'name' is the stored document
                 name: a taken name gains a numeric suffix (name_1..name_99)
-                and a UserWarning is emitted. Older cloud servers omit 'name'.
+                and a UserWarning is emitted; with ``path``, its last part.
+                Older cloud servers omit 'name'.
                 Cloud also returns 'status': "queued". With ``wait=True``,
                 the document as ``wait_document()`` gives it, with 'doc_id'
                 added. Local also returns 'usage', the
                 indexing model's tokens summed over every call, in the Chat
                 Completions usage shape LiteLLM returns.
         """
+        self._local_only(path, "submit_document")
+        placed: dict[str, Any] = {} if path is None else {"path": path}
         return self._upload(
             os.fspath(file_path), wait, timeout, mode=mode, beta_headers=beta_headers,
             folder_id=folder_id, metadata=metadata, collection_id=collection_id,
-            outline_structure=outline_structure, tier=tier)
+            outline_structure=outline_structure, tier=tier, **placed)
+
+    def _local_only(self, path: Optional[str], method: str) -> None:
+        if path is not None and getattr(self, "api_key", None):
+            raise PageIndexAPIError(
+                f"{method}(path=) is local-only for now: PageIndex Cloud does not "
+                "keep paths in a collection yet.")
 
     def _upload(self, file_path: str, wait: bool, timeout: float = 1800.0,
                 *, stacklevel: int = 3, **options) -> dict[str, Any]:
         result = self._api.submit_document(file_path=file_path, **options)
-        _warn_stored_as(file_path, result.get("name"), stacklevel + 1)
+        if options.get("path") is None:  # with one, the name is the path's, as asked
+            _warn_stored_as(file_path, result.get("name"), stacklevel + 1)
         if not wait:
             return result
         deadline = time.monotonic() + timeout
@@ -2630,7 +2653,8 @@ class PageIndexClient:
         'createdAt', 'pageNum', 'folderId', 'collectionId', 'metadata'}. Status
         is one of "queued", "processing", "completed", "failed" (local
         documents are always "completed"). 'metadata' is your own tags from
-        ``submit_document``, or None.
+        ``submit_document``, or None. Local also gives 'path', as
+        ``list_documents`` does.
 
         'createdAt' is UTC with no timezone marker, in both modes. To show
         it in the user's timezone::
@@ -2679,6 +2703,7 @@ class PageIndexClient:
         recursive: bool = False,
         collection_id: Optional[str] = None,
         filter: Optional[dict[str, Any]] = None,
+        path: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         List documents with pagination, newest first.
@@ -2699,20 +2724,28 @@ class PageIndexClient:
                 $gt, $gte, $lt, $lte, and $and / $or over a list of filters.
                 In local mode a key may have several at once, and a list
                 meets a condition when one of its items does.
+            path (str, optional): Local-only for now, with ``collection_id``:
+                list only the documents in this folder of the collection and
+                in those below it, ``"2024/Q3"``, or the one document at this
+                path. Whole parts are compared, as written: ``"2024"`` takes
+                none of ``"2024-old"``.
 
         Returns:
             dict: {'documents': [...], 'total', 'limit', 'offset'}.
 
         Each document carries ``path``, its folder chain plus its file
         name, ``"Parent/Child/Q3.pdf"`` — what a flat listing otherwise
-        loses. Just the file name at the library root; None in a
-        collection, and for a folder reached only through a share of
-        something below it.
+        loses. Just the file name at the library root; in a collection,
+        local mode gives the path the document has there, its file name
+        unless ``submit_document(path=)`` said another, and the cloud None,
+        as for a folder reached only through a share of something below it.
         """
+        self._local_only(path, "list_documents")
         return self._api.list_documents(limit=limit, offset=offset,
                                         folder_id=folder_id, recursive=recursive,
                                         collection_id=collection_id,
-                                        metadata_filter=filter)
+                                        metadata_filter=filter,
+                                        **({} if path is None else {"path": path}))
 
     def update_document(self, doc_id: str, *,
                         metadata: Optional[dict[str, Any]] = None,
@@ -3695,9 +3728,12 @@ class PageIndexClient:
         """
         A document's path: its folder's path and its name, e.g.
         ``"Research/Papers/attention.pdf"``. Just the name when the
-        document sits outside the API's folders, as at the library root.
+        document sits outside the API's folders, as at the library root. Of
+        a local document in a collection, its path there.
         """
         doc = self.get_document(doc_id)
+        if doc.get("path"):  # a local document's
+            return doc["path"]
         folder = doc.get("folderId") and self._folder_paths().get(doc["folderId"])
         return f"{folder}/{doc['name']}" if folder else doc["name"]
 

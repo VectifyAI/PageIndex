@@ -83,7 +83,7 @@ class PageDBStore:
         document.move(_path(meta))
         document.update_metadata({_OURS: _encodable({
             key: meta[key] for key in ("description", "createdAt", "metadata", "mode",
-                                       "collectionId")})})
+                                       "collectionId", "fileHash") if key in meta})})
 
     def update_meta(self, doc_id: str, **changes) -> None:
         document = self._document(doc_id)
@@ -123,7 +123,25 @@ class PageDBStore:
                 if document.metadata.get(_OURS) != {}] if self.exists() else []
 
     def delete_document(self, doc_id: str) -> bool:
-        return self.exists() and self._collection().delete_document(doc_id)
+        import pagedb
+        if not self.exists():
+            return False
+        collection = self._collection()
+        try:
+            folder = collection.get_document(doc_id).path.rpartition("/")[0]
+        except pagedb.NotFoundError:
+            return False
+        deleted = collection.delete_document(doc_id)
+        # One of the SDK's collections has the folders its documents' paths name and no
+        # other: PageDB keeps a folder that was emptied, where a document could not go.
+        if folder.partition("/")[0] in self.collections():
+            try:
+                while "/" in folder:
+                    collection.delete_folder(folder, recursive=False)
+                    folder = folder.rpartition("/")[0]
+            except (pagedb.ConflictError, pagedb.NotFoundError):
+                pass  # it has documents still, or another program took it away
+        return deleted
 
     # ── folders ──
     def folders(self) -> "list[str]":
@@ -208,8 +226,9 @@ def open_library(path) -> PageDBStore:
 
 
 def _path(meta: dict) -> str:
-    return "/".join(filter(None, (
-        meta.get("collectionId") or meta.get("folderId"), meta["name"])))
+    if meta.get("collectionId"):
+        return f'{meta["collectionId"]}/{meta["path"]}'
+    return "/".join(filter(None, (meta.get("folderId"), meta["name"])))
 
 
 def _meta(document) -> dict:
@@ -225,6 +244,7 @@ def _meta(document) -> dict:
         "pageNum": document.page_count or 0,
         "folderId": (None if ours.get("collectionId") else
                      document.path.rpartition("/")[0] or None),
+        **({"path": document.path.partition("/")[2]} if ours.get("collectionId") else {}),
         **(ours or {"metadata": document.metadata or None}),
     }
 
