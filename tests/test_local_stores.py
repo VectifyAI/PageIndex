@@ -366,6 +366,39 @@ def test_a_list_of_collections_that_cannot_be_read_is_not_written_over(
     assert listed["id"] == inside
 
 
+def test_a_collections_document_is_found_by_its_path(client, submit):
+    collection, other = (client.create_collection(name)["collection"]["id"]
+                         for name in ("Filings", "Papers"))
+    top, q3, q4 = ids = [
+        submit(f"{number}.pdf", [f"quarter {number}", CHART], collection_id=collection,
+               path=path)
+        for number, path in enumerate(
+            ("report.pdf", "2024/Q3/report.pdf", "2024/Q4/report.pdf"))]
+    alone = submit("alone.pdf", ["alone", CHART], collection_id=collection,
+                   path="2024/alone.pdf")
+
+    def cited(path, **scope):
+        citation, = client.get_citations(f'It rose <cite doc="{path}" page="1"/>.', **scope)
+        return citation["doc_id"]
+    for doc_id, path in zip(ids, ("report.pdf", "2024/Q3/report.pdf", "2024/Q4/report.pdf")):
+        assert client.get_document_id(path) == doc_id
+        assert cited(path) == cited(path, doc_id=ids) == doc_id
+    assert client.get_document_id("alone.pdf") == cited("alone.pdf") == alone
+    for path in ("2023/alone.pdf", "2023/report.pdf"):
+        with pytest.raises(PageIndexAPIError, match="No document") as raised:
+            client.get_document_id(path)
+        assert raised.value.status_code == 404
+
+    client.delete_document(top)
+    with pytest.raises(PageIndexAPIError, match="names 2 documents"):
+        client.get_document_id("report.pdf")
+    again = submit("again.pdf", ["again", CHART], collection_id=other,
+                   path="2024/Q3/report.pdf")
+    with pytest.raises(PageIndexAPIError, match="names 2 documents"):
+        client.get_document_id("2024/Q3/report.pdf")
+    assert cited("2024/Q3/report.pdf", doc_id=[q4, again]) == again
+
+
 def test_a_collection_deleted_meanwhile_takes_no_document(client, submit, monkeypatch):
     papers = client.create_collection("Papers")["collection"]["id"]
 
