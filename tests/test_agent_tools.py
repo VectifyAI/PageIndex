@@ -177,6 +177,9 @@ def test_list_documents_pagination(client, store_path):
     assert [d["name"] for d in first["documents"]] == ["doc2.pdf", "doc1.pdf"]
     assert first["has_more"] is True and first["next_offset"] == 2
     assert "page through the rest" in json.dumps(first["next_steps"])
+    # Without the first call's recursive or path, it would page another listing.
+    assert any("same arguments and `offset: next_offset`" in option
+               for option in first["next_steps"]["options"])
     second, _ = run(client, "list_documents", limit=2, offset=2)
     assert [d["name"] for d in second["documents"]] == ["doc0.pdf"]
     assert second["has_more"] is False
