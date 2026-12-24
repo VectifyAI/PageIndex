@@ -559,23 +559,35 @@ def _call_kwargs(model, params):
 
 def llm_completion(model, prompt, chat_history=None, return_finish_reason=False):
     from .integrations.claude_agent_sdk import claude_code_complete, is_claude_code
+    from .llm_cache import get_active_cache
+    cache = get_active_cache() if not chat_history and not return_finish_reason else None
+    cache_model = model
+    if cache is not None:
+        cached = cache.get(cache_model, prompt)
+        if cached is not None:
+            return cached
     if is_claude_code(model):
         if chat_history or return_finish_reason:
             raise ValueError("claude-code/ models index in flash mode only; "
                              "standard mode needs an API model.")
-        return run_off_loop(asyncio.run, claude_code_complete(model, prompt))
+        reply = run_off_loop(asyncio.run, claude_code_complete(model, prompt))
+        if cache is not None:
+            cache.set(cache_model, prompt, reply)
+        return reply
     messages = list(chat_history) + [{"role": "user", "content": prompt}] if chat_history else [{"role": "user", "content": prompt}]
     backend = _call_kwargs(model, {})
     model = _litellm_model(model)
     off = _cache_off(model, backend)
     try:
-        return _completion(model, messages, {**off, **backend}, return_finish_reason)
+        reply = _completion(model, messages, {**off, **backend}, return_finish_reason)
     except Exception as e:
         if not (off and _refusal(e)):
             raise
-    # the option is to blame only if the prompt goes through without it
-    reply = _completion(model, messages, backend, return_finish_reason)
-    _refuse_cache_off(model, backend)
+        # the option is to blame only if the prompt goes through without it
+        reply = _completion(model, messages, backend, return_finish_reason)
+        _refuse_cache_off(model, backend)
+    if cache is not None:
+        cache.set(cache_model, prompt, reply)
     return reply
 
 
@@ -617,19 +629,31 @@ def _completion(model, messages, sent, return_finish_reason):
 
 async def llm_acompletion(model, prompt, **params):
     from .integrations.claude_agent_sdk import claude_code_complete, is_claude_code
+    from .llm_cache import get_active_cache
+    cache = get_active_cache()
+    cache_model = model
+    if cache is not None:
+        cached = cache.get(cache_model, prompt)
+        if cached is not None:
+            return cached
     if is_claude_code(model):
-        return await claude_code_complete(model, prompt, **params)
+        reply = await claude_code_complete(model, prompt, **params)
+        if cache is not None:
+            cache.set(cache_model, prompt, reply)
+        return reply
     messages = [{"role": "user", "content": prompt}]
     sent = _call_kwargs(model, params)
     model = _litellm_model(model)
     off = _cache_off(model, sent)
     try:
-        return await _acompletion(model, messages, {**off, **sent})
+        reply = await _acompletion(model, messages, {**off, **sent})
     except Exception as e:
         if not (off and _refusal(e)):
             raise
-    reply = await _acompletion(model, messages, sent)
-    _refuse_cache_off(model, sent)
+        reply = await _acompletion(model, messages, sent)
+        _refuse_cache_off(model, sent)
+    if cache is not None:
+        cache.set(cache_model, prompt, reply)
     return reply
 
 
