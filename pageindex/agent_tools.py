@@ -1886,7 +1886,7 @@ _LOCAL_HIDDEN_PARAMS: dict[str, tuple[str, ...]] = {
 _LOCAL_REQUIRED: dict[str, list[str]] = {"search_documents": ["questions"]}
 
 # The cloud's search reads with a model; a local one matches words, unless the client
-# has a search_api_key: it is then the cloud's, and described and priced as there.
+# has an api_key: it is then the cloud's, and described and priced as there.
 _BY_WORDS = (
     "It matches words and their forms (`cost` finds `costs`), not meaning, so ask "
     "with the words the {0} would use (names, terms, figures), in the language of the "
