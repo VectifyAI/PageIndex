@@ -109,10 +109,10 @@ def test_a_library_from_before_pdfs_were_kept(kind, client, tmp_path):
     client.update_document("pi-old", folder_id="Archive")
     found = _run(client, "search_documents", questions=["apple"], path="Archive")
     assert _paths(found["results"][0]) == ["Archive/old.pdf"]
-    text = _run(client, "get_page_content", path="Archive/old.pdf", pages="1")
+    text = _run(client, "read_pages", mode="text", path="Archive/old.pdf", pages="1")
     assert text["content"][0]["text"] == "The harvest of apples"
     assert "Submit it again" in _run(
-        client, "view_pages", path="Archive/old.pdf", pages="1")["error"]
+        client, "read_pages", path="Archive/old.pdf", pages="1")["error"]
     with pytest.raises(PageIndexAPIError, match="Submit it again"):
         client.page_image("pi-old", 1)
 
@@ -139,7 +139,7 @@ def test_a_pdf_that_counts_its_pages_wrong_is_kept(client, tmp_path):
     path = tmp_path / "report.pdf"
     path.write_bytes(build_pdf([TEXT, CHART]).replace(b"/Count 2", b"/Count 5"))
     client.submit_document(str(path))
-    answer = _run(client, "get_page_content", path="report.pdf", pages="1-5")
+    answer = _run(client, "read_pages", mode="text", path="report.pdf", pages="1-5")
     assert answer["returned_pages"] == "1-2" and CHART in answer["content"][1]["text"]
 
 
@@ -148,7 +148,7 @@ def test_a_document_is_not_listed_until_it_is_indexed(client, submit, monkeypatc
 
     def index(self, path):
         seen.append((client.list_documents()["total"],
-                     len(_run(client, "browse_documents")["documents"])))
+                     len(_run(client, "list_documents")["documents"])))
         return json.loads(json.dumps(TREE)), None
     monkeypatch.setattr(LocalAPI, "_index_flash", index)
     submit()
@@ -282,7 +282,7 @@ def test_a_list_of_collections_that_cannot_be_read_is_not_written_over(
                    lambda: submit("in.pdf", collection_id=papers)):
         with pytest.raises(PageIndexAPIError, match="collections.json"):
             change()
-    assert "collections.json" in _run(client, "browse_documents", recursive=True)["error"]
+    assert "collections.json" in _run(client, "list_documents", recursive=True)["error"]
     assert collections.read_bytes() == whole[:-3]
     collections.write_bytes(whole)
     listed, = client.list_documents(collection_id=papers)["documents"]
@@ -393,23 +393,23 @@ def test_the_tools_pick_documents_by_metadata(client, submit):
     assert list(_run(client, "get_metadata_schema", collection="papers")["fields"]) == ["topic"]
 
     def listed(**arguments):
-        return _paths(_run(client, "browse_documents", **arguments))
+        return _paths(_run(client, "list_documents", **arguments))
     assert listed(filter='{"company": "3M"}') == ["A.pdf", "b.pdf"]
-    page = _run(client, "browse_documents", filter={"company": "3M"}, limit=1, offset=1)
+    page = _run(client, "list_documents", filter={"company": "3M"}, limit=1, offset=1)
     assert (_paths(page), page["total"]) == (["b.pdf"], 2)
     assert page["documents"][0]["metadata"]["tags"] == ["x", "y", "x"]
-    assert _run(client, "browse_documents", recursive=True, order_by="year",
+    assert _run(client, "list_documents", recursive=True, order_by="year",
                 limit=1)["total"] == 5
     assert listed(filter='{"year": {"$gte": 2000}}', recursive=True) == ["Old/c.pdf", "b.pdf"]
     assert listed(filter='{"topic": "rice"}', recursive=True) == [("Papers", "e.pdf")]
-    assert _run(client, "browse_documents", collection="Papers",
+    assert _run(client, "list_documents", collection="Papers",
                 filter='{"topic": "rice"}')["documents"][0]["name"] == "e.pdf"
     for wanted, path in (({"company": "Apple"}, "Old/c.pdf"),
                          ({"topic": "rice"}, ("Papers", "e.pdf"))):
         found, = _run(client, "search_documents", questions=["apples"],
                       filter=json.dumps(wanted))["results"]
         assert _paths(found) == [path]
-    for tool, more in (("browse_documents", {}), ("browse_documents", {"recursive": True}),
+    for tool, more in (("list_documents", {}), ("list_documents", {"recursive": True}),
                        ("search_documents", {"questions": ["apples"]})):
         none = _run(client, tool, filter='{"company": "Sony"}', **more)
         assert "get_metadata_schema()" in json.dumps(none["next_steps"]), (tool, more)
@@ -423,13 +423,13 @@ def test_the_tools_pick_documents_by_metadata(client, submit):
         "Old/c.pdf", "b.pdf", "A.pdf", inside, "d.pdf"]
     assert listed(order_by="-page_count", limit=1) == ["A.pdf"]
     # A field that only documents elsewhere have.
-    top = _run(client, "browse_documents", order_by="topic")
+    top = _run(client, "list_documents", order_by="topic")
     assert _paths(top) == ["d.pdf", "A.pdf", "b.pdf"]
     assert [folder["path"] for folder in top["folders"]] == ["Old"]
     assert listed(recursive=True, order_by="created_at", limit=1, offset=1) == ["A.pdf"]
     for wrong in ({"filter": "year > 2020"}, {"filter": '{"year": {"$near": 1}}'},
                   {"order_by": "price"}, {"order_by": "tags"}):
-        refused = _run(client, "browse_documents", **wrong)
+        refused = _run(client, "list_documents", **wrong)
         assert refused["errorCode"] == "INVALID_INPUT", wrong
 
 
@@ -471,19 +471,19 @@ def test_the_tools_in_a_collection(client, submit):
 
     # The library's own level shows them beside its folders, with their documents
     # when it lists every one; a folder has none.
-    root = _run(client, "browse_documents")
+    root = _run(client, "list_documents")
     assert _paths(root) == ["outside.pdf"]
     assert root["collections"] == _run(client, "list_collections")["collections"]
     assert "1 document(s)" in root["next_steps"]["summary"]
     assert "2 collection(s)" in root["next_steps"]["summary"]
-    every = _run(client, "browse_documents", recursive=True)
+    every = _run(client, "list_documents", recursive=True)
     assert "collections" not in every and _paths(every) == [
         ("Papers", "other.pdf"), ("年报 2024", "harvest.pdf"), "outside.pdf"]
     client.create_folder("Empty")
     for scope in ({"path": "Empty"}, {"path": "Empty", "recursive": True}):
-        nothing = _run(client, "browse_documents", **scope)
+        nothing = _run(client, "list_documents", **scope)
         assert "collections" not in nothing and nothing["documents"] == []
-    listing = _run(client, "browse_documents", collection="年报 2024")
+    listing = _run(client, "list_documents", collection="年报 2024")
     document, = listing["documents"]
     assert "folders" not in listing and "path" not in document
     assert (document["name"], document["collection"]) == ("harvest.pdf", "年报 2024")
@@ -503,12 +503,13 @@ def test_the_tools_in_a_collection(client, submit):
     here = {"collection": "年报 2024", "doc_name": "harvest.pdf"}
     details = _run(client, "get_document", **here)
     assert details["collection"] == "年报 2024" and "path" not in details
-    assert ('get_page_content(collection: "年报 2024", doc_name: "harvest.pdf"'
+    assert ('read_pages(collection: "年报 2024", doc_name: "harvest.pdf"'
             in details["next_steps"]["options"][0])
     assert "Pears" in str(_run(client, "get_outline", **here)["outline"])
-    assert "apples" in _run(client, "get_page_content", pages="1", **here)["content"][0]["text"]
+    read = _run(client, "read_pages", mode="text", pages="1", **here)
+    assert "apples" in read["content"][0]["text"]
     assert _run(client, "search_pages", questions=["apples"], **here)["results"][0]["pages"]
-    result, pictures = _pictures(client, "view_pages", pages="1", **here)
+    result, pictures = _pictures(client, "read_pages", pages="1", **here)
     assert result["collection"] == "年报 2024" and pictures
     result, pictures = _pictures(client, "zoom_in", page_number=1, bbox=[0, 0, 1, 0.5], **here)
     assert result["doc_name"] == "harvest.pdf" and pictures
@@ -533,13 +534,13 @@ def test_a_chat_held_to_a_collection(client, submit):
     submit("outside.pdf")
     papers = client.create_collection("Papers")["collection"]["id"]
     inside = submit("inside.pdf", collection_id=papers)
-    assert ('browse_documents(collection="Papers")' in client.collection_context(papers))
+    assert ('list_documents(collection="Papers")' in client.collection_context(papers))
     tools = {spec[0]: spec[3] for spec in _tool_specs(client, collection="Papers")}
     assert not {"list_collections", "get_folder_structure"} & set(tools)
 
     def names(tool, **arguments):
         return json.loads(tools[tool](arguments)[0][0]["text"])
-    assert [d["name"] for d in names("browse_documents")["documents"]] == ["inside.pdf"]
+    assert [d["name"] for d in names("list_documents")["documents"]] == ["inside.pdf"]
     assert [d["name"] for d in names("search_documents", questions=["apples"])[
         "results"][0]["documents"]] == ["inside.pdf"]
     assert names("get_document", doc_name="inside.pdf")["status"] == "completed"
@@ -550,7 +551,7 @@ def test_a_chat_held_to_a_collection(client, submit):
     assert 'inside.pdf (collection "Papers")' in text
     assert "this document's collection and doc_name" in text
     tools = {spec[0]: spec[3] for spec in _tool_specs(client, doc_ids=[inside])}
-    document, = names("browse_documents")["documents"]
+    document, = names("list_documents")["documents"]
     assert document["collection"] == "Papers"
     found, = names("search_documents", questions=["apples"])["results"]
     assert [d["collection"] for d in found["documents"]] == ["Papers"]
@@ -638,26 +639,23 @@ def test_update_document(client, submit):
 
 # ── the tools ──
 
-def test_browse_documents(client, submit):
+def test_list_documents(client, submit):
     client.create_folder("Research")
     client.create_folder("2024", parent_folder_id="Research")
     submit("top.pdf")
     submit("deep.pdf", folder_id="Research/2024")
-    top = _run(client, "browse_documents")
+    top = _run(client, "list_documents")
     assert _paths(top) == ["top.pdf"]
     assert top["folders"] == [{"name": "Research", "path": "Research",
                                "children_count": 1, "file_count": 1}]
-    inner = _run(client, "browse_documents", path="/Research/2024/")
+    inner = _run(client, "list_documents", path="/Research/2024/")
     assert _paths(inner) == ["Research/2024/deep.pdf"] and inner["folders"] == []
-    everything = _run(client, "browse_documents", recursive=True)
+    everything = _run(client, "list_documents", recursive=True)
     assert set(_paths(everything)) == {"top.pdf", "Research/2024/deep.pdf"}
-    # The name alone is not a path: the answer says where such a file is.
-    wrong = _run(client, "get_document", path="deep.pdf")
-    assert wrong["errorCode"] == "NOT_FOUND" and "Research/2024/deep.pdf" in wrong["error"]
     # Folders and collections come once, with the first page.
     client.create_collection("Papers")
     submit("newest.pdf")
-    first, second = (_run(client, "browse_documents", limit=1, offset=n) for n in (0, 1))
+    first, second = (_run(client, "list_documents", limit=1, offset=n) for n in (0, 1))
     assert first["folders"] and first["collections"]
     assert _paths(second) == ["top.pdf"] and not {"folders", "collections"} & second.keys()
 
@@ -666,7 +664,7 @@ def test_a_mistyped_folder_path_is_answered_with_the_nearest_folders(client, sub
     client.create_folder("Clients")
     client.create_folder("Acme", parent_folder_id="Clients")
     mine = submit("mine.pdf")
-    for name, more in (("browse_documents", {}), ("get_folder_structure", {}),
+    for name, more in (("list_documents", {}), ("get_folder_structure", {}),
                        ("search_documents", {"questions": ["apple"]})):
         for typed in ("Clinets/Acme", "clients/acme"):
             missed = _run(client, name, path=typed, **more)
@@ -674,9 +672,9 @@ def test_a_mistyped_folder_path_is_answered_with_the_nearest_folders(client, sub
             assert missed["similar_folders"] == ["Clients/Acme"]
             assert 'Did you mean "Clients/Acme"?' in missed["error"]
             assert 'path="Clients/Acme"' in missed["next_steps"]["auto_retry"]
-    assert "similar_folders" not in _run(client, "browse_documents", path="Marketing")
+    assert "similar_folders" not in _run(client, "list_documents", path="Marketing")
     # A chat held to some documents is not told what other folders there are.
-    held = call_tool(client, "browse_documents", {"path": "Clinets/Acme"}, doc_ids=[mine])[0]
+    held = call_tool(client, "list_documents", {"path": "Clinets/Acme"}, doc_ids=[mine])[0]
     assert "NOT_FOUND" in held and "Clients/Acme" not in held
 
 
@@ -685,7 +683,7 @@ def test_a_document_without_a_description_is_listed_with_its_beginning(client, s
     submit("described.pdf")
     monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (TREE, None))
     submit("plain.pdf")
-    plain, described = _run(client, "browse_documents")["documents"]
+    plain, described = _run(client, "list_documents")["documents"]
     assert plain["preview"].startswith("Line 0: the harvest costs of apples. Line 1")
     assert len(plain["preview"]) == 300
     assert "preview" not in described
@@ -698,10 +696,10 @@ def test_a_chat_held_to_some_documents_sees_only_those(client, submit):
 
     def scoped(name, **arguments):
         return json.loads(call_tool(client, name, arguments, doc_ids=[mine])[0])
-    assert _paths(scoped("browse_documents")) == ["Research/mine.pdf"]
+    assert _paths(scoped("list_documents")) == ["Research/mine.pdf"]
     found = scoped("search_documents", questions=["apple"])["results"][0]
     assert _paths(found) == ["Research/mine.pdf"]
-    for name, more in (("view_pages", {"pages": "1"}), ("search_pages", {"questions": ["a"]}),
+    for name, more in (("read_pages", {"pages": "1"}), ("search_pages", {"questions": ["a"]}),
                        ("zoom_in", {"page_number": 1, "bbox": [0, 0, 1, 0.5]})):
         assert scoped(name, path="other.pdf", **more)["errorCode"] == "NOT_FOUND"
     assert "specified document: Research/mine.pdf" in client.document_context(mine)
@@ -865,6 +863,21 @@ def test_documents_in_languages_without_spaces_are_searched(client, name, questi
     assert _paths(found["results"][0]) == [name]
 
 
+def test_a_document_is_named_by_its_file_name_when_no_other_has_it(client, submit):
+    client.create_folder("Research")
+    submit("mine.pdf", folder_id="Research")
+    for name, more in (("get_document", {}), ("get_outline", {}), ("read_pages", {"pages": "1"}),
+                       ("search_pages", {"questions": ["apples"]}),
+                       ("zoom_in", {"page_number": 1, "bbox": [0, 0, 1, 0.5]})):
+        assert _run(client, name, path="mine.pdf", **more)["path"] == "Research/mine.pdf", name
+    assert "Did you mean" in _run(client, "get_document", path="Papers/mine.pdf")["error"]
+    # Deleting takes the full path: the name alone may be of another, deleted before.
+    left, = _run(client, "remove_document", paths=["mine.pdf"])["results"]
+    assert left["status"] == "not_found"
+    gone, = _run(client, "remove_document", paths=["Research/mine.pdf"])["results"]
+    assert gone["status"] == "deleted"
+
+
 def test_get_document_and_its_outline(client, submit):
     submit()
     assert _run(client, "get_document", path="report.pdf")["outline_status"] == "ready"
@@ -908,22 +921,22 @@ def test_a_process_forked_while_a_pdf_is_read_reads_pdfs(sample_pdf, read):
         thread.join()
 
 
-def test_get_page_content_attaches_picture_pages(client, submit, monkeypatch):
+def test_reading_text_attaches_picture_pages(client, submit, monkeypatch):
     submit(pages=[TEXT] + [CHART] * 6)
-    result, pictures = _pictures(client, "get_page_content", path="report.pdf", pages="1-7")
+    result, pictures = _pictures(client, "read_pages", mode="text", path="report.pdf", pages="1-7")
     assert result["picture_pages"] == "2-7"
     assert result["attached_picture_pages"] == "2-6"
     assert [block["text"] for block in pictures[::2]] == [
         f"Page {page} of report.pdf:" for page in range(2, 7)]
     assert {block["type"] for block in pictures[1::2]} == {"image"}
     assert [item["page"] for item in result["content"] if "note" in item] == [7]
-    assert "See pages 7 with view_pages()" in result["next_steps"]["options"][0]
+    assert "See pages 7 with read_pages(" in result["next_steps"]["options"][0]
 
     # the text does not depend on the pictures
     def fail(*args):
         raise RuntimeError("no picture")
     monkeypatch.setattr(agent_tools, "_draw", fail)
-    result, pictures = _pictures(client, "get_page_content", path="report.pdf", pages="1-2")
+    result, pictures = _pictures(client, "read_pages", mode="text", path="report.pdf", pages="1-2")
     assert not pictures
     assert result["picture_pages"] == "2" and "attached_picture_pages" not in result
     assert "could not be attached" in result["next_steps"]["options"][0]
@@ -940,7 +953,7 @@ def test_a_chart_at_the_top_is_seen_however_the_page_lies(client, tmp_path, turn
     pdf[0].set_rotation(turned)
     pdf.save(str(tmp_path / "chart.pdf"))
     client.submit_document(str(tmp_path / "chart.pdf"))
-    result, _ = _pictures(client, "get_page_content", path="chart.pdf", pages="1")
+    result, _ = _pictures(client, "read_pages", mode="text", path="chart.pdf", pages="1")
     assert result.get("picture_pages") == "1"
 
 
@@ -954,20 +967,22 @@ def test_every_agent_tool_has_a_strict_schema(client):
     assert '"x0"' in json.dumps(agents.function_tool(cloud).params_json_schema)
 
 
-def test_view_pages(client, submit):
+def test_reading_pictures(client, submit):
     submit()
-    result, pictures = _pictures(client, "view_pages", path="report.pdf", pages="1-2")
+    result, pictures = _pictures(client, "read_pages", path="report.pdf", pages="1-2")
     assert result["returned_pages"] == "1-2"
     assert "apples" in result["content"][0]["text"]
     assert [block["type"] for block in pictures] == ["text", "image"] * 2
 
-    view_pages, = (tool for tool in client.agent_tools() if tool.__name__ == "view_pages")
-    assert "content omitted: ~" in view_pages(path="report.pdf", pages="1")
+    read_pages, = (tool for tool in client.agent_tools() if tool.__name__ == "read_pages")
+    assert "content omitted: ~" in read_pages(path="report.pdf", pages="1")
+    assert "mode is" in _run(client, "read_pages", path="report.pdf", pages="1",
+                             mode="picture")["error"]
 
 
-def test_view_pages_shows_five_and_names_the_rest(client, submit):
+def test_reading_pictures_shows_five_and_names_the_rest(client, submit):
     submit(pages=[TEXT] * 8)
-    result, pictures = _pictures(client, "view_pages", path="report.pdf", pages="2-9")
+    result, pictures = _pictures(client, "read_pages", path="report.pdf", pages="2-9")
     assert result["returned_pages"] == "2-6"
     assert [item["page"] for item in result["content"]] == [2, 3, 4, 5, 6]
     assert [block["text"] for block in pictures[::2]] == [
