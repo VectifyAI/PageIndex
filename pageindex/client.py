@@ -2845,8 +2845,8 @@ class PageIndexClient:
         calls executed server-side (lowest latency; requires an
         OpenAI-hosted model on the Responses API). The framework's own
         ``MCPServerStreamableHttp`` — ``params={"url":
-        f"{BASE_URL}/mcp?tools=read", "headers": {"Authorization":
-        "Bearer <your PageIndex API key>"}}`` (drop ``?tools=read`` for
+        f"{BASE_URL}/mcp?tools=read&tool_names=v2", "headers": {"Authorization":
+        "Bearer <your PageIndex API key>"}}`` (drop ``tools=read`` for
         the full tool set) — is the async-native alternative for its
         ``mcp_servers=`` slot.
 
@@ -2983,9 +2983,9 @@ class PageIndexClient:
         ``get_document_image``) as image blocks. The
         server-side alternative is the Messages API's beta
         MCP connector — ``mcp_servers=[{"type": "url", "name":
-        "pageindex", "url": f"{BASE_URL}/mcp?tools=read",
+        "pageindex", "url": f"{BASE_URL}/mcp?tools=read&tool_names=v2",
         "authorization_token": <your PageIndex API key>}]`` (drop
-        ``?tools=read`` for the full tool set) — with no client-side
+        ``tools=read`` for the full tool set) — with no client-side
         tools involved. Local: the in-process tools — the same set
         ``chat(protocol="messages")`` runs internally.
 
