@@ -982,10 +982,12 @@ def _list_collections(client) -> tuple[dict, bool]:
                     'search_documents(questions=[…], collection="<name>")']})
 
 
-def _get_folder_structure(client, path: str = "", depth: int = 10,
-                          include_counts: bool = True,
+def _get_folder_structure(client, path: str = "",
                           collection: Optional[str] = None) -> tuple[dict, bool]:
-    """The library's folders, or those the paths of a collection's documents name."""
+    """The library's folders, or those the paths of a collection's documents name: the
+    folder as its `path` ("" for the top) and `documents`, its count at any depth, with
+    its `folders` nested the same way. A folder is `truncated` when not all of its
+    folders are shown."""
     scope: dict[str, Any] = {}
     if collection is None:
         folder, error = _resolve_folder(client, path)
@@ -996,30 +998,25 @@ def _get_folder_structure(client, path: str = "", depth: int = 10,
         return error
     inside = None if collection is None else _all_documents(  # a collection's documents
         client, collection_id=scope["collection_id"])
-    try:
-        depth = min(max(int(depth), 1), 10)
-    except (TypeError, ValueError):
-        depth = 10
     children: dict[str, list] = {}
     for row in _folders(client, inside):
         children.setdefault(row["parent_folder_id"] or "", []).append(row)
-    shown: list[tuple[int, dict]] = []
+    shown: list[dict] = []
     truncated = False
 
-    def under(parent: str, level: int) -> list[dict]:
+    def node(path: str, documents: int) -> dict:
         nonlocal truncated
-        nodes = []
-        for row in children.get(parent, []):
-            if level > depth or len(shown) == _MAX_STRUCTURE_FOLDERS:
-                truncated = True
+        out: dict[str, Any] = {"path": path, "documents": documents}
+        folders = []
+        for row in children.get(path, []):
+            if len(shown) == _MAX_STRUCTURE_FOLDERS:
+                out["truncated"] = truncated = True
                 break
-            node = {"name": row["name"], "path": row["id"],
-                    **({"file_count": row["file_count"],
-                        "children_count": row["children_count"]} if include_counts else {})}
-            shown.append((level, row))
-            node["children"] = under(row["id"], level + 1)
-            nodes.append(node)
-        return nodes
+            shown.append(row)
+            folders.append(node(row["id"], row["file_count"]))
+        if folders:
+            out["folders"] = folders
+        return out
 
     if inside is None:
         directly, files = (client.list_documents(
@@ -1028,11 +1025,7 @@ def _get_folder_structure(client, path: str = "", depth: int = 10,
     else:
         directly = len(_level(inside, scope))
         files = client.list_documents(limit=1, **scope)["total"]
-    tree = {"name": folder.rpartition("/")[2] or "root",
-            **({"path": folder} if folder else {}),
-            "file_count": files, "children_count": len(children.get(folder, [])),
-            "children": under(folder, 1)}
-    levels = max((level for level, _ in shown), default=0)
+    tree = node(folder, files)
     # What a call that looks into one of these folders takes before its path.
     place = [f'collection="{collection}"'] if collection is not None else []
     options = []
@@ -1043,10 +1036,10 @@ def _get_folder_structure(client, path: str = "", depth: int = 10,
         options.append("See the documents here with list_documents("
                        + ", ".join(place + ([f'path="{folder}"'] if folder else [])) + ")")
     else:
-        summary = (f"{len(shown)} folder(s), {levels} level(s) deep"
+        summary = (f"{len(shown)} folder(s), {files} document(s)"
                    + (" (truncated)" if truncated else ""))
         filled = [(folder or "root", directly)] if directly else []
-        filled += [(row["id"], row["directly"]) for _, row in shown if row["directly"]]
+        filled += [(row["id"], row["directly"]) for row in shown if row["directly"]]
         if filled:
             options.append(
                 "Folders with documents directly in them: "
@@ -1057,9 +1050,9 @@ def _get_folder_structure(client, path: str = "", depth: int = 10,
                 + ("library." if collection is None else "collection."))
         if truncated:
             options.append(
-                f"Tree was truncated (depth limit {depth} or {_MAX_STRUCTURE_FOLDERS}-"
-                "folder size limit). Use get_folder_structure(path=...) on a deeper "
-                "folder to explore further.")
+                f"The tree shows {_MAX_STRUCTURE_FOLDERS} folders, its limit: a folder "
+                "marked `truncated` has more. See them with get_folder_structure("
+                + ", ".join(place + ["path=…"]) + ") on that folder.")
     if not folder and collection is None:
         # Unsaid, the tree's counts are taken for the whole library's.
         filled = [row["file_count"] for row in _collections(client) if row["file_count"]]
@@ -1069,9 +1062,8 @@ def _get_folder_structure(client, path: str = "", depth: int = 10,
                 f"tree, and {sum(filled)} in {len(filled)} collection(s), which it does "
                 "not show. See those with list_collections(), and a collection's own "
                 "folders with get_folder_structure(collection=…).")
-    return _success({**({} if collection is None else {"collection": collection}),
-                     "tree": tree, "total_folders": len(shown), "depth": levels,
-                     "truncated": truncated}, {"summary": summary, "options": options})
+    return _success({**({} if collection is None else {"collection": collection}), **tree},
+                    {"summary": summary, "options": options})
 
 
 def _get_metadata_schema(client, collection: Optional[str] = None,
@@ -2006,7 +1998,8 @@ _DOCUMENT_TOOLS = ("get_document", "get_outline", "search_pages", "read_pages",
 _LOCAL_HIDDEN_PARAMS: dict[str, tuple[str, ...]] = {
     "list_documents": ("folder_id", "sort"),
     "search_documents": ("query", "limit", "folder_id"),
-    "get_folder_structure": ("folder_id",),
+    # depth, include_counts: of the cloud's tree. The local one is whole, with counts.
+    "get_folder_structure": ("folder_id", "depth", "include_counts"),
     # doc_name(s): the cloud names a collection's document by it, having no path for one.
     "remove_document": ("folder_id", "doc_names"),
     **{tool: ("folder_id", "doc_name") for tool in _DOCUMENT_TOOLS},

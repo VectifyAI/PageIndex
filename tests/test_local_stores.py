@@ -638,15 +638,16 @@ def test_the_tools_in_the_folders_of_a_collection(client, submit):
 
     # The tree is of the collection's folders, not the library's.
     answer = _run(client, "get_folder_structure", collection="Filings")
-    assert (answer["collection"], answer["total_folders"], answer["depth"]) == ("Filings", 4, 2)
-    assert answer["tree"]["file_count"] == 4
-    assert [(node["path"], node["file_count"], [child["path"] for child in node["children"]])
-            for node in answer["tree"]["children"]] == [
-        ("2023", 1, []), ("2024", 2, ["2024/Q3", "2024/Q4"])]
+    year = {"path": "2024", "documents": 2, "folders": [
+        {"path": "2024/Q3", "documents": 1}, {"path": "2024/Q4", "documents": 1}]}
+    assert (answer["collection"], answer["path"], answer["documents"]) == ("Filings", "", 4)
+    assert answer["folders"] == [{"path": "2023", "documents": 1}, year]
+    assert answer["next_steps"]["summary"] == "4 folder(s), 4 document(s)"
     assert 'list_documents(collection="Filings", path=…)' in answer["next_steps"]["options"][0]
-    below = _run(client, "get_folder_structure", collection="Filings", path="2024")["tree"]
-    assert (below["path"], below["file_count"], below["children_count"]) == ("2024", 2, 2)
-    assert _run(client, "get_folder_structure")["tree"]["children_count"] == 1
+    below = _run(client, "get_folder_structure", collection="Filings", path="2024")
+    assert {key: below[key] for key in year} == year
+    assert [folder["path"] for folder in _run(client, "get_folder_structure")["folders"]] == [
+        "2024"]
 
     def found(**scope):
         result, = _run(client, "search_documents", questions=["apples"],
@@ -702,31 +703,35 @@ def test_a_chat_held_to_a_collection(client, submit):
     assert [d["collection"] for d in found["documents"]] == ["Papers"]
 
 
-def test_get_folder_structure(client, submit):
-    assert _run(client, "get_folder_structure")["tree"] == {
-        "name": "root", "file_count": 0, "children_count": 0, "children": []}
+def test_get_folder_structure(client, submit, monkeypatch):
+    def tree(**arguments):
+        answer = _run(client, "get_folder_structure", **arguments)
+        return {key: value for key, value in answer.items()
+                if key not in ("success", "next_steps")}
+    assert tree() == {"path": "", "documents": 0}
     for name, parent in (("Research", None), ("2024", "Research"), ("Q1", "Research/2024"),
                          ("Legal", None)):
         client.create_folder(name, parent_folder_id=parent)
     submit(folder_id="Research/2024")
-    q1 = {"name": "Q1", "path": "Research/2024/Q1", "file_count": 0, "children_count": 0,
-          "children": []}
-    year = {"name": "2024", "path": "Research/2024", "file_count": 1, "children_count": 1,
-            "children": [q1]}
-    whole = _run(client, "get_folder_structure")
-    assert (whole["total_folders"], whole["depth"], whole["truncated"]) == (4, 3, False)
-    assert whole["tree"]["children"] == [
-        {"name": "Legal", "path": "Legal", "file_count": 0, "children_count": 0,
-         "children": []},
-        {"name": "Research", "path": "Research", "file_count": 1, "children_count": 1,
-         "children": [year]}]
-    assert whole["tree"]["file_count"] == 1
-    assert "directly in them: Research/2024 (1 file)" in whole["next_steps"]["options"][0]
-    assert _run(client, "get_folder_structure", path="Research/2024")["tree"] == year
-    top = _run(client, "get_folder_structure", depth=1, include_counts=False)
-    assert top["truncated"] and top["tree"]["children"] == [
-        {"name": name, "path": name, "children": []} for name in ("Legal", "Research")]
+    year = {"path": "Research/2024", "documents": 1,
+            "folders": [{"path": "Research/2024/Q1", "documents": 0}]}
+    assert tree() == {"path": "", "documents": 1, "folders": [
+        {"path": "Legal", "documents": 0},
+        {"path": "Research", "documents": 1, "folders": [year]}]}
+    told = _run(client, "get_folder_structure")["next_steps"]
+    assert told["summary"] == "4 folder(s), 1 document(s)"
+    assert "directly in them: Research/2024 (1 file)" in told["options"][0]
+    assert tree(path="Research/2024") == year
     assert _run(client, "get_folder_structure", path="None")["errorCode"] == "NOT_FOUND"
+
+    # Past the most folders one answer shows, the folder that has more says so.
+    monkeypatch.setattr("pageindex.agent_tools._MAX_STRUCTURE_FOLDERS", 2)
+    assert tree()["folders"] == [
+        {"path": "Legal", "documents": 0},
+        {"path": "Research", "documents": 1, "truncated": True}]
+    cut = _run(client, "get_folder_structure")["next_steps"]
+    assert cut["summary"].endswith("(truncated)")
+    assert "get_folder_structure(path=…)" in cut["options"][-1]
 
 
 def test_the_folder_tree_tells_of_the_documents_in_collections(client, submit):
