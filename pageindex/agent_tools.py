@@ -6,7 +6,8 @@ cloud-only parameters and adds what picks documents by their metadata —
 but for four tools it names otherwise: list_documents() is the cloud's
 browse_documents(), get_outline() its get_document_structure(), read_pages()
 its get_page_content() and view_pages(), and zoom_in() the latter's `box`. The
-cloud serves these names too, to a connection that asks for them (cloud_mcp_url).
+cloud serves these names too, to this SDK from 0.9.0: a release before it, and
+any client of a server that does not have them yet, is served the older ones.
 `pageindex mcp` serves the local tools too. A local library has no stored
 images, and its search is by words, so the guidance strings (tool
 descriptions) adapt to the local surface: they never teach capabilities that
@@ -2231,8 +2232,9 @@ def _raise_account_limit(blocks: list) -> None:
     raise PageIndexAPIError(message, status_code=status)
 
 
-# The cloud tools whose results attach page pictures. A server that does not know
-# `tool_names=v2` serves the last three.
+# The cloud tools whose results attach page pictures. The last three are the
+# older names, which a server serves to a release before 0.9.0, and to every
+# client where it does not have the new ones yet.
 _PICTURE_TOOLS = {"read_pages", "zoom_in",
                   "view_pages", "get_page_content", "zoom_page"}
 _CITE_OPEN_RE = re.compile(r"<cite\s[^<>]*>")
@@ -2441,14 +2443,6 @@ _BRIDGES: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 _BRIDGES_LOCK = threading.Lock()
 
 
-def cloud_mcp_url(base_url: str, include_management: bool = False) -> str:
-    """The cloud's MCP server, its read-only endpoint by default. `tool_names=v2` asks
-    for the names the local tools have: published releases know the older ones only, so
-    a connection that does not ask gets those."""
-    return (f"{base_url}/mcp?" + ("" if include_management else "tools=read&")
-            + "tool_names=v2")
-
-
 def _cloud_bridge(client, gated: bool = False):
     """One bridge per client and endpoint gate (``gated`` = the read-only
     ?tools=read endpoint); tool discovery and instructions share a session
@@ -2464,7 +2458,7 @@ def _cloud_bridge(client, gated: bool = False):
         if bridge is None:
             from .mcp_bridge import McpBridge
             bridge = McpBridge(
-                cloud_mcp_url(auth[0], include_management=not gated),
+                f"{auth[0]}/mcp" + ("?tools=read" if gated else ""),
                 {"Authorization": f"Bearer {auth[1]}"},
             )
             bridges[gated] = bridge
@@ -2661,8 +2655,7 @@ def doc_targeting_block(client, doc_id) -> Optional[str]:
             "Documents not found or access denied: " + ", ".join(missing))
     # The local tools find a document by its path, in a collection with the
     # collection's name.
-    # The cloud's text names no tool: an agent with its own connection to the server may
-    # have the older names.
+    # The cloud's text names no tool: a server may serve the older names.
     one, many, readers = "name", "names", ""
     names = ", ".join(str(item.get("name")) for item in details)
     if not getattr(client, "api_key", None):
