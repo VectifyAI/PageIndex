@@ -100,6 +100,18 @@ def test_an_outline_of_first_pages_gives_each_section_its_pages(collection, call
         (1, "Two", "5"), (1, "Three", "5-9")]
 
 
+def test_an_outline_page_that_the_document_does_not_have_is_no_page(collection):
+    """As when another program's outline gives the numbers printed on the pages."""
+    document = collection.add_document(build_pdf([LINES] * 3), path="book.pdf", outline=[
+        {"title": "Cover", "page": 0}, {"title": "One", "page": 1},
+        {"title": "Index", "page": 12}])
+    tree = LocalAPI("", store=pagedb_store.open_library(collection.path)).get_tree(
+        document.id)["result"]
+    assert [(node["title"], node.get("start_index"), node.get("end_index"))
+            for node in tree] == [("Cover", None, None), ("One", 1, 3), ("Index", None, None)]
+    assert "apples" in tree[1]["text"]
+
+
 def test_an_outline_is_waited_for(collection, call, monkeypatch):
     building = collection.get_document_at("Research/building.pdf")
 
@@ -218,8 +230,11 @@ def test_an_mcp_client_deletes_documents_only_with_manage(tmp_path, monkeypatch)
     assert client.list_documents()["total"] == 0
 
 
-def test_manage_is_not_for_another_programs_library(collection, capsys):
-    assert cli.main(["mcp", "--manage", "--library", str(collection.path)]) == 1
+@pytest.mark.parametrize("library", [None, ""])  # "" as from a variable that is not set
+def test_manage_is_not_for_another_programs_library(library, collection, capsys):
+    if library is None:
+        library = str(collection.path)
+    assert cli.main(["mcp", "--manage", "--library", library]) == 1
     assert "deleted by the program that keeps it" in capsys.readouterr().err
 
 
