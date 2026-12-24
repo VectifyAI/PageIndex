@@ -88,6 +88,18 @@ def test_another_programs_library(call):
             assert "Current status" in call(name, path=path, **more)["error"]
 
 
+def test_an_outline_of_first_pages_gives_each_section_its_pages(collection, call):
+    """Another program's outline may say only where a section starts, or not even that."""
+    collection.add_document(build_pdf([LINES] * 9), path="book.pdf", outline=[
+        {"title": "One", "page": 1, "nodes": [{"title": "Part", "page": 2},
+                                              {"title": "Unplaced"}]},
+        {"title": "Two", "page": 5}, {"title": "Three", "page": 5}])
+    assert [(section["level"], section["title"], section.get("pages"))
+            for section in call("get_outline", path="book.pdf")["outline"]] == [
+        (1, "One", "1-5"), (2, "Part", "2-5"), (2, "Unplaced", None),
+        (1, "Two", "5"), (1, "Three", "5-9")]
+
+
 def test_an_outline_is_waited_for(collection, call, monkeypatch):
     building = collection.get_document_at("Research/building.pdf")
 
