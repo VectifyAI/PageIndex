@@ -1053,8 +1053,9 @@ class PageIndexClient:
                 is written: ``/`` between its parts, none empty, and ``.``
                 and ``..`` refused. Submitting a file that is there already,
                 at this path or, without a path, anywhere in the collection,
-                returns the document it is, unchanged; the same file at
-                another path is another document. A path another file is at,
+                returns the document it is, with ``metadata``, when given, in
+                place of its own; the same file at another path is another
+                document. A path another file is at,
                 or one that is a folder where a document is or a document
                 where a folder is, raises PageIndexAPIError (HTTP 409).
 
@@ -2667,20 +2668,26 @@ class PageIndexClient:
 
     def get_document_id(self, name: str) -> str:
         """
-        Look up a document's ID by its name or path. A path like
-        ``"Research/Papers/attention.pdf"`` is accepted: the folder
-        part is stripped because document names are unique across
-        the library.
+        Look up a document's ID by its name or path, like
+        ``"Research/Papers/attention.pdf"``. The folder part of a
+        library path is not checked, because document names are unique
+        across the library. In a collection several documents may have
+        one file name: its paths are matched whole.
 
-        Raises PageIndexAPIError if no document with that name exists.
+        Raises PageIndexAPIError if no document has that name or path,
+        or several do.
         """
-        name = name.rsplit("/", 1)[-1] if "/" in name else name
-        result = self._api.list_documents(limit=1, name=name)
-        docs = result.get("documents", [])
-        if docs:
-            return docs[0]["id"]
-        raise PageIndexAPIError(
-            f"No document named {name!r} found.", status_code=404)
+        docs = self._api.list_documents(
+            limit=1 if getattr(self, "api_key", None) else 10_000,
+            name=name.rsplit("/", 1)[-1]).get("documents", [])
+        docs = ([doc for doc in docs if doc.get("path") == name]
+                or [doc for doc in docs if "/" not in name or not doc.get("collectionId")])
+        if not docs:
+            raise PageIndexAPIError(f"No document named {name!r} found.", status_code=404)
+        if len(docs) > 1:
+            ids = ", ".join(doc["id"] for doc in docs)
+            raise PageIndexAPIError(f"{name!r} names {len(docs)} documents ({ids}).")
+        return docs[0]["id"]
 
     def delete_document(self, doc_id: str) -> dict[str, Any]:
         """
@@ -3309,9 +3316,9 @@ class PageIndexClient:
                 documents by name or by library path
                 (``Research/2024/Q3.pdf``), and the ids come from here;
                 without it your own library is listed. With it, a cited
-                path matches by its file name. Two documents sharing a
-                cited name raise PageIndexAPIError naming both ids: pass
-                ``doc_id`` to pick.
+                path that none of them is at matches by its file name. Two
+                documents sharing a cited name raise PageIndexAPIError
+                naming both ids: pass ``doc_id`` to pick.
 
         Returns:
             list: One dict per distinct citation: ``{'document', 'doc_id',
@@ -3338,28 +3345,32 @@ class PageIndexClient:
         citations = _parse_citations(answer)
         if not citations:
             return []
-        names: dict[str, list[str]] = {}
+        cloud = bool(getattr(self, "api_key", None))
         if doc_id is not None:
             doc_ids = [doc_id] if isinstance(doc_id, str) else doc_id
-            for one_id in dict.fromkeys(doc_ids):
-                name = self.get_document(one_id)["name"]
-                names.setdefault(name, []).append(one_id)
+            docs = [{**self.get_document(one_id), "id": one_id}
+                    for one_id in dict.fromkeys(doc_ids)]
         else:
             from .agent_tools import _all_documents
-            for doc in _all_documents(self):
-                if doc.get("name") and doc.get("id"):
-                    names.setdefault(doc["name"], []).append(doc["id"])
-                if doc.get("path") and doc.get("id"):
-                    names.setdefault(doc["path"], []).append(doc["id"])
+            docs = _all_documents(self)
+        names: dict[str, list[str]] = {}
+        paths: dict[str, list[str]] = {}
+        for doc in docs:
+            for known, key in ((names, "name"), (paths, "path")):
+                if doc.get(key) and doc.get("id"):
+                    known.setdefault(doc[key], []).append(doc["id"])
         resolved: list[dict[str, Any]] = []
         for citation in citations:
             cited = citation["document"]
-            ids = names.get(cited)
+            ids = paths.get(cited, [])
+            # A cloud answer may name a document in a folder by its name alone.
+            if cloud or not ids:
+                ids = ids + names.get(cited, [])
             if not ids and doc_id is not None:
-                # Document metadata carries no path: a cited path matches
+                # Cloud document metadata carries no path: a cited path matches
                 # by its file name within the scoped documents.
-                ids = names.get(cited.rsplit("/", 1)[-1])
-            ids = list(dict.fromkeys(ids or []))
+                ids = names.get(cited.rsplit("/", 1)[-1], [])
+            ids = list(dict.fromkeys(ids))
             if len(ids) > 1:
                 raise PageIndexAPIError(
                     f"{citation['document']!r} names {len(ids)} documents "

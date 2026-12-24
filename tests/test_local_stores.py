@@ -113,8 +113,11 @@ def test_a_library_from_before_pdfs_were_kept(kind, client, tmp_path):
     assert _paths(found["results"][0]) == ["Archive/old.pdf"]
     text = _run(client, "read_pages", mode="text", path="Archive/old.pdf", pages="1")
     assert text["content"][0]["text"] == "The harvest of apples"
-    assert "Submit it again" in _run(
-        client, "read_pages", path="Archive/old.pdf", pages="1")["error"]
+    result, pictures = _pictures(client, "read_pages", path="Archive/old.pdf", pages="1")
+    assert result["content"] == text["content"] and not pictures
+    assert "Submit it again" in result["next_steps"]["options"][0]
+    assert "Submit it again" in _run(client, "zoom_in", path="Archive/old.pdf",
+                                     page_number=1, bbox=[0, 0, 1, 0.3])["error"]
     with pytest.raises(PageIndexAPIError, match="Submit it again"):
         client.page_image("pi-old", 1)
 
@@ -361,6 +364,39 @@ def test_a_list_of_collections_that_cannot_be_read_is_not_written_over(
     collections.write_bytes(whole)
     listed, = client.list_documents(collection_id=papers)["documents"]
     assert listed["id"] == inside
+
+
+def test_a_collections_document_is_found_by_its_path(client, submit):
+    collection, other = (client.create_collection(name)["collection"]["id"]
+                         for name in ("Filings", "Papers"))
+    top, q3, q4 = ids = [
+        submit(f"{number}.pdf", [f"quarter {number}", CHART], collection_id=collection,
+               path=path)
+        for number, path in enumerate(
+            ("report.pdf", "2024/Q3/report.pdf", "2024/Q4/report.pdf"))]
+    alone = submit("alone.pdf", ["alone", CHART], collection_id=collection,
+                   path="2024/alone.pdf")
+
+    def cited(path, **scope):
+        citation, = client.get_citations(f'It rose <cite doc="{path}" page="1"/>.', **scope)
+        return citation["doc_id"]
+    for doc_id, path in zip(ids, ("report.pdf", "2024/Q3/report.pdf", "2024/Q4/report.pdf")):
+        assert client.get_document_id(path) == doc_id
+        assert cited(path) == cited(path, doc_id=ids) == doc_id
+    assert client.get_document_id("alone.pdf") == cited("alone.pdf") == alone
+    for path in ("2023/alone.pdf", "2023/report.pdf"):
+        with pytest.raises(PageIndexAPIError, match="No document") as raised:
+            client.get_document_id(path)
+        assert raised.value.status_code == 404
+
+    client.delete_document(top)
+    with pytest.raises(PageIndexAPIError, match="names 2 documents"):
+        client.get_document_id("report.pdf")
+    again = submit("again.pdf", ["again", CHART], collection_id=other,
+                   path="2024/Q3/report.pdf")
+    with pytest.raises(PageIndexAPIError, match="names 2 documents"):
+        client.get_document_id("2024/Q3/report.pdf")
+    assert cited("2024/Q3/report.pdf", doc_id=[q4, again]) == again
 
 
 def test_a_collection_deleted_meanwhile_takes_no_document(client, submit, monkeypatch):
@@ -1141,6 +1177,20 @@ def test_reading_pictures(client, submit):
     assert "content omitted: ~" in read_pages(path="report.pdf", pages="1")
     assert "mode is" in _run(client, "read_pages", path="report.pdf", pages="1",
                              mode="picture")["error"]
+
+
+def test_a_picture_that_cannot_be_drawn_leaves_the_text(client, submit, monkeypatch):
+    submit()
+    text = _run(client, "read_pages", mode="text", path="report.pdf", pages="1")
+
+    def draw(*args):
+        raise OSError("damaged")
+    monkeypatch.setattr(client._api, "draw", draw)
+    result, pictures = _pictures(client, "read_pages", path="report.pdf", pages="1")
+    assert result["content"] == text["content"] and not pictures
+    assert "could not be drawn" in result["next_steps"]["options"][0]
+    assert "damaged" in _run(client, "zoom_in", path="report.pdf",
+                             page_number=1, bbox=[0, 0, 1, 0.3])["error"]
 
 
 def test_reading_pictures_shows_five_and_names_the_rest(client, submit):
