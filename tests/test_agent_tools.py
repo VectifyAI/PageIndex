@@ -1993,6 +1993,11 @@ def test_agent_tools_functions_render_images_as_stubs(monkeypatch):
     monkeypatch.setattr(mcp_bridge, "McpBridge", _ImageBridge)
     fn = PageIndexCloudClient(api_key="pi-test-key").agent_tools()[0]
     assert fn(image_path="x") == "page 1\n[image/png content omitted: ~1 KB]"
+    monkeypatch.setattr(_ImageBridge, "call_tool", lambda self, name, arguments: (
+        [{"type": "text", "text": '{"success": true}'},
+         {"type": "image", "mimeType": "image/png", "data": "QUJD"}], False))
+    whole = json.loads(fn(image_path="x"))
+    assert whole["success"] and "[image/png content omitted: ~1 KB]" in whole["attachments"]
 
 
 def test_openai_mcp_server_carries_mcp_types(client, store_path, monkeypatch):
