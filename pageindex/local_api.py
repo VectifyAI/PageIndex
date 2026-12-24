@@ -25,8 +25,8 @@ logger = logging.getLogger(__name__)
 
 _SURROGATES = re.compile("[\ud800-\udfff]")
 
-# The most the cloud draws a page, or a part of one, at.
-_LARGE = {"dpi": 400, "max_side": 1568}
+# The most page_image() and zoom_in() draw a page, or a part of one, at.
+_LARGE = {"dpi": 600, "max_side": 1568}
 
 # What a search by meaning judges: a page's text up to here, and a document by its
 # first pages'.

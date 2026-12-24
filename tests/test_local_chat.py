@@ -3589,7 +3589,7 @@ def test_messages_end_to_end(client, store_path, fake_anthropic):
     assert request["system"][0]["text"].startswith(CHAT_HEADER)
     assert request["system"][0]["cache_control"] == {"type": "ephemeral"}
     browse = next(t for t in request["tools"]
-                  if t["name"] == "browse_documents")
+                  if t["name"] == "list_documents")
     assert "folder_id" not in browse["input_schema"]["properties"]
     # Native prefix continuation: request 2 extends request 1's messages.
     assert calls[1]["messages"][:len(calls[0]["messages"])] \
@@ -4569,9 +4569,9 @@ def test_doc_id_scopes_tools_to_targeted_documents(client, store_path,
     seed_doc(store_path, "pi-a", "report.pdf")
     seed_doc(store_path, "pi-b", "payroll.pdf")
     fake = fake_model([
-        [_call_item("get_page_content",
+        [_call_item("read_pages",
                     {"path": "payroll.pdf", "pages": "1"})],
-        [_call_item("browse_documents", {}, "call_2")],
+        [_call_item("list_documents", {}, "call_2")],
         [_msg_item("done")],
     ])
     client.chat_completions("q", doc_id="pi-a")
@@ -6273,7 +6273,7 @@ def test_folder_id_steers_a_local_chat(client, fake_model):
     client.chat_completions("q", folder_id="Research/2024")
     assert fake.inputs[0][0]["content"] == (
         "The user has specified folder: Research/2024\n"
-        'Discover its documents with browse_documents(path="Research/2024", '
+        'Discover its documents with list_documents(path="Research/2024", '
         'recursive=true) or search_documents(questions, path="Research/2024").')
     with pytest.raises(PageIndexAPIError, match="Folder not found"):
         client.chat_completions("q", folder_id="f-1")
@@ -6296,7 +6296,7 @@ def test_a_model_that_takes_no_pictures_is_sent_none(client, tmp_path, fake_mode
     path.write_bytes(build_pdf(["A chart"]))
     client.submit_document(str(path))
     fake = fake_model([
-        [_call_item("view_pages", {"path": "report.pdf", "pages": "1"})],
+        [_call_item("read_pages", {"path": "report.pdf", "pages": "1"})],
         [_msg_item("The answer")]])
     client.chat("q", protocol=protocol, model=model)
     sent = json.dumps(fake.inputs[1], default=str)
@@ -6305,10 +6305,10 @@ def test_a_model_that_takes_no_pictures_is_sent_none(client, tmp_path, fake_mode
 
     from agents.tool_context import ToolContext
     config = client.openai_agent_config(model=model)
-    view_pages = next(tool for tool in config["tools"] if tool.name == "view_pages")
+    read_pages = next(tool for tool in config["tools"] if tool.name == "read_pages")
     arguments = json.dumps({"path": "report.pdf", "pages": "1"})
-    given = asyncio.run(view_pages.on_invoke_tool(ToolContext(
-        None, tool_name="view_pages", tool_call_id="1", tool_arguments=arguments), arguments))
+    given = asyncio.run(read_pages.on_invoke_tool(ToolContext(
+        None, tool_name="read_pages", tool_call_id="1", tool_arguments=arguments), arguments))
     assert ("image" in [block["type"] for block in given]) is seen
 
 
@@ -6405,7 +6405,7 @@ def test_a_local_chat_is_held_to_its_collection(client, store_path, fake_model):
                   "pageNum": 1, "folderId": None, "collectionId": papers,
                   "metadata": None, "mode": "flash"},
         [], [{"page_index": 1, "markdown": "Apples"}])
-    fake = fake_model([[_call_item("browse_documents", {})], [_msg_item("ok")]])
+    fake = fake_model([[_call_item("list_documents", {})], [_msg_item("ok")]])
     client.chat("q", collection_id=papers)
     assert fake.inputs[0][0]["content"].startswith(
         "The user has specified collection: Papers\n")
