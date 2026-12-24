@@ -899,6 +899,7 @@ def test_claude_agent_config_is_sugar_over_the_explicit_form(
     assert created["bridge"].url == "https://api.pageindex.ai/mcp?tools=read&tool_names=v2"
     # Pre-approval only: the relayed endpoint is the gate.
     assert config["allowed_tools"] == ["mcp__pageindex"]
+    assert config["max_buffer_size"] == 16 * 2**20  # five page pictures pass the default 1 MiB
     renamed = cloud.claude_agent_config(server_name="docs",
                                         include_management=True)
     assert set(renamed["mcp_servers"]) == {"docs"}
