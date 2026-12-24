@@ -621,12 +621,12 @@ def test_the_tools_in_the_folders_of_a_collection(client, submit):
     def listed(**scope):
         answer = _run(client, "list_documents", collection="Filings", **scope)
         return (sorted(document["path"] for document in answer["documents"]),
-                [(folder["path"], folder["file_count"], folder["children_count"])
+                [(folder["path"], folder["documents"])
                  for folder in answer.get("folders", [])])
 
     # A folder's own documents with its sub-folders, or every document below it.
-    assert listed() == (["readme.pdf"], [("2023", 1, 0), ("2024", 2, 2)])
-    assert listed(path="/2024/") == ([], [("2024/Q3", 1, 0), ("2024/Q4", 1, 0)])
+    assert listed() == (["readme.pdf"], [("2023", 1), ("2024", 2)])
+    assert listed(path="/2024/") == ([], [("2024/Q3", 1), ("2024/Q4", 1)])
     assert listed(path="2024", recursive=True) == (
         ["2024/Q3/report.pdf", "2024/Q4/report.pdf"], [])
     assert listed(recursive=True)[0] == [
@@ -671,7 +671,7 @@ def test_the_tools_in_the_folders_of_a_collection(client, submit):
     removed = _run(client, "remove_document", collection="Filings",
                    paths=["2024/Q4/report.pdf", "2024/outside.pdf"])["results"]
     assert [row["status"] for row in removed] == ["deleted", "not_found"]
-    assert listed(path="2024")[1] == [("2024/Q3", 1, 0)]
+    assert listed(path="2024")[1] == [("2024/Q3", 1)]
 
 
 def test_a_chat_held_to_a_collection(client, submit):
@@ -719,8 +719,7 @@ def test_get_folder_structure(client, submit, monkeypatch):
         {"path": "Legal", "documents": 0},
         {"path": "Research", "documents": 1, "folders": [year]}]}
     told = _run(client, "get_folder_structure")["next_steps"]
-    assert told["summary"] == "4 folder(s), 1 document(s)"
-    assert "directly in them: Research/2024 (1 file)" in told["options"][0]
+    assert told["summary"] == "4 folder(s), 1 document(s)" and len(told["options"]) == 1
     assert tree(path="Research/2024") == year
     assert _run(client, "get_folder_structure", path="None")["errorCode"] == "NOT_FOUND"
 
@@ -729,9 +728,8 @@ def test_get_folder_structure(client, submit, monkeypatch):
     assert tree()["folders"] == [
         {"path": "Legal", "documents": 0},
         {"path": "Research", "documents": 1, "truncated": True}]
-    cut = _run(client, "get_folder_structure")["next_steps"]
-    assert cut["summary"].endswith("(truncated)")
-    assert "get_folder_structure(path=…)" in cut["options"][-1]
+    assert "get_folder_structure(path=…)" in _run(
+        client, "get_folder_structure")["next_steps"]["options"][-1]
 
 
 def test_the_folder_tree_tells_of_the_documents_in_collections(client, submit):
@@ -797,8 +795,7 @@ def test_list_documents(client, submit):
     submit("deep.pdf", folder_id="Research/2024")
     top = _run(client, "list_documents")
     assert _paths(top) == ["top.pdf"]
-    assert top["folders"] == [{"name": "Research", "path": "Research",
-                               "children_count": 1, "file_count": 1}]
+    assert top["folders"] == [{"path": "Research", "documents": 1}]
     inner = _run(client, "list_documents", path="/Research/2024/")
     assert _paths(inner) == ["Research/2024/deep.pdf"] and inner["folders"] == []
     everything = _run(client, "list_documents", recursive=True)

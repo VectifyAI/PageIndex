@@ -487,19 +487,15 @@ def _folders(client, documents: Optional[list[dict[str, Any]]] = None,
             while path:
                 paths.add(path)
                 path = path.rpartition("/")[0]
-        children = Counter(path.rpartition("/")[0] for path in paths)
-        rows = [{"id": path, "name": path.rpartition("/")[2],
-                 "parent_folder_id": path.rpartition("/")[0] or None,
-                 "file_count": files[path], "children_count": children[path]}
-                for path in sorted(paths)]
+        rows = [{"id": path, "parent_folder_id": path.rpartition("/")[0] or None,
+                 "file_count": files[path]} for path in sorted(paths)]
     counts: Counter = Counter()
     for row in rows:
         path = row["id"]
         while path:
             counts[path] += row["file_count"]
             path = path.rpartition("/")[0]
-    return [{**row, "file_count": counts[row["id"]], "directly": row["file_count"]}
-            for row in rows]
+    return [{**row, "file_count": counts[row["id"]]} for row in rows]
 
 
 def _place(client, doc: dict[str, Any]) -> dict[str, str]:
@@ -854,8 +850,7 @@ def _list_documents(client, path: str = "", folder_id: str = "root",
     if not recursive and not offset:  # the cloud gives them with every page
         here = (scope.get("path", "") if collection is not None
                 else "" if scope["folder_id"] == "root" else scope["folder_id"])
-        folders = [{key: row[key] for key in ("name", "children_count", "file_count")}
-                   | {"path": row["id"]}
+        folders = [{"path": row["id"], "documents": row["file_count"]}
                    for row in (_folders(client) if collection is None else _folders(
                        client, _all_documents(client, collection_id=scope["collection_id"])))
                    if (row["parent_folder_id"] or "") == here]
@@ -1018,41 +1013,18 @@ def _get_folder_structure(client, path: str = "",
             out["folders"] = folders
         return out
 
-    if inside is None:
-        directly, files = (client.list_documents(
-            limit=1, folder_id=folder or "root", recursive=recursive)["total"]
-            for recursive in (False, True))
-    else:
-        directly = len(_level(inside, scope))
-        files = client.list_documents(limit=1, **scope)["total"]
+    files = client.list_documents(limit=1, **(scope or {
+        "folder_id": folder or "root", "recursive": True}))["total"]
     tree = node(folder, files)
-    # What a call that looks into one of these folders takes before its path.
-    place = [f'collection="{collection}"'] if collection is not None else []
-    options = []
-    if not shown:
-        summary = ("This folder has no subfolders" if folder else
-                   "No folders in your library" if collection is None else
-                   "No folders in this collection")
-        options.append("See the documents here with list_documents("
-                       + ", ".join(place + ([f'path="{folder}"'] if folder else [])) + ")")
-    else:
-        summary = (f"{len(shown)} folder(s), {files} document(s)"
-                   + (" (truncated)" if truncated else ""))
-        filled = [(folder or "root", directly)] if directly else []
-        filled += [(row["id"], row["directly"]) for row in shown if row["directly"]]
-        if filled:
-            options.append(
-                "Folders with documents directly in them: "
-                + ", ".join(f"{name} ({count} file{'' if count == 1 else 's'})"
-                            for name, count in filled[:10])
-                + f" — browse each with list_documents({', '.join(place + ['path=…'])}) "
-                  "before concluding a document is not in the "
-                + ("library." if collection is None else "collection."))
-        if truncated:
-            options.append(
-                f"The tree shows {_MAX_STRUCTURE_FOLDERS} folders, its limit: a folder "
-                "marked `truncated` has more. See them with get_folder_structure("
-                + ", ".join(place + ["path=…"]) + ") on that folder.")
+    # What a call that looks into one of these folders takes.
+    place = ("" if collection is None else f'collection="{collection}", ') + "path=…"
+    options = [f"List a folder's documents with list_documents({place}), or search them "
+               f"with search_documents(questions=…, {place})"]
+    if truncated:
+        options.append(
+            f"A folder marked `truncated` has more folders than the "
+            f"{_MAX_STRUCTURE_FOLDERS} one answer shows: see them with "
+            f"get_folder_structure({place}) on that folder.")
     if not folder and collection is None:
         # Unsaid, the tree's counts are taken for the whole library's.
         filled = [row["file_count"] for row in _collections(client) if row["file_count"]]
@@ -1063,7 +1035,8 @@ def _get_folder_structure(client, path: str = "",
                 "not show. See those with list_collections(), and a collection's own "
                 "folders with get_folder_structure(collection=…).")
     return _success({**({} if collection is None else {"collection": collection}), **tree},
-                    {"summary": summary, "options": options})
+                    {"summary": f"{len(shown)} folder(s), {files} document(s)",
+                     "options": options})
 
 
 def _get_metadata_schema(client, collection: Optional[str] = None,
