@@ -740,7 +740,8 @@ class PageIndexClient:
                     "configure there; remove them. (chat_model= / chat= "
                     "stay yours: they run the chat agent in your process "
                     "with your own model.)")
-            self.api_key = cloud_key
+            from .cloud_api import CloudAPI, clean_key
+            self.api_key = clean_key(cloud_key)
             if base_url is not None:
                 if not isinstance(base_url, str):
                     raise PageIndexAPIError(
@@ -751,7 +752,6 @@ class PageIndexClient:
                         "base_url is empty — it configures nothing. Pass a "
                         "real value, or drop the argument.")
                 self.BASE_URL = base_url
-            from .cloud_api import CloudAPI
             self._api = CloudAPI(self)
             if chat_mode == "own":
                 from .utils import ConfigLoader
