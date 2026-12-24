@@ -860,15 +860,9 @@ def _list_documents(client, path: str = "", folder_id: str = "root",
     has_more = bool(window) and window_end < total
     next_offset = window_end if has_more else None
 
-    page_has_processing = False
-    page_has_failed = False
     items = []
     for doc in window:
         status = doc.get("status") or "unknown"
-        if status == "failed":
-            page_has_failed = True
-        elif status != "completed":
-            page_has_processing = True
         item = {
             "name": doc.get("name") or "Unknown Document",
             **_place(client, doc),
@@ -917,21 +911,8 @@ def _list_documents(client, path: str = "", folder_id: str = "root",
     if filter and not items and not offset:
         options.append(_no_match_option(collection) + ", or look in the folders below "
                        "this one too with recursive: true")
-    if items:
-        options.append(
-            _collection_option(collection) if collection is not None else
-            "Use get_document() with a document's path"
-            + (", and its `collection` when it has one,"
-               if any("collection" in item for item in items) else "")
-            + " to view details")
-        options.append(
-            "Results returned ≠ correct results. Verify these documents match "
-            "the user's actual intent (topic, time period, document type) "
-            "before proceeding."
-            + (" If they do not match, page through the rest of the library."
-               if has_more else "")
-            + " Do NOT use general knowledge as a substitute."
-        )
+    if items and collection is not None:
+        options.append(_collection_option(collection))
     if folders:
         options.append("Documents inside the sub-folders are not listed here: "
                        "list a sub-folder with list_documents("
@@ -942,12 +923,6 @@ def _list_documents(client, path: str = "", folder_id: str = "root",
         options.append("The documents of the collections are not listed here: list a "
                        'collection with list_documents(collection="<name>"), or every '
                        "document of the library with recursive=true")
-    if page_has_processing:
-        options.append("Some documents on this page are still processing. "
-                       "Use get_document() to check individual status.")
-    if page_has_failed:
-        options.append("Some documents on this page failed processing. "
-                       "Use get_document() to see error details.")
     if has_more:
         options.append("Use list_documents() with `offset: next_offset` to "
                        "load more documents")

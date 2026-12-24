@@ -177,12 +177,12 @@ def test_list_documents_pagination(client, store_path):
     first, _ = run(client, "list_documents", limit=2)
     assert [d["name"] for d in first["documents"]] == ["doc2.pdf", "doc1.pdf"]
     assert first["has_more"] is True and first["next_offset"] == 2
-    assert "page through the rest" in json.dumps(first["next_steps"])
+    assert "next_offset" in json.dumps(first["next_steps"])
     second, _ = run(client, "list_documents", limit=2, offset=2)
     assert [d["name"] for d in second["documents"]] == ["doc0.pdf"]
     assert second["has_more"] is False
     # No paging advice when there is nothing left to page through.
-    assert "page through the rest" not in json.dumps(second["next_steps"])
+    assert "next_offset" not in json.dumps(second["next_steps"])
 
 
 def test_list_documents_scopes_that_are_not_here_are_refused(client, store_path):
