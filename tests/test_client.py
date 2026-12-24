@@ -3651,6 +3651,27 @@ def test_update_document_changes_only_the_keys_named(served):
     assert calls[-1]["json"] == {"year": 2025}
 
 
+def test_a_path_in_a_collection_goes_to_the_cloud(searching, sample_pdf):
+    client, calls, answers = searching
+    answers.to = lambda method, path, kw: (
+        {"doc_id": "pi-1", "name": "sample.pdf"} if path == "/doc/"
+        else {"documents": [], "total": 0} if path == "/docs/"
+        else _documents_found([], []))
+
+    client.documents.submit_document(
+        sample_pdf, collection_id="c-1", path="2024/Q3/report.pdf")
+    assert calls[-1]["data"]["path"] == "2024/Q3/report.pdf"
+    client.upload(sample_pdf, collection_id="c-1", path="2024/b.pdf", wait=False)
+    assert calls[-1]["data"]["path"] == "2024/b.pdf"
+
+    client.documents.list_documents(collection_id="c-1", path="2024")
+    assert (calls[-1]["path"], calls[-1]["params"]["path"]) == ("/docs/", "2024")
+    for ask in (client.search_documents, client.search):
+        ask(["q1", "q2"], collection_id="c-1", path="2024/Q3")
+        assert (calls[-1]["path"], calls[-1]["json"]["path"]) == (
+            "/docs/search/", "2024/Q3")
+
+
 def test_list_documents_by_metadata(served):
     client, calls, answers = served
     answers.to = lambda method, path, kw: {"documents": [], "total": 0}
