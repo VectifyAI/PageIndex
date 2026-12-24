@@ -104,7 +104,7 @@ class PageDBStore:
         if _OURS in document.metadata:
             return document.get_outline("json") or []
         # Another program's outline may have any shape: PageDB finds the headings.
-        return _nested(document.get_outline("headings") or [])
+        return _nested(document.get_outline("headings") or [], document.page_count or 0)
 
     def outline_building(self, doc_id: str) -> bool:
         document = self._document(doc_id)
@@ -254,14 +254,21 @@ def _encodable(value):
     return json.loads(json.dumps(value, ensure_ascii=False).encode("utf-8", "replace"))
 
 
-def _nested(headings: "list[dict]") -> list:
-    """PageDB's {title, level, page} headings as a tree."""
+def _nested(headings: "list[dict]", page_count: int) -> list:
+    """PageDB's {title, level, page} headings as a tree. A section ends on the page where
+    the next at its level or above starts, which the two may share, or on the last."""
     tree: list = []
     above: "list[tuple[int, list]]" = []
-    for heading in headings:
-        while above and above[-1][0] >= heading["level"]:
+    for i, heading in enumerate(headings):
+        level, start = heading["level"], heading["page"]
+        while above and above[-1][0] >= level:
             above.pop()
-        node = {"title": heading["title"], "start_index": heading["page"], "nodes": []}
+        node = {"title": heading["title"], "start_index": start, "nodes": []}
+        if start is not None:
+            later = (headings[j] for j in range(i + 1, len(headings)))
+            node["end_index"] = max(start, next(
+                (after["page"] for after in later
+                 if after["level"] <= level and after["page"] is not None), page_count))
         (above[-1][1] if above else tree).append(node)
-        above.append((heading["level"], node["nodes"]))
+        above.append((level, node["nodes"]))
     return tree
