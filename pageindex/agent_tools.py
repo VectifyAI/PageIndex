@@ -2152,6 +2152,23 @@ def _bridge_invoker(bridge, name: str, schema: dict,
     return _invoke
 
 
+def _render_as_one(blocks: list) -> str:
+    """A result as one JSON string: what follows the envelope, such as page pictures,
+    is described in its ``attachments``."""
+    text = render_text(blocks[:1])
+    if len(blocks) < 2:
+        return text
+    try:
+        envelope = json.loads(text)
+    except ValueError:
+        envelope = None
+    if not isinstance(envelope, dict):
+        return render_text(blocks)
+    return _dumps({**envelope, "attachments": (
+        "This function returns text only, so what is omitted here cannot be seen:\n"
+        + render_text(blocks[1:]))})
+
+
 def _make_tool_function(name: str, description: str, schema: dict,
                         invoke: "Callable[[dict], tuple[list, bool]]",
                         ) -> Callable[..., str]:
@@ -2170,7 +2187,7 @@ def _make_tool_function(name: str, description: str, schema: dict,
                         for param in properties)
     if not params_usable:
         def inner(**kwargs: Any) -> str:
-            return render_text(_invoke(kwargs)[0])
+            return _render_as_one(_invoke(kwargs)[0])
     else:
         ordered = ([p for p in properties if p in required]
                    + [p for p in properties if p not in required])
@@ -2180,7 +2197,7 @@ def _make_tool_function(name: str, description: str, schema: dict,
         )
         args_literal = "{" + ", ".join(f"'{p}': {p}" for p in ordered) + "}"
         namespace: dict[str, Any] = {"_invoke": _invoke,
-                                     "_render": render_text}
+                                     "_render": _render_as_one}
         exec(f"def _synthesized({rendered}):\n"
              f"    return _render(_invoke({args_literal})[0])", namespace)
         inner = namespace["_synthesized"]

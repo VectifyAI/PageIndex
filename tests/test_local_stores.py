@@ -1015,8 +1015,14 @@ def test_reading_pictures(client, submit):
     assert "apples" in result["content"][0]["text"]
     assert [block["type"] for block in pictures] == ["text", "image"] * 2
 
+    # A plain function returns one JSON string.
     read_pages, = (tool for tool in client.agent_tools() if tool.__name__ == "read_pages")
-    assert "content omitted: ~" in read_pages(path="report.pdf", pages="1")
+    whole = json.loads(read_pages(path="report.pdf", pages="1-2"))
+    stubs = whole.pop("attachments")
+    assert whole == result
+    assert "Page 2 of report.pdf:\n[image/jpeg content omitted: ~" in stubs
+    assert "attachments" not in json.loads(read_pages(
+        path="report.pdf", pages="1", mode="text"))
     assert "mode is" in _run(client, "read_pages", path="report.pdf", pages="1",
                              mode="picture")["error"]
 
