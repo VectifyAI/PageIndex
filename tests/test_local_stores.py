@@ -507,11 +507,13 @@ def test_the_tools_in_a_collection(client, submit):
     assert details["collection"] == "年报 2024" and "path" not in details
     assert ('get_page_content(collection: "年报 2024", doc_name: "harvest.pdf"'
             in details["next_steps"]["options"][0])
-    assert "Pears" in _run(client, "get_document_structure", **here)["structure"]
+    assert "Pears" in str(_run(client, "get_outline", **here)["outline"])
     assert "apples" in _run(client, "get_page_content", pages="1", **here)["content"][0]["text"]
     assert _run(client, "search_pages", questions=["apples"], **here)["results"][0]["pages"]
     result, pictures = _pictures(client, "view_pages", pages="1", **here)
     assert result["collection"] == "年报 2024" and pictures
+    result, pictures = _pictures(client, "zoom_in", page_number=1, bbox=[0, 0, 1, 0.5], **here)
+    assert result["doc_name"] == "harvest.pdf" and pictures
 
     # A collection's document has no path, nor a path a collection.
     for arguments, code in (({"path": "harvest.pdf"}, "NOT_FOUND"),
@@ -701,7 +703,8 @@ def test_a_chat_held_to_some_documents_sees_only_those(client, submit):
     assert _paths(scoped("browse_documents")) == ["Research/mine.pdf"]
     found = scoped("search_documents", questions=["apple"])["results"][0]
     assert _paths(found) == ["Research/mine.pdf"]
-    for name, more in (("view_pages", {"pages": "1"}), ("search_pages", {"questions": ["a"]})):
+    for name, more in (("view_pages", {"pages": "1"}), ("search_pages", {"questions": ["a"]}),
+                       ("zoom_in", {"page_number": 1, "bbox": [0, 0, 1, 0.5]})):
         assert scoped(name, path="other.pdf", **more)["errorCode"] == "NOT_FOUND"
     assert "specified document: Research/mine.pdf" in client.document_context(mine)
 
@@ -867,8 +870,8 @@ def test_documents_in_languages_without_spaces_are_searched(client, name, questi
 def test_get_document_and_its_outline(client, submit):
     submit()
     assert _run(client, "get_document", path="report.pdf")["outline_status"] == "ready"
-    outline = _run(client, "get_document_structure", path="report.pdf")["structure"]
-    assert "Fruit" in outline and "Pears" in outline
+    outline = _run(client, "get_outline", path="report.pdf")["outline"]
+    assert "Fruit" in str(outline) and "Pears" in str(outline)
 
 
 # ── pictures ──
@@ -946,8 +949,11 @@ def test_a_chart_at_the_top_is_seen_however_the_page_lies(client, tmp_path, turn
 def test_every_agent_tool_has_a_strict_schema(client):
     """What openai-agents' function_tool() makes of a function, and OpenAI's strict mode takes."""
     agents = pytest.importorskip("agents")
-    tools = {tool.__name__: agents.function_tool(tool) for tool in client.agent_tools()}
-    assert '"x0"' in json.dumps(tools["view_pages"].params_json_schema)
+    for tool in client.agent_tools():
+        agents.function_tool(tool)
+    cloud = agent_tools._make_tool_function(
+        "view_pages", "", agent_tools.TOOL_CONTRACT["view_pages"]["schema"], None)
+    assert '"x0"' in json.dumps(agents.function_tool(cloud).params_json_schema)
 
 
 def test_view_pages(client, submit):
@@ -957,12 +963,6 @@ def test_view_pages(client, submit):
     assert "apples" in result["content"][0]["text"]
     assert [block["type"] for block in pictures] == ["text", "image"] * 2
 
-    box = {"x0": 0, "y0": 0.25, "x1": 1, "y1": 0.5}
-    result, (label, zoomed) = _pictures(
-        client, "view_pages", path="report.pdf", pages="1", box=box)
-    assert (result["page"], result["box"], result["returned_pages"]) == (1, box, "1")
-    assert label["text"] == "Page 1 of report.pdf, x0 0, y0 0.25, x1 1, y1 0.5:"
-    assert base64.b64decode(zoomed["data"]) != base64.b64decode(pictures[1]["data"])
     view_pages, = (tool for tool in client.agent_tools() if tool.__name__ == "view_pages")
     assert "content omitted: ~" in view_pages(path="report.pdf", pages="1")
 
@@ -977,16 +977,35 @@ def test_view_pages_shows_five_and_names_the_rest(client, submit):
     assert "For remaining pages, request: 7-8" in result["next_steps"]["options"]
 
 
-@pytest.mark.parametrize("arguments, error", [
-    ({"pages": "9"}, "out of range"),
-    ({"pages": "1-2", "box": {"x0": 0, "y0": 0, "x1": 1, "y1": 1}}, "single page"),
-    ({"pages": "1", "box": {"x0": 0.5, "y0": 0, "x1": 0.1, "y1": 1}}, "not a part"),
-    ({"pages": "1", "box": {"x0": 0}}, "not a part"),
-    ({"pages": "1", "box": "top"}, "not a part"),
-])
-def test_view_pages_refuses(client, submit, arguments, error):
+def test_zoom_in(client, submit):
+    from PIL import Image
     submit()
-    assert error in _run(client, "view_pages", path="report.pdf", **arguments)["error"]
+
+    def zoom(*bbox):
+        result, (label, picture) = _pictures(
+            client, "zoom_in", path="report.pdf", page_number=1, bbox=list(bbox))
+        assert (result["path"], result["page_number"], result["bbox"]) == (
+            "report.pdf", 1, list(bbox))
+        return label["text"], Image.open(BytesIO(base64.b64decode(picture["data"])))
+    label, band = zoom(0, 0.25, 1, 0.5)
+    assert label == "Page 1 of report.pdf, [0, 0.25, 1, 0.5]:"
+    assert max(band.size) == 1568  # a page of 8.5 by 11 inches
+    _, corner = zoom(0, 0, 0.1, 0.1)
+    assert corner.size == pytest.approx((510, 660), abs=1)  # 600 dpi
+
+
+@pytest.mark.parametrize("page_number, bbox, error", [
+    (9, [0, 0, 1, 1], "out of range"),
+    ("1-2", [0, 0, 1, 1], "one page"),
+    (1, [0.5, 0, 0.1, 1], "bbox is"),
+    (1, [0, 0, 1], "bbox is"),
+    (1, "top", "bbox is"),
+    (1, {"x0": 0, "y0": 0, "x1": 1, "y1": 1}, "bbox is"),
+])
+def test_zoom_in_refuses(client, submit, page_number, bbox, error):
+    submit()
+    assert error in _run(client, "zoom_in", path="report.pdf",
+                         page_number=page_number, bbox=bbox)["error"]
 
 
 # ── search by meaning ──

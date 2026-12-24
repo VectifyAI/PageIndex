@@ -70,9 +70,9 @@ def test_another_programs_library(call):
                          ("Research/plain.pdf", "none")):
         document = call("get_document", path=path)
         assert (document["status"], document["outline_status"]) == ("completed", status)
-        answer = call("get_document_structure", path=path)
+        answer = call("get_outline", path=path)
         assert answer.get("outline_status", "ready") == status
-        assert ("Pears" in answer["structure"]) == (status == "ready")
+        assert ("Pears" in str(answer["outline"])) == (status == "ready")
     found = call("search_documents", questions=["cost"])
     assert set(_paths(found["results"][0])) == {
         "Research/2024/outlined.pdf", "Research/building.pdf", "Research/plain.pdf"}
@@ -82,7 +82,9 @@ def test_another_programs_library(call):
     for path in ("queued.pdf", "failed.pdf"):
         for name, more in (("search_pages", {"questions": ["cost"]}),
                            ("get_page_content", {"pages": "1"}),
-                           ("view_pages", {"pages": "1"}), ("get_document_structure", {})):
+                           ("view_pages", {"pages": "1"}),
+                           ("zoom_in", {"page_number": 1, "bbox": [0, 0, 1, 0.5]}),
+                           ("get_outline", {})):
             assert "Current status" in call(name, path=path, **more)["error"]
 
 
@@ -93,9 +95,8 @@ def test_an_outline_is_waited_for(collection, call, monkeypatch):
         building.set_outline(TREE)
         building.set_stage("outline", "done")
     monkeypatch.setattr("pageindex.agent_tools.time.sleep", built)
-    answer = call("get_document_structure", path="Research/building.pdf",
-                  wait_for_completion=True)
-    assert "Pears" in answer["structure"]
+    answer = call("get_outline", path="Research/building.pdf", wait_for_completion=True)
+    assert "Pears" in str(answer["outline"])
 
 
 def test_a_document_and_its_outline_are_waited_for_3_minutes_in_all(collection, call,
@@ -109,7 +110,7 @@ def test_a_document_and_its_outline_are_waited_for_3_minutes_in_all(collection, 
             queued.set_stage("outline", "pending")
     monkeypatch.setattr("pageindex.agent_tools.time", SimpleNamespace(
         monotonic=lambda: waited[0], sleep=sleep))
-    answer = call("get_document_structure", path="queued.pdf", wait_for_completion=True)
+    answer = call("get_outline", path="queued.pdf", wait_for_completion=True)
     assert answer["outline_status"] == "building"
     assert waited[0] == 180
 

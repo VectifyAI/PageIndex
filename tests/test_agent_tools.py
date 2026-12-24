@@ -101,7 +101,7 @@ def test_local_schema_structure_matches_contract():
     questions, without the cloud's deprecated query in their place."""
     import copy
     from pageindex.agent_tools import (_LOCAL_HIDDEN_PARAMS, _LOCAL_PARAMS,
-                                       _local_schema)
+                                       _contract, _local_schema)
 
     def stripped(schema, drop=()):
         schema = copy.deepcopy(schema)
@@ -112,7 +112,8 @@ def test_local_schema_structure_matches_contract():
             spec.pop("description", None)
         return schema
 
-    for name, contract in TOOL_CONTRACT.items():
+    for name in tool_names(include_management=True):
+        contract = _contract(name)
         hidden = _LOCAL_HIDDEN_PARAMS.get(name, ())
         local = _local_schema(name)
         assert not (set(hidden) & set(contract["schema"].get("required", []))), name
@@ -252,90 +253,82 @@ def test_get_document_duplicate_names_resolve_newest(client, store_path):
     assert payload["description"] == "new copy"
 
 
-# ── get_document_structure ──
+# ── get_outline ──
 
-def test_structure_is_the_cloud_outline_text(client, store_path):
+def test_outline(client, store_path):
     seed_doc(store_path, "pi-a", "report.pdf")
-    payload, is_error = run(client, "get_document_structure", path="report.pdf")
+    payload, is_error = run(client, "get_outline", path="report.pdf")
     assert not is_error
-    assert payload["path"] == "report.pdf"
-    assert "pagination" not in payload and "total_parts" not in payload
-    assert payload["structure"] == (
-        "Doc  (p.1) — root summary\n"
-        "\tIntro  (p.1) — intro summary\n"
-        "\tBody  (p.2) — body summary")
-    assert payload["next_steps"]["options"] == []
+    assert (payload["path"], payload["pages"]) == ("report.pdf", 2)
+    assert payload["outline"] == [
+        {"level": 1, "title": "Doc", "pages": "1-2", "summary": "root summary"},
+        {"level": 2, "title": "Intro", "pages": "1", "summary": "intro summary"},
+        {"level": 2, "title": "Body", "pages": "2", "summary": "body summary"}]
+    assert payload["next_steps"]["summary"] == "3 section(s)"
 
 
-def test_structure_without_outline_says_read_the_pages(client, store_path):
+def test_a_document_without_an_outline_says_read_the_pages(client, store_path):
     seed_doc(store_path, "pi-a", "report.pdf", tree=[])
-    payload, is_error = run(client, "get_document_structure", path="report.pdf")
+    payload, is_error = run(client, "get_outline", path="report.pdf")
     assert not is_error
-    assert (payload["structure"], payload["outline_status"]) == ("", "none")
+    assert (payload["outline"], payload["outline_status"]) == ([], "none")
     assert "get_page_content()" in payload["next_steps"]["options"][0]
     document, _ = run(client, "get_document", path="report.pdf")
     assert document["outline_status"] == "none"
 
 
-def test_outline_parts():
-    from pageindex.agent_tools import _outline_parts
-    flat = [{"title": "Cover", "start_index": 1},
-            {"title": "A | B", "start_index": 2},
-            {"title": "  Two\n lines ", "start_index": 2}]
-    assert _outline_parts(flat, 1000) == ["p.1 Cover\np.2 A \\| B|Two lines"]
-    nested = [{"title": "Part", "start_index": 1, "nodes": [
-        {"title": "", "nodes": [{"title": "Kept", "start_index": 2}]},
-        {"title": "Chapter", "start_index": 3, "nodes": [
-            {"title": "Section", "start_index": 4}]}]},
-        {"title": "Appendix"}]
-    whole = "\n".join(_outline_parts(nested, 1000))
-    assert whole == ("Part  (p.1)\n\tKept  (p.2)\n\tChapter  (p.3)\n"
-                     "\t\tSection  (p.4)\nAppendix")
-    # A later part opens with the headings that contain its first line,
-    # when they fit.
-    assert _outline_parts(nested, 30) == [
-        "Part  (p.1)\n\tKept  (p.2)",
-        "Part  (p.1)\n\tChapter  (p.3)",
-        "\t\tSection  (p.4)\nAppendix"]
-    assert _outline_parts([{"title": "", "nodes": []}], 1000) == []
-    # Of the sections the optimizer folded into one, those its title leaves out.
-    folded = [{"title": "Item 1. Business; Competition", "start_index": 1, "summary": "What it does.",
-               "key_items": ["Item 1. Business", "Competition", "Seasonality", "Our\n people"]}]
-    assert _outline_parts(folded, 1000) == [
-        "Item 1. Business; Competition [Seasonality; Our people]  (p.1) — What it does."]
-    # Sections of one page were first joined under a title made of theirs.
-    joined = [{"title": "Examinations", "start_index": 1, "summary": "Who is examined.",
-               "key_items": ["Planning; Testing", "Agents; Dealers", "Agents", "Dealers"]}]
-    assert _outline_parts(joined, 1000) == [
-        "Examinations [Planning; Testing; Agents; Dealers]  (p.1) — Who is examined."]
+def test_outline_sections():
+    from pageindex.agent_tools import _sections
+    assert _sections([{"title": "Part", "start_index": 1, "end_index": 4, "nodes": [
+        {"title": "", "nodes": [{"title": "  Two\n lines ", "start_index": 2, "end_index": 2}]},
+        {"title": "Chapter", "page_index": 3}]}, {"title": "Appendix"}]) == [
+        {"level": 1, "title": "Part", "pages": "1-4"},
+        {"level": 2, "title": "Two lines", "pages": "2"},
+        {"level": 2, "title": "Chapter", "pages": "3"},
+        {"level": 1, "title": "Appendix"}]
+    assert _sections([{"title": "", "nodes": []}]) == []
+    # Of the sections the optimizer folded into one, those its title leaves out;
+    # sections of one page were first joined under a title made of theirs.
+    for title, folded, shown in (
+            ("Item 1. Business; Competition",
+             ["Item 1. Business", "Competition", "Seasonality", "Our\n people"],
+             "Item 1. Business; Competition [Seasonality; Our people]"),
+            ("Examinations",
+             ["Planning; Testing", "Agents; Dealers", "Agents", "Dealers"],
+             "Examinations [Planning; Testing; Agents; Dealers]")):
+        assert _sections([{"title": title, "key_items": folded}])[0]["title"] == shown
 
 
-def test_structure_multipart_pagination(client, store_path):
-    big_tree = [{
-        "title": f"Chapter {index}", "node_id": f"{index:04d}",
-        "start_index": index + 1, "end_index": index + 1,
-        "summary": "s" * 4000, "text": "T",
-    } for index in range(60)]
-    seed_doc(store_path, "pi-big", "big.pdf", tree=big_tree,
-             pages=[{"page_index": 1, "markdown": "x"}])
-    first, _ = run(client, "get_document_structure", path="big.pdf")
-    assert first["total_parts"] > 1
-    assert first["pagination"] == {
-        "part": 1, "total_parts": first["total_parts"], "has_more": True,
-    }
-    lines = []
-    for part in range(1, first["total_parts"] + 1):
-        payload, _ = run(client, "get_document_structure", path="big.pdf",
-                         part=part)
-        lines.extend(payload["structure"].split("\n"))
-        assert payload["pagination"]["has_more"] == (part < first["total_parts"])
-        assert bool(payload["next_steps"]["options"]) == payload["pagination"]["has_more"]
-    assert lines == [f"Chapter {index}  (p.{index + 1}) — {'s' * 4000}"
-                     for index in range(60)]
+def test_a_long_outline_loses_its_summaries_then_its_deepest_levels_then_its_end(
+        client, store_path):
+    def outline(summary=0, sections=0, chapters=60):
+        seed_doc(store_path, "pi-big", "big.pdf", tree=[{
+            "title": f"Chapter {number}", "start_index": number, "end_index": number,
+            "summary": "s" * summary, "nodes": [
+                {"title": "Section", "start_index": number, "end_index": number}] * sections,
+        } for number in range(1, chapters + 1)])
+        text, _ = call_tool(client, "get_outline", {"path": "big.pdf"})
+        assert len(text) <= 100_000
+        payload = json.loads(text)
+        return payload["outline"], payload["next_steps"]
 
-    clamped, _ = run(client, "get_document_structure", path="big.pdf",
-                     part=999)
-    assert clamped["pagination"]["part"] == first["total_parts"]
+    whole, steps = outline(summary=100, sections=5)
+    assert len(whole) == 360 and "summary" in whole[0]
+    assert steps["summary"] == "360 section(s)" and len(steps["options"]) == 1
+
+    short, steps = outline(summary=4000, sections=5)
+    assert len(short) == 360 and not any("summary" in section for section in short)
+    assert steps["summary"] == "360 section(s), without their summaries"
+    assert len(steps["options"]) == 1
+
+    top, steps = outline(sections=100)
+    assert [section["title"] for section in top] == [f"Chapter {n}" for n in range(1, 61)]
+    assert steps["summary"] == "60 section(s), without those below level 1"
+    assert "search_pages()" in steps["options"][1]
+
+    start, steps = outline(chapters=5000)
+    assert start[-1]["title"] == f"Chapter {len(start)}"
+    assert steps["summary"].endswith(f", without the {5000 - len(start)} after these")
 
 
 # ── get_page_content ──
@@ -561,8 +554,7 @@ def test_tools_never_raise(client, store_path, monkeypatch):
     seed_doc(store_path, "pi-a", "report.pdf")
     monkeypatch.setattr(client._api._store, "get_tree",
                         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
-    payload, is_error = run(client, "get_document_structure",
-                            path="report.pdf")
+    payload, is_error = run(client, "get_outline", path="report.pdf")
     assert is_error
     assert "boom" in payload["error"]
 
@@ -593,8 +585,7 @@ def test_execution_type_error_is_internal_not_invalid_input(client, store_path,
     monkeypatch.setattr(client._api._store, "get_tree",
                         lambda *a, **k: (_ for _ in ()).throw(
                             TypeError("wrong shape")))
-    payload, is_error = run(client, "get_document_structure",
-                            path="report.pdf")
+    payload, is_error = run(client, "get_outline", path="report.pdf")
     assert is_error and payload["errorCode"] == "INTERNAL_ERROR"
     assert "wrong shape" in payload["error"]
 
@@ -2583,8 +2574,6 @@ def test_live_cloud_envelope_field_parity(tmp_path):
     cloud = {
         "browse_documents": cloud_browse,
         "get_document": call("get_document", {"path": path}),
-        "get_document_structure": call("get_document_structure",
-                                       {"path": path}),
         "get_page_content": call("get_page_content",
                                  {"path": path, "pages": "1"}),
     }
@@ -2596,8 +2585,6 @@ def test_live_cloud_envelope_field_parity(tmp_path):
         "browse_documents": run(local_client, "browse_documents")[0],
         "get_document": run(local_client, "get_document",
                             path="parity.pdf")[0],
-        "get_document_structure": run(local_client, "get_document_structure",
-                                      path="parity.pdf")[0],
         "get_page_content": run(local_client, "get_page_content",
                                 path="parity.pdf", pages="1")[0],
     }
@@ -2613,9 +2600,6 @@ def test_live_cloud_envelope_field_parity(tmp_path):
     local_doc = local["browse_documents"]["documents"][0]
     cloud_doc = cloud_browse["documents"][0]
     assert set(local_doc) - set(cloud_doc) <= {"metadata", "page_count", "preview"}
-    # Both outlines are text; local renders it as the cloud does.
-    assert isinstance(cloud["get_document_structure"]["structure"], str)
-
     assert (set(local["get_page_content"]["content"][0])
             <= set(cloud["get_page_content"]["content"][0]))
 

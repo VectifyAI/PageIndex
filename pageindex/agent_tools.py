@@ -2,11 +2,13 @@
 
 Tool names and the surviving input-schema structure match the PageIndex
 cloud MCP server — the local surface hides the deprecated and the documented
-cloud-only parameters, and adds what picks documents by their metadata — so agent prompts port across the cloud MCP connection
-and this in-process layer, which `pageindex mcp` serves too. A local library
-has no stored images, and its search is by words, so the guidance strings
-(tool descriptions) adapt to the local surface: they never teach capabilities
-that only exist on the cloud.
+cloud-only parameters, adds what picks documents by their metadata, and
+has get_outline() and zoom_in() for the cloud's get_document_structure()
+and view_pages(box=…) — so other agent prompts port across the cloud MCP
+connection and this in-process layer, which `pageindex mcp` serves too. A
+local library has no stored images, and its search is by words, so the
+guidance strings (tool descriptions) adapt to the local surface: they never
+teach capabilities that only exist on the cloud.
 
 Tools never raise: every outcome, including errors, is returned as the
 same JSON envelope the cloud emits ({"success": true, ...} /
@@ -58,8 +60,8 @@ TOOL_CONTRACT: dict[str, dict[str, Any]] = _CLOUD["tools"]
 
 _READ_TOOLS = ("browse_documents", "list_collections", "search_documents",
                "get_folder_structure", "get_metadata_schema", "get_document",
-               "get_document_structure", "search_pages", "get_page_content",
-               "view_pages")
+               "get_outline", "search_pages", "get_page_content", "view_pages",
+               "zoom_in")
 _MANAGEMENT_TOOLS = ("remove_document",)
 #: Those that show where documents are: not for a chat held to some of them.
 _WHOLE_LIBRARY_TOOLS = ("list_collections", "get_folder_structure")
@@ -108,6 +110,31 @@ _LOCAL_TOOLS: dict[str, dict[str, Any]] = {
             "collection": {"type": "string", "description": (
                 "A collection's `name`, from a list_collections() response, for the "
                 "fields of its documents. Left out, those of every document.")}}},
+        "annotations": {"readOnlyHint": True, "openWorldHint": False},
+    },
+    "get_outline": TOOL_CONTRACT["get_document_structure"],
+    "zoom_in": {
+        "description": (
+            "See part of a page at a higher resolution: for small print, a dense table or "
+            "a chart that is hard to read in the page's picture. Free. If what is asked is "
+            "not there, zoom in on another part before concluding it is not on the page. "
+            "Name the document by its `path`, copied from a listing or a search result; a "
+            "collection document, which has no path, by `collection` and `doc_name`."),
+        "schema": {"type": "object", "properties": {
+            **{param: TOOL_CONTRACT["view_pages"]["schema"]["properties"][param]
+               for param in ("path", "doc_name")},
+            "page_number": {"type": "integer", "minimum": 1,
+                            "description": "The page, from 1."},
+            "bbox": {
+                "type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1},
+                "minItems": 4, "maxItems": 4, "description": (
+                    "The part to see: [x_min, y_min, x_max, y_max], each from 0 to 1, from "
+                    "the page's top left corner. [0, 0.3, 1, 0.6] is the band from 30% to "
+                    "60% of the way down. No larger than about a third of the page. On a "
+                    "large page with small print, such as a map or a drawing, take parts "
+                    "at most a fifth of the page wide and high, one after another.")},
+            "collection": TOOL_CONTRACT["view_pages"]["schema"]["properties"]["collection"],
+        }, "required": ["page_number", "bbox"]},
         "annotations": {"readOnlyHint": True, "openWorldHint": False},
     },
 }
@@ -621,14 +648,7 @@ def _format_page_spec(pages: list[int]) -> str:
     return ",".join(ranges)
 
 
-# ── outline text ──
-# A stored tree as the cloud renders it (pageindex-chat's
-# lib/document-outline.ts): one line per heading, indented one tab per
-# level, "Title  (p.N) — summary"; an outline whose headings are all at the
-# top level, each with a page and no summary, one line per page instead,
-# "p.N Title|Title". Only here, a title is followed by the "[titles; …]" of the
-# sections folded into it: the cloud folds sections in Flash trees alone, and
-# its outline does not name them.
+# ── outline ──
 
 def _serialized_size(value: Any) -> int:
     return len(json.dumps(value, ensure_ascii=False))
@@ -638,9 +658,11 @@ def _one_line(text: str) -> str:
     return " ".join(text.split())
 
 
-def _headings(tree: Any, level: int = 1,
-              found: Optional[list] = None) -> "list[tuple[str, Optional[int], int, Optional[str]]]":
-    """(title, first page, level, summary) per titled node, in order."""
+def _sections(tree: Any, level: int = 1,
+              found: Optional[list] = None) -> list[dict[str, Any]]:
+    """A stored tree's titled nodes in order, each with its level, title, pages
+    and, when it has one, summary. A title is followed by the "[titles; …]" of
+    the sections folded into it."""
     found = [] if found is None else found
     for node in tree if isinstance(tree, list) else [tree]:
         if not isinstance(node, dict):
@@ -654,52 +676,44 @@ def _headings(tree: Any, level: int = 1,
                           "; " in item and all(part in items for part in item.split("; ")))]
             if folded:
                 title += f" [{'; '.join(folded)}]"
-            page = next((node[key] for key in ("start_index", "page", "page_index")
-                         if type(node.get(key)) is int), None)
+            first = next((node[key] for key in ("start_index", "page", "page_index")
+                          if type(node.get(key)) is int), None)
+            last = node.get("end_index")
             summary = node.get("summary")
-            found.append((title, page, level,
-                          _one_line(summary) if isinstance(summary, str)
-                          and summary.strip() else None))
+            found.append({
+                "level": level, "title": title,
+                **({} if first is None else
+                   {"pages": str(first) if last in (None, first) else f"{first}-{last}"}),
+                **({"summary": _one_line(summary)} if isinstance(summary, str)
+                   and summary.strip() else {})})
         # An untitled node's children keep their place rather than vanish.
-        _headings(node.get("nodes"), level + 1 if title else level, found)
+        _sections(node.get("nodes"), level + 1 if title else level, found)
     return found
 
 
-def _outline_parts(tree: Any, budget: int) -> list[str]:
-    """The tree's outline text in parts of at most ``budget`` characters, cut
-    at line boundaries (a line longer than that gets a part to itself). A
-    part after the first begins with the headings that contain its first
-    one, when they fit. A tree without headings has no parts."""
-    headings = _headings(tree)
-    if any(level > 1 or page is None or summary
-           for _, page, level, summary in headings):
-        lines = [(level, "\t" * (level - 1) + title
-                  + (f"  (p.{page})" if page is not None else "")
-                  + (f" — {summary}" if page is not None and summary else ""))
-                 for title, page, level, summary in headings]
-    else:
-        by_page: dict[int, list[str]] = {}
-        for title, page, _, _ in headings:
-            by_page.setdefault(page, []).append(title.replace("|", "\\|"))
-        lines = [(1, f"p.{page} {'|'.join(titles)}")
-                 for page, titles in sorted(by_page.items())]
-    parts: list[list[str]] = []
-    size = 0
-    ancestors: list[tuple[int, str]] = []
-    for level, line in lines:
-        while ancestors and ancestors[-1][0] >= level:
-            ancestors.pop()
-        if parts and size + 1 + len(line) <= budget:
-            parts[-1].append(line)
-            size += 1 + len(line)
-        else:
-            with_context = [ancestor for _, ancestor in ancestors] + [line]
-            part = (with_context if len("\n".join(with_context)) <= budget
-                    else [line])
-            parts.append(part)
-            size = len("\n".join(part))
-        ancestors.append((level, line))
-    return ["\n".join(part) for part in parts]
+def _fit_outline(sections: list[dict[str, Any]], budget: int) -> "tuple[list[dict], str]":
+    """The outline in at most ``budget`` characters, and what that left out: the
+    summaries first, then the deepest levels, then the end."""
+    if _serialized_size(sections) <= budget:
+        return sections, ""
+    left_out = (["their summaries"] if any("summary" in section for section in sections)
+                else [])
+    sections = [{key: value for key, value in section.items() if key != "summary"}
+                for section in sections]
+    levels = depth = max(section["level"] for section in sections)
+    while depth > 1 and _serialized_size(sections) > budget:
+        depth -= 1
+        sections = [section for section in sections if section["level"] <= depth]
+    if depth < levels:
+        left_out.append(f"those below level {depth}")
+    kept, size = 0, 2
+    for section in sections:
+        size += _serialized_size(section) + 2
+        if size > budget:
+            left_out.append(f"the {len(sections) - kept} after these")
+            break
+        kept += 1
+    return sections[:kept], ", without " + " and ".join(left_out)
 
 
 # ── tool implementations (client-backed; mode-blind) ──
@@ -1215,7 +1229,7 @@ def _search_pages(client, path: str, questions: list[str], top_k: Optional[int] 
         summary += ": none has these words in its text."
         options = ["Ask in other words: the ones the document would use, as this "
                    "search matches words, not meaning",
-                   "Read the document's outline with get_document_structure()"]
+                   "Read the document's outline with get_outline()"]
     unsearched = sorted(page for page in pictured if first <= page <= last)
     if unsearched and not all(result["pages"] for result in results):
         options.append("Words may be missing from this search on the pages that are "
@@ -1235,7 +1249,7 @@ def _pages_by_meaning(client, entry: dict[str, Any], asked: list[str],
     try:
         scores, failed = client._api.judge_pages(entry["id"], asked, first, last)
     except (PageIndexAPIError, OSError) as exc:
-        return _search_failure(exc, "Find the part to read with get_document_structure(), "
+        return _search_failure(exc, "Find the part to read with get_outline(), "
                                     "then read it with get_page_content()")
     results = []
     for k, question in enumerate(asked):
@@ -1260,7 +1274,7 @@ def _pages_by_meaning(client, entry: dict[str, Any], asked: list[str],
              "they hold the answer, stop searching; if not, read the more_pages before "
              "searching again" if found else
              "Ask in other words, or read the document's outline with "
-             "get_document_structure()"]})
+             "get_outline()"]})
 
 
 def _get_document(client, path: str, wait_for_completion: bool = False,
@@ -1280,7 +1294,7 @@ def _get_document(client, path: str, wait_for_completion: bool = False,
     outline = None
     if is_ready:
         tree = client.get_tree(entry["id"], include_text=False).get("result")
-        outline = ("ready" if _headings(tree) else
+        outline = ("ready" if _sections(tree) else
                    "building" if client._api.outline_building(entry["id"]) else "none")
     address = (f'path: "{path}"' if collection is None else
                f'collection: "{collection}", doc_name: "{path}"')
@@ -1297,7 +1311,7 @@ def _get_document(client, path: str, wait_for_completion: bool = False,
         else:
             if outline == "ready":
                 suggestions.append("See how it is organised: "
-                                   f"get_document_structure({address})")
+                                   f"get_outline({address})")
             suggestions.append("Find the pages that answer a question: "
                                f"search_pages({address}, questions: […])")
             suggestions.append(
@@ -1331,10 +1345,9 @@ def _get_document(client, path: str, wait_for_completion: bool = False,
     })
 
 
-def _get_document_structure(client, path: str, part: int = 1,
-                            wait_for_completion: bool = False,
-                            collection: Optional[str] = None,
-                            _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
+def _get_outline(client, path: str, wait_for_completion: bool = False,
+                 collection: Optional[str] = None,
+                 _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
     entry, error = _resolve_document(client, path, allowed_ids=_allowed_ids,
                                      collection=collection)
     if error is not None:
@@ -1345,26 +1358,25 @@ def _get_document_structure(client, path: str, part: int = 1,
     entry = _await_completion(client, entry, wait_for_completion)
     if entry.get("status") != "completed":
         return _not_ready_error(path, entry.get("status"),
-                                "structure retrieval",
+                                "outline retrieval",
                                 waited and entry.get("status") != "failed")
 
     try:
         while True:
             # Asked before the outline is read: one finished in between is read.
             building = client._api.outline_building(entry["id"])
-            chunks = _outline_parts(client.get_tree(
-                entry["id"], node_summary=True, include_text=False).get("result"),
-                _CHAR_BUDGET)
-            if (chunks or not (building and wait_for_completion)
+            sections = _sections(client.get_tree(
+                entry["id"], node_summary=True, include_text=False).get("result"))
+            if (sections or not (building and wait_for_completion)
                     or time.monotonic() >= deadline):
                 break
             time.sleep(_TOOL_WAIT_INTERVAL)
     except PageIndexAPIError as exc:
         return _failure(
-            f"Failed to retrieve document structure: {exc}",
+            f"Failed to retrieve the document's outline: {exc}",
             {"doc_name": path},
             {
-                "summary": "Failed to retrieve document structure due to an error",
+                "summary": "Failed to retrieve the document's outline due to an error",
                 "options": [
                     "The document may not exist or is not accessible",
                     "Check if the document path is correct",
@@ -1373,10 +1385,10 @@ def _get_document_structure(client, path: str, part: int = 1,
             },
             "INTERNAL_ERROR",
         )
-    if not chunks:
+    data = {**_reference(path, collection), "pages": entry.get("pageNum")}
+    if not sections:
         return _success(
-            {**_reference(path, collection), "structure": "",
-             "outline_status": "building" if building else "none"},
+            {**data, "outline": [], "outline_status": "building" if building else "none"},
             {"summary": "This document's outline is still being built." if building
                         else "This document has no outline.",
              "options": ["Read it directly with get_page_content(), starting "
@@ -1386,44 +1398,13 @@ def _get_document_structure(client, path: str, part: int = 1,
                             "wait_for_completion=true, which waits for it"]
                            if building else [])]},
         )
-    total_parts = len(chunks)
-    try:
-        requested_part = int(part)
-    except (TypeError, ValueError):
-        requested_part = 1
-    current = min(max(requested_part, 1), total_parts)
-
-    if total_parts == 1:
-        return _success(
-            {**_reference(path, collection), "structure": chunks[0]},
-            {"summary": "Document structure retrieved successfully.",
-             "options": []},
-        )
-
-    next_steps = (
-        {
-            "summary": f"Showing part {current} of {total_parts}.",
-            "options": [
-                f"Request next part with part: {current + 1}",
-                f"Jump to last part with part: {total_parts}",
-                "Proceed to get_page_content() for specific sections",
-            ],
-        }
-        if current < total_parts else
-        {"summary": "All parts retrieved for current pagination.", "options": []}
-    )
+    outline, left_out = _fit_outline(sections, _CHAR_BUDGET)
     return _success(
-        {
-            **_reference(path, collection),
-            "total_parts": total_parts,
-            "structure": chunks[current - 1],
-            "pagination": {
-                "part": current,
-                "total_parts": total_parts,
-                "has_more": current < total_parts,
-            },
-        },
-        next_steps,
+        {**data, "outline": outline},
+        {"summary": f"{len(outline)} section(s){left_out}",
+         "options": ["Read the pages of the sections that should hold the answer",
+                     *(["Find what is in the sections left out with search_pages()"]
+                       if len(outline) < len(sections) else [])]},
     )
 
 
@@ -1516,7 +1497,7 @@ def _get_page_content(client, path: str, pages: str,
             remaining.append(page)
 
     options = [
-        "Use get_document_structure() to understand document organization",
+        "Use get_outline() to understand document organization",
         "Request additional pages as needed",
     ]
     extra: dict[str, Any] = {}
@@ -1571,7 +1552,7 @@ _PICTURE_NOT_SEEN_NOTE = (
 
 def _draw(client, doc_id: str, path: str, page: int, box=None) -> list:
     """A label and the picture of a page or, with ``box``, of that part."""
-    part = "" if box is None else ", x0 {:g}, y0 {:g}, x1 {:g}, y1 {:g}".format(*box)
+    part = "" if box is None else ", [{:g}, {:g}, {:g}, {:g}]".format(*box)
     data, media_type = client._api.draw(doc_id, page, box)
     return [{"type": "text", "text": f"Page {page} of {path}{part}:"},
             {"type": "image", "mimeType": media_type,
@@ -1600,8 +1581,8 @@ def _picture_option(pictured: list[int], attached: list[int],
     if not attached:
         return (f"{option}, and the pictures could not be attached just now: see "
                 "them with view_pages() before answering from them.")
-    read_them = ("read what you need from them, zooming in with view_pages() and "
-                 "a `box` where the print is small.")
+    read_them = ("read what you need from them, with zoom_in() where the print is "
+                 "small.")
     if not unattached:
         return f"{option}. The pictures follow: {read_them}"
     return (f"{option}. A call attaches at most {_MAX_PAGES_VIEWED} pictures, so "
@@ -1610,36 +1591,9 @@ def _picture_option(pictured: list[int], attached: list[int],
             "view_pages() before answering from them.")
 
 
-def _view_pages(client, path: str, pages: str, box: Optional[dict] = None,
-                collection: Optional[str] = None,
-                _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
-    requested, error = _parse_page_spec(pages, path)
-    if error is not None:
-        return error
-    assert requested is not None
-    region = None
-    if box is not None:
-        if len(requested) != 1:
-            return _failure(
-                "A `box` is part of one page, so `pages` must name a single page",
-                {"doc_name": path, "pages": pages, "box": box},
-                {"summary": "Invalid pages for a box",
-                 "options": ['Pass one page with the box, e.g. pages: "5"',
-                             "To see several whole pages, leave the box out"]},
-                "INVALID_INPUT")
-        try:
-            region = tuple(float(box[side]) for side in ("x0", "y0", "x1", "y1"))
-        except (KeyError, TypeError, ValueError):
-            region = (0.0, 0.0, 0.0, 0.0)
-        if not (0 <= region[0] < region[2] <= 1 and 0 <= region[1] < region[3] <= 1):
-            return _failure(
-                "box is not a part of the page",
-                {"doc_name": path, "page": requested[0], "box": box},
-                {"summary": "Invalid box",
-                 "options": ["Use fractions of the page with x0 < x1 and y0 < y1, "
-                             'e.g. {"x0": 0, "y0": 0.3, "x1": 1, "y1": 0.6}']},
-                "INVALID_INPUT")
-
+def _view_pages(client, path: str, pages: str, collection: Optional[str] = None,
+                _allowed_ids: Optional[frozenset] = None,
+                _region: Optional[tuple] = None) -> tuple[dict, bool]:
     payload, is_error = _get_page_content(client, path, pages, collection=collection,
                                           _pictures=False, _allowed_ids=_allowed_ids)
     if is_error:
@@ -1651,22 +1605,49 @@ def _view_pages(client, path: str, pages: str, box: Optional[dict] = None,
     assert entry is not None
     try:
         pictures = [block for page in _expand_pages(payload["returned_pages"])
-                    for block in _draw(client, entry["id"], path, page, region)]
+                    for block in _draw(client, entry["id"], path, page, _region)]
     except PageIndexAPIError as exc:
         return _failure(
             f"The pages could not be drawn: {exc}", {"doc_name": path},
             {"summary": "No pictures for this document",
              "options": ["Read its text with get_page_content()"]},
             "NOT_FOUND")
-    if region is None:
-        payload["_pictures"] = pictures
-        return payload, False
-    page = requested[0]
+    payload["_pictures"] = pictures
+    return payload, False
+
+
+def _zoom_in(client, path: str, page_number: int, bbox: list,
+             collection: Optional[str] = None,
+             _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
+    if not str(page_number).isdecimal():
+        return _failure(
+            "page_number is one page, from 1",
+            {"doc_name": path, "page_number": page_number},
+            {"summary": "Invalid page_number",
+             "options": ["Pass one page, e.g. page_number: 5",
+                         "To see several whole pages, use view_pages()"]},
+            "INVALID_INPUT")
+    try:
+        x0, y0, x1, y1 = region = tuple(map(float, bbox))
+    except (TypeError, ValueError):
+        x0 = y0 = x1 = y1 = 0.0
+    if not (0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1):
+        return _failure(
+            "bbox is [x_min, y_min, x_max, y_max], each from 0 to 1, x_min < x_max "
+            "and y_min < y_max",
+            {"doc_name": path, "page_number": page_number, "bbox": bbox},
+            {"summary": "Invalid bbox", "options": ["e.g. [0, 0.3, 1, 0.6]"]},
+            "INVALID_INPUT")
+    payload, is_error = _view_pages(
+        client, path, str(page_number), collection=collection,
+        _allowed_ids=_allowed_ids, _region=region)
+    if is_error:
+        return payload, is_error
     return _success(
-        {**_reference(path, collection), "page": page, "box": box,
-         "returned_pages": str(page), "_pictures": pictures},
-        {"summary": f"Zoomed in on page {page}.",
-         "options": ["If what you need is not in this picture, zoom on another "
+        {**_reference(path, collection), "page_number": int(page_number),
+         "bbox": list(region), "_pictures": payload["_pictures"]},
+        {"summary": f"Part of page {page_number}.",
+         "options": ["If what you need is not in this picture, zoom in on another "
                      "part of the page"]})
 
 
@@ -1729,10 +1710,11 @@ _IMPLEMENTATIONS: dict[str, Callable[..., tuple[dict, bool]]] = {
     "get_folder_structure": _get_folder_structure,
     "get_metadata_schema": _get_metadata_schema,
     "get_document": _get_document,
-    "get_document_structure": _get_document_structure,
+    "get_outline": _get_outline,
     "search_pages": _search_pages,
     "get_page_content": _get_page_content,
     "view_pages": _view_pages,
+    "zoom_in": _zoom_in,
     "remove_document": _remove_document,
 }
 
@@ -1873,14 +1855,16 @@ def _tool_docstring(description: str, properties: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-_DOCUMENT_TOOLS = ("get_document", "get_document_structure", "search_pages",
-                   "get_page_content", "view_pages")
+_DOCUMENT_TOOLS = ("get_document", "get_outline", "search_pages",
+                   "get_page_content", "view_pages", "zoom_in")
 _LOCAL_HIDDEN_PARAMS: dict[str, tuple[str, ...]] = {
     "browse_documents": ("folder_id", "sort"),
     "search_documents": ("query", "limit", "folder_id"),
     "get_folder_structure": ("folder_id",),
     "remove_document": ("folder_id",),
     **{tool: ("folder_id",) for tool in _DOCUMENT_TOOLS},
+    "get_outline": ("folder_id", "part"),
+    "view_pages": ("folder_id", "box"),
 }
 # The cloud requires none because its deprecated `query` stands for them.
 _LOCAL_REQUIRED: dict[str, list[str]] = {"search_documents": ["questions"]}
@@ -1926,20 +1910,37 @@ _LOCAL_DESCRIPTIONS: dict[str, str] = {
 }
 
 # (cloud text, local text) pairs: the cloud's sentences about prices and
-# get_document_image(), which a local library does not have.
+# get_document_image(), which a local library does not have, and about the
+# tools that are others here.
+_OUTLINE_TOOL = ("get_document_structure(", "get_outline(")
 _LOCAL_REWRITES: dict[str, tuple[tuple[str, str], ...]] = {
     "browse_documents": ((
         "the bare call lists the library root,",
         "the bare call lists the library root, with its collections beside its folders,"),),
     "search_pages": ((
         "A document listed with `page_search: false` has no page records to search: read "
-        "it with `get_document_structure()` and `get_page_content()` instead. ", ""),),
+        "it with `get_document_structure()` and `get_page_content()` instead. ", ""),
+        _OUTLINE_TOOL),
     "list_collections": ((
         "The folder listing of `browse_documents()` and `get_folder_structure()` never "
         "show a collection or its documents, so when the question names a collection, "
         "find it here, then pass its",
         "When the question names a collection, pass its"),),
-    "get_page_content": ((
+    "get_document": (_OUTLINE_TOOL,),
+    "get_outline": ((
+        "The outline is text: one heading per line, indented one tab per level, with "
+        "its first page as `(p.N)` (a section ends where the next heading at its level "
+        "or above begins); an outline without levels instead takes one line per page, "
+        "`p.N` and that page's headings separated by `|`. Use the `part` parameter to "
+        "iterate large outlines until `pagination.has_more` is false; a later part "
+        "begins with the headings that contain its first one.",
+        "`outline` has each section in order, with its `level` (from 1), `title`, "
+        "`pages` and, when it has one, `summary`; one too long for a response is cut, "
+        "and `next_steps` says what was left out."),),
+    "view_pages": ((
+        "zoom in: call it again with that one page and a `box`, the part of the page "
+        "to see, drawn again sharper.", "see that part larger with `zoom_in()`."),),
+    "get_page_content": (_OUTLINE_TOOL, (
         "Embedded image paths in the response feed into "
         "`get_document_image()`; to see a page of text as a picture, use "
         "`view_pages()`.",
@@ -1971,6 +1972,7 @@ _LOCAL_PARAM_REWRITES: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
         ("the whole library", "the whole library, its collections too"),
         (', including the read-only "Shared with me" and "Following" folders', ""),
         (", directly-shared documents for the read-only folders", "")),
+    ("view_pages", "pages"): ((' With `box`, one page: "5".', ""),),
 }
 # Where a search is by words, and free.
 _BY_WORDS_REWRITES: dict[str, tuple[tuple[str, str], ...]] = {
@@ -2469,9 +2471,10 @@ def doc_targeting_block(client, doc_id) -> Optional[str]:
             "Documents not found or access denied: " + ", ".join(missing))
     # The local tools find a document by its path, or in a collection by its
     # name; a local folder's id is its path.
-    one, many = "name", "names"
+    one, many, outline = "name", "names", "get_document_structure"
     names = ", ".join(str(item.get("name")) for item in details)
     if not getattr(client, "api_key", None):
+        outline = "get_outline"
         inside = sum(bool(item.get("collectionId")) for item in details)
         collections = client._api.collection_names() if inside else {}
         names = ", ".join(
@@ -2487,13 +2490,13 @@ def doc_targeting_block(client, doc_id) -> Optional[str]:
             f"The user has specified document: {names}\n"
             f"Document metadata: {json.dumps(details[0], ensure_ascii=False)}\n"
             f"Use this document's {one} to retrieve its content with "
-            "get_document_structure() and get_page_content()."
+            f"{outline}() and get_page_content()."
         )
     return (
         f"The user has specified documents: {names}\n"
         f"Documents metadata: {json.dumps(details, ensure_ascii=False)}\n"
         f"Use these documents' {many} to retrieve their content with "
-        "get_document_structure() and get_page_content()."
+        f"{outline}() and get_page_content()."
     )
 
 
