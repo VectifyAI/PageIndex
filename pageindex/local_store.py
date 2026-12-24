@@ -330,5 +330,6 @@ class DocStore:
         if not pdf.is_file():
             raise PageIndexAPIError(
                 "this document has no page pictures, as it was submitted before its "
-                "PDF was kept with it. Submit it again to see its pages.")
+                "PDF was kept with it. Only the user can change that, by deleting it and "
+                "then submitting its PDF again.")
         return draw(pdf, page, max_side, box, dpi), "image/jpeg"
