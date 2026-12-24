@@ -624,7 +624,7 @@ def test_as_openai_tools_cloud_hosted_opt_in():
     assert len(tools) == 1
     assert isinstance(tools[0], HostedMCPTool)
     config = tools[0].tool_config
-    assert config["server_url"] == "https://api.pageindex.ai/mcp?tools=read"
+    assert config["server_url"] == "https://api.pageindex.ai/mcp?tools=read&tool_names=v2"
     assert config["headers"] == {"Authorization": "Bearer pi-test-key"}
     assert config["server_label"] == "pageindex"
 
@@ -756,7 +756,7 @@ def test_as_claude_mcp_cloud_relays_the_server_with_the_key_in_process(
         ("resources/read", {"uri": "pageindex://gone"}),
         ("tools/list", {}))
     bridge = created["bridge"]
-    assert bridge.url == "https://api.pageindex.ai/mcp?tools=read"
+    assert bridge.url == "https://api.pageindex.ai/mcp?tools=read&tool_names=v2"
     assert bridge.headers == {"Authorization": "Bearer pi-test-key"}
     assert init["result"]["instructions"] == "SERVER GUIDANCE"
     tools = listed["result"]["tools"]
@@ -776,7 +776,8 @@ def test_as_claude_mcp_cloud_relays_the_server_with_the_key_in_process(
 
     _, listed = _claude_session(cloud.as_claude_mcp(include_management=True),
                                 ("tools/list", {}))
-    assert created["bridge"].url == "https://api.pageindex.ai/mcp"
+    assert (created["bridge"].url
+            == "https://api.pageindex.ai/mcp?tool_names=v2")
     assert len(listed["result"]["tools"]) == 4
 
 
@@ -895,7 +896,7 @@ def test_claude_agent_config_is_sugar_over_the_explicit_form(
     server = config["mcp_servers"]["pageindex"]
     assert server["type"] == "sdk" and server["name"] == "pageindex"
     _claude_session(server)
-    assert created["bridge"].url == "https://api.pageindex.ai/mcp?tools=read"
+    assert created["bridge"].url == "https://api.pageindex.ai/mcp?tools=read&tool_names=v2"
     # Pre-approval only: the relayed endpoint is the gate.
     assert config["allowed_tools"] == ["mcp__pageindex"]
     renamed = cloud.claude_agent_config(server_name="docs",
@@ -903,7 +904,8 @@ def test_claude_agent_config_is_sugar_over_the_explicit_form(
     assert set(renamed["mcp_servers"]) == {"docs"}
     assert renamed["mcp_servers"]["docs"]["name"] == "docs"
     _claude_session(renamed["mcp_servers"]["docs"])
-    assert created["bridge"].url == "https://api.pageindex.ai/mcp"
+    assert (created["bridge"].url
+            == "https://api.pageindex.ai/mcp?tool_names=v2")
     assert renamed["allowed_tools"] == ["mcp__docs"]
 
 
@@ -1323,9 +1325,9 @@ def test_cloud_bridge_gates_the_endpoint(monkeypatch):
     monkeypatch.setattr("pageindex.mcp_bridge.McpBridge", FakeBridge)
     cloud = PageIndexCloudClient(api_key="pi-k")
     assert cloud.agent_instructions() == "SERVED"
-    assert created == [f"{cloud.BASE_URL}/mcp?tools=read"]
+    assert created == [f"{cloud.BASE_URL}/mcp?tools=read&tool_names=v2"]
     cloud.agent_instructions(include_management=True)
-    assert created[1:] == [f"{cloud.BASE_URL}/mcp"]
+    assert created[1:] == [f"{cloud.BASE_URL}/mcp?tool_names=v2"]
     cloud.agent_instructions()
     cloud.agent_instructions(include_management=True)
     assert len(created) == 2  # cached per gate
@@ -1581,7 +1583,7 @@ def test_cloud_agent_tools_discover_live_tool_set(cloud_with_fake_bridge):
     bridge = created["bridge"]
     # Default discovery rides the read-gated endpoint, matching the
     # instructions fetch and the hosted/MCP registrations.
-    assert bridge.url == "https://api.pageindex.ai/mcp?tools=read"
+    assert bridge.url == "https://api.pageindex.ai/mcp?tools=read&tool_names=v2"
     assert bridge.headers == {"Authorization": "Bearer pi-test-key"}
     # The endpoint is the only gate: whatever it serves is exposed verbatim.
     assert [t.__name__ for t in tools] == ["search_documents", "get_document"]
@@ -2502,11 +2504,11 @@ def test_hosted_gate_is_the_endpoint():
     pytest.importorskip("agents")
     cloud = PageIndexCloudClient(api_key="pi-test-key")
     gated = cloud.as_openai_tools(hosted=True)[0].tool_config
-    assert gated["server_url"] == "https://api.pageindex.ai/mcp?tools=read"
+    assert gated["server_url"] == "https://api.pageindex.ai/mcp?tools=read&tool_names=v2"
     assert gated["require_approval"] == "never"
     open_config = cloud.as_openai_tools(hosted=True,
                                         include_management=True)[0].tool_config
-    assert open_config["server_url"] == "https://api.pageindex.ai/mcp"
+    assert open_config["server_url"] == "https://api.pageindex.ai/mcp?tool_names=v2"
     assert open_config["require_approval"] == "never"
 
 
@@ -2898,7 +2900,7 @@ def test_cloud_bridge_rebuilds_on_credential_change(monkeypatch):
     assert built[-1][1]["Authorization"] == "Bearer pi-new"
     cloud.BASE_URL = "https://alt.example"
     assert _cloud_bridge(cloud) is not second
-    assert built[-1][0] == "https://alt.example/mcp"
+    assert built[-1][0] == "https://alt.example/mcp?tool_names=v2"
 
 
 def test_cloud_agent_instructions_blank_or_nonstring_raises(monkeypatch):
@@ -3618,17 +3620,27 @@ def test_seen_pages_keep_only_boxes_on_pictured_pages():
                                         "page": 8}))
     seen.record("view_pages", _pictured({"doc_name": "e.pdf",
                                          "returned_pages": "3"}, image=False))
+    # The new names: as text, read_pages pictures only the pages it names.
+    seen.record("read_pages", _pictured({"doc_name": "g.pdf",
+                                         "returned_pages": "1-2"}))
+    seen.record("read_pages", _pictured({"doc_name": "h.pdf",
+                                         "returned_pages": "1-6",
+                                         "picture_pages": "4"}))
+    seen.record("zoom_in", _pictured({"doc_name": "i.pdf", "page": 7,
+                                      "box": [0, 0, 1, 0.3],
+                                      "returned_pages": "7"}))
 
     def cite(doc, page):
         return f'<cite doc="{doc}" page="{page}" box="0.1,0.2,0.3,0.4"/>'
 
     kept = [cite("Reports/a.pdf", 2), cite("a.pdf", 1), cite("b.pdf", 5),
             cite("d.pdf", 4), cite("Q&amp;A&apos;s.pdf", 7),
-            cite("Release&notes.pdf", 8), '<cite doc="x.pdf" page="1"/>']
+            cite("Release&notes.pdf", 8), cite("g.pdf", 2), cite("h.pdf", 4),
+            cite("i.pdf", 7), '<cite doc="x.pdf" page="1"/>']
     for tag in kept:
         assert seen.strip(tag) == tag
     for doc, page in (("a.pdf", 3), ("Other/a.pdf", 1), ("c.pdf", 9),
-                      ("e.pdf", 3), ("b.pdf", 6)):
+                      ("e.pdf", 3), ("b.pdf", 6), ("h.pdf", 5)):
         assert seen.strip(cite(doc, page)) == f'<cite doc="{doc}" page="{page}"/>'
     text = ("x < y " + cite("a.pdf", 1) + " then " + cite("a.pdf", 3)
             + "<cite doc='f.pdf' page='2' box = '0,0,1,1'>z</cite> <ci")

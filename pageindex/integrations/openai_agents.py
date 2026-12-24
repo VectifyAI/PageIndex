@@ -90,15 +90,15 @@ def build_openai_tools(client, include_management: bool = False,
                        collection=None, seen=None, pictures: bool = True) -> list:
     from agents import HostedMCPTool
     from agents.mcp import MCPUtil
+    from ..agent_tools import cloud_mcp_url
     if getattr(client, "api_key", None) and hosted:
         # include_management picks the endpoint — the URL itself is the
         # gate (?tools=read serves only readOnlyHint-annotated tools), so
         # nothing needs the Responses API approval flow.
-        suffix = "" if include_management else "?tools=read"
         return [HostedMCPTool(tool_config={
             "type": "mcp",
             "server_label": "pageindex",
-            "server_url": f"{client.BASE_URL}/mcp{suffix}",
+            "server_url": cloud_mcp_url(client.BASE_URL, include_management),
             "headers": {"Authorization": f"Bearer {client.api_key}"},
             "require_approval": "never",
         })]

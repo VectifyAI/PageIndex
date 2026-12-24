@@ -29,7 +29,7 @@ from contextlib import contextmanager, suppress
 from typing import Any, Optional
 
 from .._version import sdk_version
-from ..agent_tools import TOOL_RESPONSE_CHAR_LIMIT
+from ..agent_tools import TOOL_RESPONSE_CHAR_LIMIT, cloud_mcp_url
 from ..errors import PageIndexAPIError
 
 # Claude Code shows the model only a 2KB preview of an MCP result over
@@ -129,7 +129,7 @@ def _cloud_relay(client, include_management: bool, server_name: str):
 
     # include_management picks the endpoint — the URL itself is the gate
     # (?tools=read serves only readOnlyHint-annotated tools).
-    url = f"{client.BASE_URL}/mcp" + ("" if include_management else "?tools=read")
+    url = cloud_mcp_url(client.BASE_URL, include_management)
     headers = {"Authorization": f"Bearer {client.api_key}"}
 
     class Relay(Server):

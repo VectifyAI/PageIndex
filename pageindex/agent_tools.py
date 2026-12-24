@@ -5,7 +5,8 @@ cloud MCP server — the local surface hides the deprecated and the documented
 cloud-only parameters and adds what picks documents by their metadata —
 but for four tools it names otherwise: list_documents() is the cloud's
 browse_documents(), get_outline() its get_document_structure(), read_pages()
-its get_page_content() and view_pages(), and zoom_in() the latter's `box`.
+its get_page_content() and view_pages(), and zoom_in() the latter's `box`. The
+cloud serves these names too, to a connection that asks for them (cloud_mcp_url).
 `pageindex mcp` serves the local tools too. A local library has no stored
 images, and its search is by words, so the guidance strings (tool
 descriptions) adapt to the local surface: they never teach capabilities that
@@ -2195,9 +2196,10 @@ def _raise_account_limit(blocks: list) -> None:
     raise PageIndexAPIError(message, status_code=status)
 
 
-# The tools whose results attach page pictures, by the field naming those pages.
-_PICTURE_PAGES = {"view_pages": "returned_pages",
-                  "get_page_content": "picture_pages", "zoom_page": "page"}
+# The cloud tools whose results attach page pictures. A server that does not know
+# `tool_names=v2` serves the last three.
+_PICTURE_TOOLS = {"read_pages", "zoom_in",
+                  "view_pages", "get_page_content", "zoom_page"}
 _CITE_OPEN_RE = re.compile(r"<cite\s[^<>]*>")
 _TAG_ATTR_RE = re.compile(r"""\b(\w+)\s*=\s*(["'])(.*?)\2""", re.S)
 _BOX_ATTR_RE = re.compile(r"""\s+box\s*=\s*("[^"]*"|'[^']*')""")
@@ -2210,17 +2212,18 @@ class _SeenPages:
         self.pages: set = set()
 
     def record(self, name: str, blocks: list) -> None:
-        field = _PICTURE_PAGES.get(name)
-        if field is None or not any(isinstance(block, dict)
-                                    and block.get("type") == "image"
-                                    for block in blocks):
+        if name not in _PICTURE_TOOLS or not any(isinstance(block, dict)
+                                                 and block.get("type") == "image"
+                                                 for block in blocks):
             return
         try:
             result = json.loads(blocks[0]["text"])
-            pictured = result[field]
+            # Pages read as text name the pictured ones among them.
+            pictured = (result.get("picture_pages") or result.get("returned_pages")
+                        or result["page"])
             pages = ([pictured] if isinstance(pictured, int)
                      else _expand_pages(pictured))
-        except (LookupError, TypeError, ValueError):
+        except (AttributeError, LookupError, TypeError, ValueError):
             return
         for ref in (result.get("path"), result.get("doc_name")):
             if isinstance(ref, str) and ref:
@@ -2386,6 +2389,14 @@ _BRIDGES: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 _BRIDGES_LOCK = threading.Lock()
 
 
+def cloud_mcp_url(base_url: str, include_management: bool = False) -> str:
+    """The cloud's MCP server, its read-only endpoint by default. `tool_names=v2` asks
+    for the names the local tools have: published releases know the older ones only, so
+    a connection that does not ask gets those."""
+    return (f"{base_url}/mcp?" + ("" if include_management else "tools=read&")
+            + "tool_names=v2")
+
+
 def _cloud_bridge(client, gated: bool = False):
     """One bridge per client and endpoint gate (``gated`` = the read-only
     ?tools=read endpoint); tool discovery and instructions share a session
@@ -2401,7 +2412,7 @@ def _cloud_bridge(client, gated: bool = False):
         if bridge is None:
             from .mcp_bridge import McpBridge
             bridge = McpBridge(
-                f"{auth[0]}/mcp" + ("?tools=read" if gated else ""),
+                cloud_mcp_url(auth[0], include_management=not gated),
                 {"Authorization": f"Bearer {auth[1]}"},
             )
             bridges[gated] = bridge
@@ -2598,11 +2609,12 @@ def doc_targeting_block(client, doc_id) -> Optional[str]:
             "Documents not found or access denied: " + ", ".join(missing))
     # The local tools find a document by its path, in a collection with the
     # collection's name.
-    one, many = "name", "names"
-    readers = "get_document_structure() and get_page_content()"
+    # The cloud's text names no tool: an agent with its own connection to the server may
+    # have the older names.
+    one, many, readers = "name", "names", ""
     names = ", ".join(str(item.get("name")) for item in details)
     if not getattr(client, "api_key", None):
-        readers = "get_outline() and read_pages()"
+        readers = " with get_outline() and read_pages()"
         inside = sum(bool(item.get("collectionId")) for item in details)
         collections = client._api.collection_names() if inside else {}
         names = ", ".join(
@@ -2617,12 +2629,12 @@ def doc_targeting_block(client, doc_id) -> Optional[str]:
         return (
             f"The user has specified document: {names}\n"
             f"Document metadata: {json.dumps(details[0], ensure_ascii=False)}\n"
-            f"Use this document's {one} to retrieve its content with {readers}."
+            f"Use this document's {one} to retrieve its content{readers}."
         )
     return (
         f"The user has specified documents: {names}\n"
         f"Documents metadata: {json.dumps(details, ensure_ascii=False)}\n"
-        f"Use these documents' {many} to retrieve their content with {readers}."
+        f"Use these documents' {many} to retrieve their content{readers}."
     )
 
 
@@ -2689,10 +2701,8 @@ def folder_targeting_block(client, folder_id) -> Optional[str]:
     return (
         f"The user has specified folder: {folder.get('name')}\n"
         f"Folder metadata: {json.dumps(metadata, ensure_ascii=False)}\n"
-        "Discover its documents with "
-        f'browse_documents(folder_id="{folder_id}", recursive=true) '
-        f'or search_documents(query, folder_id="{folder_id}", '
-        "recursive=true)."
+        "Discover its documents by listing or searching with "
+        f'folder_id="{folder_id}", recursive=true.'
     )
 
 
