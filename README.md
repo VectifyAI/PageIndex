@@ -275,13 +275,14 @@ client.submit_document("q3.pdf", collection_id=papers, path="2024/Q3/report.pdf"
 client.list_documents(collection_id=papers, path="2024")      # those in 2024 and below it
 ```
 
-**Use them from an MCP client.** `pageindex mcp` lets Claude Code, Codex and other MCP clients read your indexed documents. It runs on your machine over stdio and needs no API key:
+**Use them from an MCP client.** `pageindex mcp` lets Claude Code, Codex and other MCP clients read your indexed documents. It runs on your machine over stdio and needs no API key. `pageindex add` indexes PDFs from the command line:
 
 ```bash
+pageindex add report.pdf paper.pdf
 claude mcp add pageindex-local -- pageindex mcp --storage-path "$PWD/.pageindex"
 ```
 
-An MCP client may start the server in another folder, so give the full path. The tools list and search the documents, and read their outlines, page text and page pictures. Search is by the words of file names and pages, not meaning, unless you turn on [search by meaning](#search-by-meaning). A document indexed before its PDF was kept has no page pictures until you submit it again.
+An MCP client may start the server in another folder, so give the full path. Add `--manage` to let the client delete documents too. The tools list and search the documents, and read their outlines, page text and page pictures. Search is by the words of file names and pages, not meaning, unless you turn on [search by meaning](#search-by-meaning). A document indexed before its PDF was kept has no page pictures until you submit it again.
 
 <a id="search-by-meaning"></a>
 **Search by meaning.** By default the agent finds documents and pages by their words, all on your machine. Give the client a [PageIndex API key](https://developer.pageindex.ai/api-keys) beside `storage=` and it finds them by what they say:
