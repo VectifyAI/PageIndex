@@ -4932,6 +4932,16 @@ def test_llm_retry_follows_the_official_sdk_rule(make, retry):
     assert should_retry(make()) is retry
 
 
+def test_retry_honors_mixed_case_headers_in_plain_mappings():
+    from pageindex.retry import delay, should_retry
+
+    error = _LLMError(503)
+    error.litellm_response_headers = {"X-Should-Retry": "false"}
+    assert not should_retry(error)
+    assert delay(0, {"Retry-After": "12"}, 8) == 12
+    assert delay(0, {"Retry-After-Ms": "2500", "retry-after": "12"}, 8) == 2.5
+
+
 @pytest.mark.parametrize("headers, wait", [
     ({"retry-after": "7"}, 7),
     ({"retry-after-ms": "1500", "retry-after": "7"}, 1.5),
