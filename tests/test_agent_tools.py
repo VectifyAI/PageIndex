@@ -288,6 +288,13 @@ def test_outline_sections():
         {"level": 2, "title": "Chapter", "pages": "3"},
         {"level": 1, "title": "Appendix"}]
     assert _sections([{"title": "", "nodes": []}]) == []
+    # A tree of v0.2.20 or older ends a chapter where its first section starts.
+    assert [section["pages"] for section in _sections([
+        {"title": "1", "start_index": 1, "end_index": 2, "nodes": [
+            {"title": "1.1", "start_index": 2, "end_index": 4, "nodes": [
+                {"title": "1.1.1", "start_index": 4, "end_index": 10}]}]},
+        {"title": "2", "start_index": 10, "end_index": 12}])] == [
+        "1-10", "2-10", "4-10", "10-12"]
     # Of the sections the optimizer folded into one, those its title leaves out;
     # sections of one page were first joined under a title made of theirs.
     for title, folded, shown in (
