@@ -71,6 +71,10 @@ _MAX_QUESTIONS = TOOL_CONTRACT["search_pages"]["schema"]["properties"][
     "questions"]["maxItems"]
 _MAX_TOP_K = 50
 _SEARCH_RESULTS = 5  # a question's, and as many more named after them
+_MATCHES_NOT_LISTED = (
+    "`not_listed` counts the other matches, so what is listed is not all there is: "
+    f"see more with a higher `top_k` ({_MAX_TOP_K} at most)")
+_SCHEMA_VALUES = 20
 _PREVIEW_CHARACTERS = 300
 _MAX_STRUCTURE_FOLDERS = 500
 #: Any one word is a match, so a document whose name and best page score under this
@@ -996,10 +1000,13 @@ def _get_metadata_schema(client, collection: Optional[str] = None,
     if error is not None:
         return error
     documents = _scope_documents(_all_documents(client, **scope), _allowed_ids)
-    fields = _fields(documents)
+    fields = _fields(documents, None)
     for field in fields.values():
         if "values" in field:
-            values = field["values"]
+            every = field["values"]
+            values = every[:_SCHEMA_VALUES]
+            if len(every) > len(values):
+                field["not_listed"] = len(every) - len(values)
             field["values"] = [row for row in values
                                if len(row["value"]) <= _VALUE_CHARACTERS]
             if len(field["values"]) < len(values):
@@ -1010,6 +1017,9 @@ def _get_metadata_schema(client, collection: Optional[str] = None,
                "search_documents()"] if fields else [
                "Find documents by their words with search_documents(), or by their "
                "names with list_documents()"]
+    if any("not_listed" in field for field in fields.values()):
+        options.append("`not_listed` counts a field's other values: a `filter` finds the "
+                       "documents of those too")
     return _success({
         **({"collection": collection} if collection is not None else {}),
         "documents": len(documents), "fields": fields,
@@ -1093,9 +1103,12 @@ def _search_documents(client, questions: list[str], top_k: Optional[int] = None,
             ranked = alike
         rows = [listed(doc_id, found[doc_id], place < wanted)
                 for place, doc_id in enumerate(ranked[:wanted + _SEARCH_RESULTS])]
-        more = rows[wanted:] if top_k is None else []
+        listing = wanted + (_SEARCH_RESULTS if top_k is None else 0)
+        more = rows[wanted:listing]
         results.append({"question": question, "documents": rows[:wanted],
-                        **({"more_documents": more} if more else {})})
+                        **({"more_documents": more} if more else {}),
+                        **({"not_listed": len(ranked) - listing}
+                           if len(ranked) > listing else {})})
 
     options = []
     if any(result["documents"] for result in results):
@@ -1110,6 +1123,8 @@ def _search_documents(client, questions: list[str], top_k: Optional[int] = None,
         if any("more_documents" in result for result in results):
             options.append("If those listed do not answer, read the more_documents "
                            "before searching again")
+        if any("not_listed" in result for result in results):
+            options.append(_MATCHES_NOT_LISTED)
         if left_out:
             options.append("Documents that match far less are left out: pass `top_k` to "
                            "list them too")
@@ -1170,14 +1185,16 @@ def _search_pages(client, path: str, questions: list[str], top_k: Optional[int] 
     results = []
     for question, hits in zip(asked, client._api.search(asked, [entry["id"]])):
         found = [page for _, page, _ in hits if first <= page <= last]
-        more = found[wanted:wanted + _SEARCH_RESULTS] if top_k is None else []
+        listing = wanted + (_SEARCH_RESULTS if top_k is None else 0)
+        more = found[wanted:listing]
         passages = client._api.passages(entry["id"], question, found[:wanted])
         results.append({
             "question": question,
             "pages": [{"page": page, "passage": passages[page],
                        **({"read": "image"} if page in pictured else {})}
                       for page in found[:wanted]],
-            **({"more_pages": more} if more else {})})
+            **({"more_pages": more} if more else {}),
+            **({"not_listed": len(found) - listing} if len(found) > listing else {})})
 
     summary = f'Searched {last - first + 1} page(s) of "{path}"'
     if any(result["pages"] for result in results):
@@ -1185,6 +1202,8 @@ def _search_pages(client, path: str, questions: list[str], top_k: Optional[int] 
         options = ["Read the best pages with read_pages(), as pictures where you "
                    "will cite one. If they hold the answer, stop searching; if not, read "
                    "the more_pages, if any, before searching again"]
+        if any("not_listed" in result for result in results):
+            options.append(_MATCHES_NOT_LISTED)
     else:
         summary += ": none has these words in its text."
         options = ["Ask in other words: the ones the document would use, as this "
