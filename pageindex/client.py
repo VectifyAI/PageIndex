@@ -199,8 +199,7 @@ def _needs_model(surface: str) -> PageIndexAPIError:
 
 _LOCAL_INDEX_KEYS = ("model", "summary_model", "backend", "storage_path",
                      "summary_max_words", "summary_concurrency",
-                     "summary_reasoning_effort", "use_embedded_toc", "optimize",
-                     "search_api_key")
+                     "summary_reasoning_effort", "use_embedded_toc", "optimize")
 
 # Near-synonyms of "cloud" that would otherwise parse as model names —
 # a silent wrong mode. They error, pointing at the real word.
@@ -246,7 +245,7 @@ _ARG_TYPES: "dict[str, tuple[type, ...]]" = {
     "chat_model": (str,), "retrieve_model": (str,), "summary_max_words": (int,),
     "summary_concurrency": (int,), "summary_reasoning_effort": (str,),
     "use_embedded_toc": (bool,), "optimize": (str,),
-    "storage_path": (str, os.PathLike), "search_api_key": (str,), "index_backend": (dict,),
+    "storage_path": (str, os.PathLike), "index_backend": (dict,),
     "chat_backend": (dict,)}
 
 
@@ -408,11 +407,11 @@ class PageIndexClient:
     Two independent sides, each locally run or cloud-managed:
 
     - **index** — where documents live. With ``storage="cloud"``, or an
-      ``api_key``, they live in your PageIndex cloud account, indexed by
-      the managed pipeline, exactly like the 0.2.x SDK. Without either
-      they are indexed on your machine by the open-source pipeline (your
-      own LLM provider key, e.g. ``OPENAI_API_KEY``) and stored in the
-      folder ``storage`` names.
+      ``api_key`` and no ``storage``, they live in your PageIndex cloud
+      account, indexed by the managed pipeline, exactly like the 0.2.x
+      SDK. Otherwise they are indexed on your machine by the open-source
+      pipeline (your own LLM provider key, e.g. ``OPENAI_API_KEY``) and
+      stored in the folder ``storage`` names.
     - **chat** — who answers. With a chat model configured
       (``chat_model=`` / ``chat=``), the document-QA agent runs in your
       process against your own model and credentials — in both index
@@ -439,9 +438,18 @@ class PageIndexClient:
 
     Args:
         api_key (str, optional): PageIndex cloud API key
-            (https://developer.pageindex.ai/api-keys). Omit for local mode.
-        base_url (str, optional): The PageIndex API's address, for a
-            cloud client. Defaults to https://api.pageindex.ai.
+            (https://developer.pageindex.ai/api-keys). Without ``storage``
+            it means cloud documents. With a local ``storage`` the
+            documents stay on this machine, and the agent searches them by
+            meaning instead of by words. A search then sends the API the
+            text of the pages it looks at, and pictures of those that are
+            scans or charts. search_documents also sends the name and
+            metadata of each document. None of it is stored there. It costs
+            what a cloud search does: by the page in search_pages, by the
+            document in search_documents. For this the key is never read
+            from the environment.
+        base_url (str, optional): The PageIndex API's address, with
+            ``api_key``. Defaults to https://api.pageindex.ai.
         storage (str or os.PathLike, optional): Where documents are indexed
             and kept: ``"cloud"``, your PageIndex cloud account, with
             ``api_key`` or the key in the environment; or a folder on this
@@ -474,8 +482,8 @@ class PageIndexClient:
         mode (str, optional): Client-level declaration of where the
             documents live — ``"cloud"`` or ``"local"`` — checked
             against the other arguments (``mode="local"`` with an
-            api_key errors). ``mode="cloud"`` alone reads the key from
-            the ``PAGEINDEX_API_KEY`` environment variable. Always
+            api_key and no ``storage`` errors). ``mode="cloud"`` alone
+            reads the key from the ``PAGEINDEX_API_KEY`` environment variable. Always
             optional: the arguments themselves already carry the mode.
         index_model (str, optional): Local mode only — LLM used to index
             documents: it writes node summaries and a description, and
@@ -623,14 +631,6 @@ class PageIndexClient:
             combines with any ``chat=`` and never selects own-model chat.
             ``chat(instructions=...)`` adds to it per call. Indexing
             has no prompt to extend.
-        search_api_key (str, optional): Local documents only. A PageIndex
-            API key, for the agent to search them by meaning instead of by
-            words. A search then sends the API the text of the pages it
-            looks at, and pictures of those that are scans or charts.
-            search_documents also sends the name and metadata of each
-            document. None of it is stored there. It costs what a cloud
-            search does: by the page in search_pages, by the document in
-            search_documents.
 
     PageIndexCloudClient / PageIndexLocalClient pin the index side at
     construction instead of inferring it from api_key.
@@ -668,7 +668,6 @@ class PageIndexClient:
         index_backend: Optional[dict[str, Any]] = None,
         chat_backend: Optional[dict[str, Any]] = None,
         instructions: Optional[str] = None,
-        search_api_key: Optional[str] = None,
     ):
         if api_key == "":
             raise PageIndexAPIError(
@@ -682,6 +681,11 @@ class PageIndexClient:
                 "chat(protocol=\"messages\", model=..., instructions=[...]) on "
                 "a client with chat_model=... set.")
         self.instructions = (instructions or "").strip() or None
+        # Where documents are said to be local, a key is only for searching them.
+        search_key = None
+        if self._pin == "local" or (
+                storage is not None and _resolve_storage(storage)[0] == "local"):
+            search_key, api_key = api_key, None
         # Each side picks one spelling — its slot, or the flat arguments.
         # ``model`` sets every role, so it claims both sides.
         index_flat: dict[str, Any] = {
@@ -695,8 +699,7 @@ class PageIndexClient:
              ("use_embedded_toc", use_embedded_toc),
              ("optimize", optimize),
              ("index_backend", index_backend),
-             ("storage_path", storage_path),
-             ("search_api_key", search_api_key), ("model", model))
+             ("storage_path", storage_path), ("model", model))
             if value is not None}
         chat_flat: dict[str, Any] = {
             name: value for name, value in
@@ -762,7 +765,8 @@ class PageIndexClient:
             if declared == "local" and api_key is not None:
                 raise PageIndexAPIError(
                     f"{stated} conflicts with api_key — an API key "
-                    "means cloud documents. Drop one of them.")
+                    "means cloud documents. Drop one of them, or pass "
+                    "storage= to search local documents with the key.")
             if declared == "cloud" and cloud_key is None:
                 cloud_key = _env_cloud_key(stated)
             index_conf = {name: value for name, value in index_flat.items()
@@ -805,7 +809,6 @@ class PageIndexClient:
                     raise PageIndexAPIError(
                         f"{shown} must be a positive int, got {value!r}.")
 
-        search_key = index_conf.get("search_api_key")
         if base_url is not None and (cloud_key is not None or search_key):
             if not isinstance(base_url, str):
                 raise PageIndexAPIError(
@@ -850,9 +853,8 @@ class PageIndexClient:
             if base_url is not None and not search_key:
                 raise PageIndexAPIError(
                     "base_url is the PageIndex API's address, and this "
-                    "client keeps local documents: pass api_key=... for "
-                    "the cloud, or search_api_key=... to search them by "
-                    "meaning, or drop base_url.")
+                    "client has no key for it: pass api_key=..., or drop "
+                    "base_url.")
             if chat_mode == "managed":
                 if pinned:
                     exits = (f"{pinned} pins local documents: use "
@@ -3766,13 +3768,15 @@ class PageIndexCloudClient(PageIndexClient):
 
 
 class PageIndexLocalClient(PageIndexClient):
-    """Local mode — no api_key parameter, no cloud access."""
+    """Local mode — documents stay on this machine. ``api_key`` is only to
+    search them by meaning."""
 
     _pin = "local"
 
     def __init__(
         self,
         *,
+        api_key: Optional[str] = None,
         storage: Optional[Union[str, os.PathLike[str]]] = None,
         index: Optional[Union[Mapping[str, Any], str]] = None,
         chat: Optional[Union[Mapping[str, Any], str]] = None,
@@ -3790,9 +3794,8 @@ class PageIndexLocalClient(PageIndexClient):
         index_backend: Optional[dict[str, Any]] = None,
         chat_backend: Optional[dict[str, Any]] = None,
         instructions: Optional[str] = None,
-        search_api_key: Optional[str] = None,
     ):
-        super().__init__(None, storage=storage, index=index, chat=chat,
+        super().__init__(api_key, storage=storage, index=index, chat=chat,
                          index_model=index_model, chat_model=chat_model,
                          model=model, summary_model=summary_model,
                          summary_max_words=summary_max_words,
@@ -3801,7 +3804,7 @@ class PageIndexLocalClient(PageIndexClient):
                          use_embedded_toc=use_embedded_toc, optimize=optimize,
                          retrieve_model=retrieve_model, storage_path=storage_path,
                          index_backend=index_backend, chat_backend=chat_backend,
-                         instructions=instructions, search_api_key=search_api_key)
+                         instructions=instructions)
 
 
 def _cloud_client(api_key: Optional[str], client: Optional[PageIndexClient],

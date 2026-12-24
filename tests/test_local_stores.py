@@ -1013,7 +1013,7 @@ def judge(monkeypatch, client):
         return SimpleNamespace(status_code=judge.status, json=lambda: answer,
                                text="Insufficient credits")
     monkeypatch.setattr(requests.Session, "post", post)
-    client._api = PageIndexClient(storage_path=client.storage_path, search_api_key="search-key",
+    client._api = PageIndexClient("search-key", storage=client.storage_path,
                                   base_url="https://api.example/")._api
     return judge
 
@@ -1098,5 +1098,3 @@ def test_a_search_is_described_as_it_is_done(client, judge, tmp_path):
     for name in ("search_pages", "search_documents"):
         assert "relevance" in by_meaning[name] and "not meaning" in by_words[name]
     assert "which is priced" in by_meaning["browse_documents"]
-    with pytest.raises(PageIndexAPIError, match="search_api_key"):
-        PageIndexClient("cloud-key", search_api_key="search-key")

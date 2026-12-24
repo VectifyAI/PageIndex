@@ -13,10 +13,10 @@ def _mcp(arguments) -> None:
     from .library_mcp import serve
     from .local_store import open_store
     from .pagedb_store import open_library
-    search_api_key = None
+    api_key = None
     if arguments.search_by_meaning:
-        search_api_key = os.environ.get("PAGEINDEX_API_KEY", "").strip()
-        if not search_api_key:
+        api_key = os.environ.get("PAGEINDEX_API_KEY", "").strip()
+        if not api_key:
             raise PageIndexAPIError("--search-by-meaning needs a PageIndex API key in the "
                                     "PAGEINDEX_API_KEY environment variable.")
     if arguments.library:
@@ -27,7 +27,7 @@ def _mcp(arguments) -> None:
             raise PageIndexAPIError(
                 f"No documents at {arguments.storage_path}. Submit one first, or pass "
                 "--storage-path with the full path of the client's storage_path.")
-    serve(store, search_api_key)
+    serve(store, api_key)
 
 
 def main(argv: "list[str] | None" = None) -> int:

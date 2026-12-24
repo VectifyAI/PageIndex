@@ -14,10 +14,10 @@ class _Reader(PageIndexLocalClient):
     """A client to read a store with: without the settings of the models that
     index and answer, whose libraries a server need not load."""
 
-    def __init__(self, store, search_api_key: "str | None" = None):
+    def __init__(self, store, api_key: "str | None" = None):
         from .local_api import LocalAPI, search_api
         self._api = LocalAPI("", store=store,
-                             search_api=search_api(search_api_key, self.BASE_URL))
+                             search_api=search_api(api_key, self.BASE_URL))
 
 
 def definitions(client=None) -> "list[dict[str, Any]]":
@@ -32,14 +32,14 @@ def definitions(client=None) -> "list[dict[str, Any]]":
             for name, description, schema, _ in _tool_specs(client, annotations=annotations)]
 
 
-def server(store, search_api_key: "str | None" = None):
+def server(store, api_key: "str | None" = None):
     """The store's tools as a server of the installed mcp, 1.x or 2.x: the two
     take their handlers differently."""
     import anyio.to_thread
     from mcp import types
     from mcp.server.lowlevel import Server
 
-    reader = _Reader(store, search_api_key)
+    reader = _Reader(store, api_key)
     invoke = {name: call for name, _, _, call in _tool_specs(reader)}
     tools = types.ListToolsResult.model_validate({"tools": definitions(reader)})
 
@@ -75,13 +75,13 @@ def server(store, search_api_key: "str | None" = None):
     return Server("pageindex", on_list_tools=list_v2, on_call_tool=call_v2, **about)
 
 
-def serve(store, search_api_key: "str | None" = None) -> None:
+def serve(store, api_key: "str | None" = None) -> None:
     """Serves the store on stdin and stdout until stdin closes."""
     import anyio
     from mcp.server.stdio import stdio_server
 
     async def run():
-        made = server(store, search_api_key)
+        made = server(store, api_key)
         async with stdio_server() as (read, write):
             await made.run(read, write, made.create_initialization_options())
     anyio.run(run)

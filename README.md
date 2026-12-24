@@ -277,13 +277,13 @@ claude mcp add pageindex-local -- pageindex mcp --storage-path "$PWD/.pageindex"
 An MCP client may start the server in another folder, so give the full path. The tools list and search the documents, and read their outlines, page text and page pictures. Search is by the words of file names and pages, not meaning, unless you turn on [search by meaning](#search-by-meaning). A document indexed before its PDF was kept has no page pictures until you submit it again.
 
 <a id="search-by-meaning"></a>
-**Search by meaning.** By default the agent finds documents and pages by their words, all on your machine. Give the client a [PageIndex API key](https://developer.pageindex.ai/api-keys) and it finds them by what they say:
+**Search by meaning.** By default the agent finds documents and pages by their words, all on your machine. Give the client a [PageIndex API key](https://developer.pageindex.ai/api-keys) beside `storage=` and it finds them by what they say:
 
 ```python
-client = PageIndexClient(search_api_key="YOUR_API_KEY")
+client = PageIndexClient(storage="./my-index", api_key="YOUR_API_KEY")
 ```
 
-Your library stays on your machine. Each search sends the PageIndex API the text of the pages it looks at, and pictures of those that are scans or charts. A search across documents also sends the name and metadata of each one. The API scores what it is sent and does not store it. A search costs what it does on PageIndex Cloud: by the page inside a document, by the document across a library.
+`storage=` keeps your library on your machine; with a key and no `storage=`, documents live in PageIndex Cloud. Each search sends the PageIndex API the text of the pages it looks at, and pictures of those that are scans or charts. A search across documents also sends the name and metadata of each one. The API scores what it is sent and does not store it. A search costs what it does on PageIndex Cloud: by the page inside a document, by the document across a library.
 
 For an MCP client, add `--search-by-meaning` to `pageindex mcp` and set `PAGEINDEX_API_KEY` in its environment.
 

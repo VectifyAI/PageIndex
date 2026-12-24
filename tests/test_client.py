@@ -209,7 +209,7 @@ def test_cloud_pinned_class_takes_index_slot(monkeypatch):
 
 
 def test_pinned_class_errors_name_a_reachable_exit():
-    """The pinned classes have no mode= (and Local no api_key=): their
+    """The pinned classes have no mode=: their
     refusals name the class and an exit that class can take, never a
     remedy that only PageIndexClient accepts. An explicit mode="local"
     is named the same way — the exit has to drop it."""
@@ -342,7 +342,6 @@ def test_storage_refuses_what_disagrees_with_it(monkeypatch):
             ({"storage": "./x", "mode": "cloud"}, 'mode="cloud" disagrees with storage="./x"'),
             ({"storage": "./x", "index": "cloud"}, 'storage="./x" disagrees with index='),
             ({"storage": "cloud", "index": "i"}, 'storage="cloud" disagrees with index='),
-            ({"storage": "./x", "api_key": "k"}, 'storage="./x" conflicts with api_key'),
             ({"storage": "cloud", "api_key": "k", "index_model": "i"}, "nothing to configure"),
             ({"storage": "./x", "storage_path": "./y"}, "use storage="),
             ({"storage": "./x", "index": {"storage_path": "./y"}}, "use storage="),
@@ -355,6 +354,17 @@ def test_storage_refuses_what_disagrees_with_it(monkeypatch):
             PageIndexClient(**kwargs)
     with pytest.raises(PageIndexAPIError, match="PageIndexLocalClient pins local documents"):
         PageIndexLocalClient(storage="cloud")
+
+
+def test_a_key_beside_local_storage_is_only_for_searching(tmp_path, monkeypatch):
+    from pageindex import PageIndexLocalClient
+    monkeypatch.setenv("PAGEINDEX_API_KEY", "pi-env")
+    for client in (PageIndexClient("k", storage=tmp_path, index="i"),
+                   PageIndexLocalClient(api_key="k", storage=tmp_path, index="i")):
+        assert client._api.by_meaning and client.storage_path == tmp_path
+        assert client.index_model == "i" and not hasattr(client, "api_key")
+    # The environment's key sends nothing.
+    assert not PageIndexClient(storage=tmp_path)._api.by_meaning
 
 
 def test_storage_cloud_without_a_key_names_a_way_out(monkeypatch):
