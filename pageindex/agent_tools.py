@@ -894,8 +894,8 @@ def _list_documents(client, path: str = "", folder_id: str = "root",
         options.append("Some documents on this page failed processing. "
                        "Use get_document() to see error details.")
     if has_more:
-        options.append("Use list_documents() with `offset: next_offset` to "
-                       "load more documents")
+        options.append("Repeat this call with the same arguments and "
+                       "`offset: next_offset` to load more documents")
     summary = ("Showing "
                + "".join(f"{len(rows)} {kind}(s) and " for kind, rows in
                          (("folder", folders), ("collection", collections))
