@@ -423,7 +423,7 @@ def test_the_tools_pick_documents_by_metadata(client, submit):
         "A.pdf", "b.pdf", "Old/c.pdf", inside, "d.pdf"]
     assert listed(recursive=True, order_by="year") == [
         "Old/c.pdf", "b.pdf", "A.pdf", inside, "d.pdf"]
-    assert listed(order_by="-page_count", limit=1) == ["A.pdf"]
+    assert listed(order_by="-pages", limit=1) == ["A.pdf"]
     # A field that only documents elsewhere have.
     top = _run(client, "list_documents", order_by="topic")
     assert _paths(top) == ["d.pdf", "A.pdf", "b.pdf"]
@@ -687,8 +687,8 @@ def test_a_document_without_a_description_is_listed_with_its_beginning(client, s
     submit("plain.pdf")
     plain, described = _run(client, "list_documents")["documents"]
     assert plain["preview"].startswith("Line 0: the harvest costs of apples. Line 1")
-    assert len(plain["preview"]) == 300
-    assert "preview" not in described
+    assert len(plain["preview"]) == 300 and "description" not in plain
+    assert described["description"] and "preview" not in described
 
 
 def test_a_chat_held_to_some_documents_sees_only_those(client, submit):
