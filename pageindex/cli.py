@@ -33,7 +33,7 @@ def _mcp(arguments) -> int:
         if not api_key:
             raise PageIndexAPIError("--search-by-meaning needs a PageIndex API key in the "
                                     "PAGEINDEX_API_KEY environment variable.")
-    if arguments.library:
+    if arguments.library is not None:
         if arguments.manage:
             raise PageIndexAPIError("--manage is for --storage-path: the documents of a "
                                     "--library are deleted by the program that keeps it.")
