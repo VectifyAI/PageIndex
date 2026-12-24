@@ -195,6 +195,11 @@ class PageSearchClient:
             except ValueError:
                 raise PageIndexAPIError(
                     'pages is one page or a range: "3-9", (3, 9) or 3.') from None
+        if any(isinstance(n, bool) or not isinstance(n, int) or n < 1
+               for n in (first, last) if n is not None):
+            raise PageIndexAPIError("Page numbers must be positive integers.")
+        if first is not None and last is not None and first > last:
+            raise PageIndexAPIError("The first page must not exceed the last page.")
         api = self.documents._api
         questions = [questions] if isinstance(questions, str) else list(questions)
         across = recursive or any(value is not None for value in (
