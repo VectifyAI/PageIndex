@@ -666,6 +666,13 @@ def test_the_tools_in_the_folders_of_a_collection(client, submit):
     several = _run(client, "get_document", collection="Filings", path="report.pdf")
     assert several["errorCode"] == "NOT_FOUND" and sorted(several["similar_files"]) == [
         "2024/Q3/report.pdf", "2024/Q4/report.pdf"]
+    # A mistyped path, or a file in another folder than the one given: the nearest ones.
+    for wrong, meant in (("2023/sumary.pdf", "2023/summary.pdf"),
+                         ("2024/readme.pdf", "readme.pdf")):
+        missed = _run(client, "get_document", collection="Filings", path=wrong)
+        assert missed["errorCode"] == "NOT_FOUND"
+        assert missed["similar_files"][0] == meant and meant in missed["error"]
+    assert "similar_files" not in _run(client, "get_document", collection="Filings", path="zzz")
     assert _run(client, "get_document", path="2024/Q3/report.pdf")["errorCode"] == "NOT_FOUND"
 
     removed = _run(client, "remove_document", collection="Filings",
