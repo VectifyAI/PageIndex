@@ -2,8 +2,10 @@
 no LLM keys. Tool execution runs for real against a seeded local store."""
 import asyncio
 import contextlib
+import contextvars
 import copy
 import dataclasses
+import gc
 import inspect
 import json
 import pickle
@@ -1583,6 +1585,36 @@ def test_unset_effort_sends_none(client, monkeypatch):
     chosen, _ = _anthropic_wire(monkeypatch, client, model,
                                 reasoning_effort="high")
     assert chosen["body"]["output_config"] == {"effort": "high"}
+
+
+@needs_agents
+@pytest.mark.skipif(sys.version_info >= (3, 12),
+                    reason="no collection starts inside ContextVar.set() there")
+def test_collecting_a_stream_sets_no_context_variable(client, store_path,
+                                                      monkeypatch):
+    """A collection that starts inside ContextVar.set() and sets another
+    context variable crashes the process."""
+    pytest.importorskip("litellm")
+    changed = []
+
+    def watch(frame, event, arg):
+        variable = getattr(arg, "__self__", None)
+        if (event == "c_call" and arg.__name__ == "set"
+                and isinstance(variable, contextvars.ContextVar)):
+            changed.append(variable.name)
+
+    gc.collect()
+    gc.disable()
+    try:
+        _two_turns(store_path, monkeypatch, client, "anthropic/claude-sonnet-5-5",
+                   _litellm_chunks({"content": "A"}), stream=True,
+                   stream_metadata=True)
+        sys.setprofile(watch)
+        gc.collect()
+    finally:
+        sys.setprofile(None)
+        gc.enable()
+    assert changed == []
 
 
 @needs_agents
