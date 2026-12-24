@@ -431,6 +431,14 @@ def test_the_tools_pick_documents_by_metadata(client, submit):
                   {"order_by": "price"}, {"order_by": "tags"}):
         refused = _run(client, "list_documents", **wrong)
         assert refused["errorCode"] == "INVALID_INPUT", wrong
+    # No filter lists every document; an empty one of another kind is a mistake.
+    for tool, more in (("list_documents", {}), ("search_documents", {"questions": ["3M"]})):
+        everything = _run(client, tool, **more)
+        for none in (None, "", "{}", {}):
+            assert _run(client, tool, filter=none, **more) == everything, (tool, none)
+        for wrong in ([], "[]", False, 0):
+            refused = _run(client, tool, filter=wrong, **more)
+            assert refused.get("errorCode") == "INVALID_INPUT", (tool, wrong)
 
 
 def test_library_context(client, submit):
