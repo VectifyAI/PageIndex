@@ -6336,6 +6336,27 @@ def test_a_cloud_chat_gets_the_pictures_whatever_the_model(bridge_client, fake_m
     assert "AAAA" in json.dumps(fake.inputs[1], default=str)
 
 
+@needs_agents
+@pytest.mark.parametrize("model, asked, read", [
+    ("deepseek/deepseek-chat", {}, {"mode": "text"}),
+    ("deepseek/deepseek-chat", {"mode": "image"}, {"mode": "image"}),
+    ("gpt-4.1", {}, {})])
+def test_a_cloud_chat_reads_text_unless_the_model_is_known_to_take_pictures(
+        bridge_client, fake_model, monkeypatch, model, asked, read):
+    """read_pages() pictures every page by default, and a model that takes none refuses
+    the whole request."""
+    client, bridge = bridge_client
+    calls = []
+    monkeypatch.setattr(bridge, "list_tools", lambda: [
+        {"name": "read_pages", "inputSchema": {"type": "object", "properties": {}}}])
+    monkeypatch.setattr(bridge, "call_tool", lambda name, arguments: (
+        calls.append(arguments) or [{"type": "text", "text": "{}"}], False))
+    fake_model([[_call_item("read_pages", {"pages": "1", **asked})],
+                [_msg_item("The answer")]])
+    client.chat("q", model=model)
+    assert calls == [{"pages": "1", **read}]
+
+
 def test_targeting_block_scopes_one_collection(bridge_client, monkeypatch):
     """The collection block names the collection as the tools address it,
     by its quoted name, and the name comes back for the tools; the
