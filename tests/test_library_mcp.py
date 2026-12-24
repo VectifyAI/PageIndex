@@ -59,7 +59,7 @@ def _paths(answer):
 
 
 def test_another_programs_library(call):
-    top = call("browse_documents")
+    top = call("list_documents")
     assert [folder["path"] for folder in top["folders"]] == ["Empty", "Research"]
     assert [(d["path"], d["status"]) for d in top["documents"]] == [
         ("queued.pdf", "queued"), ("failed.pdf", "failed")]  # newest first
@@ -81,8 +81,8 @@ def test_another_programs_library(call):
         "year": 2024}
     for path in ("queued.pdf", "failed.pdf"):
         for name, more in (("search_pages", {"questions": ["cost"]}),
-                           ("get_page_content", {"pages": "1"}),
-                           ("view_pages", {"pages": "1"}),
+                           ("read_pages", {"pages": "1", "mode": "text"}),
+                           ("read_pages", {"pages": "1"}),
                            ("zoom_in", {"page_number": 1, "bbox": [0, 0, 1, 0.5]}),
                            ("get_outline", {})):
             assert "Current status" in call(name, path=path, **more)["error"]
@@ -158,9 +158,9 @@ async def _talk(*options):
                 return answer.model_dump(by_alias=True)
             about = plain(await session.initialize())
             tools = plain(await session.list_tools())["tools"]
-            path = json.loads(plain(await session.call_tool("browse_documents", {
+            path = json.loads(plain(await session.call_tool("list_documents", {
                 "recursive": True}))["content"][0]["text"])["documents"][0]["path"]
-            seen = plain(await session.call_tool("view_pages", {"path": path, "pages": "1"}))
+            seen = plain(await session.call_tool("read_pages", {"path": path, "pages": "1"}))
             wrong = [plain(await session.call_tool(name, arguments)) for name, arguments in (
                 ("get_document", {"path": 5}), ("remove_document", {"paths": [path]}))]
             return about, tools, seen, wrong
@@ -204,7 +204,7 @@ def test_serving_a_library_loads_no_llm_client(tmp_path):
              "from pageindex.local_store import DocStore; "
              "from pageindex.agent_tools import call_tool; "
              "store = DocStore(sys.argv[1]); m.server(store); "
-             "call_tool(m._Reader(store), 'browse_documents', {}); "
+             "call_tool(m._Reader(store), 'list_documents', {}); "
              "print([n for n in ('openai', 'litellm', 'agents', 'anthropic', 'PyPDF2', "
              "'pageindex.utils') if n in sys.modules])")
     out = subprocess.run([sys.executable, "-c", probe, str(tmp_path)], capture_output=True,
