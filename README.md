@@ -275,7 +275,7 @@ pageindex add report.pdf paper.pdf
 claude mcp add pageindex-local -- pageindex mcp --storage-path "$PWD/.pageindex"
 ```
 
-An MCP client may start the server in another folder, so give the full path. Add `--manage` to let the client delete documents too. The tools list and search the documents, and read their outlines, page text and page pictures. Search is by the words of file names and pages, not meaning, unless you turn on [search by meaning](#search-by-meaning). A document indexed before its PDF was kept has no page pictures until you submit it again.
+An MCP client may start the server in another folder, so give the full path. Add `--manage` to let the client delete documents too. The tools list and search the documents, and read their outlines, page text and page pictures. Search is by the words of file names and pages, not meaning, unless you turn on [search by meaning](#search-by-meaning). A document indexed before its PDF was kept has no page pictures until you delete it and submit its PDF again.
 
 <a id="search-by-meaning"></a>
 **Search by meaning.** By default the agent finds documents and pages by their words, all on your machine. Give the client a [PageIndex API key](https://developer.pageindex.ai/api-keys) beside `storage=` and it finds them by what they say:

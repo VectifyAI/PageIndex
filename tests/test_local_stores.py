@@ -115,10 +115,12 @@ def test_a_library_from_before_pdfs_were_kept(kind, client, tmp_path):
     assert text["content"][0]["text"] == "The harvest of apples"
     result, pictures = _pictures(client, "read_pages", path="Archive/old.pdf", pages="1")
     assert result["content"] == text["content"] and not pictures
-    assert "Submit it again" in result["next_steps"]["options"][0]
-    assert "Submit it again" in _run(client, "zoom_in", path="Archive/old.pdf",
-                                     page_number=1, bbox=[0, 0, 1, 0.3])["error"]
-    with pytest.raises(PageIndexAPIError, match="Submit it again"):
+    # The user is to, not an agent that has remove_document().
+    way_out = "Only the user can change that, by deleting it"
+    assert way_out in result["next_steps"]["options"][0]
+    assert way_out in _run(client, "zoom_in", path="Archive/old.pdf",
+                           page_number=1, bbox=[0, 0, 1, 0.3])["error"]
+    with pytest.raises(PageIndexAPIError, match=way_out):
         client.page_image("pi-old", 1)
 
 
@@ -819,6 +821,36 @@ def test_a_name_in_capitals_is_no_common_word(client, submit):
     assert [_paths(result) for result in found["results"]] == [["WHO.pdf"], ["WHO.pdf"], []]
 
 
+def test_a_list_that_is_cut_says_how_many_are_left_out(client, submit):
+    submit("long.pdf", [CHART] * 12)
+    for number in range(12):
+        submit(f"{number}.pdf", metadata={"company": f"Company {number}"})
+
+    def search(name, **arguments):
+        answer = _run(client, name, **arguments)
+        result, = answer["results"]
+        assert ("`not_listed` counts" in str(answer["next_steps"])) is ("not_listed" in result)
+        return result
+    documents = search("search_documents", questions=["apples"])
+    assert len(documents["documents"] + documents["more_documents"]) == 10
+    assert documents["not_listed"] == 2
+    assert search("search_documents", questions=["apples"], top_k=3)["not_listed"] == 9
+    assert "not_listed" not in search("search_documents", questions=["apples"], top_k=12)
+    pages = search("search_pages", path="long.pdf", questions=["pears"])
+    assert len(pages["pages"] + pages["more_pages"]) == 10 and pages["not_listed"] == 2
+    assert "not_listed" not in search("search_pages", path="long.pdf", questions=["pears"],
+                                      start_page=3)
+
+    schema = _run(client, "get_metadata_schema")
+    assert "not_listed" not in schema["fields"]["company"]
+    for number in range(12, 23):
+        submit(f"{number}.pdf", metadata={"company": f"Company {number}"})
+    schema = _run(client, "get_metadata_schema")
+    assert len(schema["fields"]["company"]["values"]) == 20
+    assert schema["fields"]["company"]["not_listed"] == 3
+    assert "`not_listed` counts" in str(schema["next_steps"])
+
+
 @pytest.mark.parametrize("questions, pages, named", [
     (["zebra"], {}, True), (["cost", "zebra"], {}, True), (["cost"], {}, False),
     (["zebra"], {"start_page": 3}, False)])
@@ -987,8 +1019,14 @@ def test_reading_pictures(client, submit):
     assert "apples" in result["content"][0]["text"]
     assert [block["type"] for block in pictures] == ["text", "image"] * 2
 
+    # A plain function returns one JSON string.
     read_pages, = (tool for tool in client.agent_tools() if tool.__name__ == "read_pages")
-    assert "content omitted: ~" in read_pages(path="report.pdf", pages="1")
+    whole = json.loads(read_pages(path="report.pdf", pages="1-2"))
+    stubs = whole.pop("attachments")
+    assert whole == result
+    assert "Page 2 of report.pdf:\n[image/jpeg content omitted: ~" in stubs
+    assert "attachments" not in json.loads(read_pages(
+        path="report.pdf", pages="1", mode="text"))
     assert "mode is" in _run(client, "read_pages", path="report.pdf", pages="1",
                              mode="picture")["error"]
 
