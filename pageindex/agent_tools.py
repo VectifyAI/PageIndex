@@ -92,7 +92,7 @@ _LOCAL_PARAMS: dict[str, dict[str, Any]] = {
             "of filters. get_metadata_schema() gives the fields.")},
         "order_by": {"type": "string", "description": (
             'What to sort by in place of newest first: "name", "created_at", '
-            '"page_count" or a metadata field, with "-" before it from the highest: '
+            '"pages" or a metadata field, with "-" before it from the highest: '
             '"-year". Documents without the field come last.')},
     },
 }
@@ -129,8 +129,7 @@ _LOCAL_TOOLS: dict[str, dict[str, Any]] = {
             "call. `mode` \"text\" gives the text alone, which costs far fewer tokens, and "
             "a picture only of a page that is one (a scan or a chart, whose text may be "
             f"incomplete), at most {_MAX_PAGES_VIEWED} a call: the response names the "
-            "others. Free. Prefer text, and see the picture where how a page looks matters, "
-            "such as a table's layout. It reads pages in order: use it for "
+            "others. Free. It reads pages in order: use it for "
             "the parts `get_outline()` shows should hold the answer, for questions about "
             "order or position (the first figure, page 5, the last section), and for the "
             "pages `search_pages()` found or the pages around one, such as where a table "
@@ -448,7 +447,7 @@ def _ordered(client, documents: list[dict[str, Any]], order_by: str,
     only documents elsewhere in the library have it."""
     from .local_api import _type
     field = order_by.removeprefix("-")
-    own = {"name": "name", "created_at": "createdAt", "page_count": "pageNum"}
+    own = {"name": "name", "created_at": "createdAt", "pages": "pageNum"}
 
     def key(doc: dict[str, Any]) -> tuple:
         value = (doc[own[field]] if field in own
@@ -459,7 +458,7 @@ def _ordered(client, documents: list[dict[str, Any]], order_by: str,
             key(doc)[0] for doc in _scope_documents(_all_documents(client), allowed_ids)):
         raise PageIndexAPIError(
             f'order_by: no document has a "{field}" to sort by: it is "name", '
-            '"created_at", "page_count" or a field get_metadata_schema() gives',
+            '"created_at", "pages" or a field get_metadata_schema() gives',
             status_code=400)
     return (sorted(having, key=key, reverse=field != order_by)
             + [doc for doc in documents if not key(doc)[0]])
@@ -805,11 +804,11 @@ def _fit_outline(sections: list[dict[str, Any]], budget: int) -> "tuple[list[dic
 # ── tool implementations (client-backed; mode-blind) ──
 
 def _list_documents(client, path: str = "", folder_id: str = "root",
-                      recursive: bool = False, sort: str = "time",
-                      offset: int = 0, limit: int = 10,
-                      collection: Optional[str] = None,
-                      filter: Any = None, order_by: str = "",
-                      _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
+                    recursive: bool = False, sort: str = "time",
+                    offset: int = 0, limit: int = 10,
+                    collection: Optional[str] = None,
+                    filter: Any = None, order_by: str = "",
+                    _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
     if _allowed_ids is not None:
         recursive = True  # a chat held to some documents lists them flat
     scope, error = _resolve_scope(
@@ -866,11 +865,11 @@ def _list_documents(client, path: str = "", folder_id: str = "root",
         item = {
             "name": doc.get("name") or "Unknown Document",
             **_place(client, doc),
-            "description": doc.get("description") or "No description provided",
-            "status": status,
+            **({"description": doc["description"]} if doc.get("description") else {}),
+            **({"status": status} if status != "completed" else {}),
             "created_at": _normalize_created_at(doc.get("createdAt")),
             # Not in the cloud's listing: it saves a get_document() call.
-            "page_count": doc.get("pageNum") or None,
+            "pages": doc.get("pageNum") or None,
             **_beginning(client, doc),
         }
         metadata = _flat_metadata(doc.get("metadata"))
@@ -1393,12 +1392,12 @@ def _get_document(client, path: str, wait_for_completion: bool = False,
     data: dict[str, Any] = {
         "name": entry.get("name") or "Unknown Document",
         **({} if collection is None else {"collection": collection}), "path": path,
-        "description": entry.get("description") or "No description provided",
+        **({"description": entry["description"]} if entry.get("description") else {}),
         "status": status,
         **({"error": entry["error"]} if entry.get("error") else {}),
         **({"outline_status": outline} if outline else {}),
         "created_at": _normalize_created_at(entry.get("createdAt")),
-        "page_count": page_num or None,
+        "pages": page_num or None,
         "folder_id": entry.get("folderId"),
     }
     metadata = _flat_metadata(entry.get("metadata"))
@@ -2018,7 +2017,10 @@ _LOCAL_REWRITES: dict[str, tuple[tuple[str, str], ...]] = {
         "the bare call lists the library root, with its collections beside its folders,"),),
     "search_pages": ((
         "A document listed with `page_search: false` has no page records to search: read "
-        "it with `get_document_structure()` and `get_page_content()` instead. ", ""),
+        "it with `get_document_structure()` and `get_page_content()` instead. ", ""), (
+        "`view_pages()` (their picture and text, what a page you cite needs) or "
+        "`get_page_content()`", "`read_pages()`"),
+        ("look at it with `view_pages()`", "look at it with `read_pages(mode=\"image\")`"),
         (_CLOUD_NAMED_BY, _NAMED_BY)),
     "list_collections": ((
         "flat sets of documents kept beside the folder tree.",
@@ -2054,8 +2056,7 @@ _LOCAL_REWRITES: dict[str, tuple[tuple[str, str], ...]] = {
 _LOCAL_NAMES = {
     "browse_documents(": "list_documents(",
     "get_document_structure(": "get_outline(",
-    "get_page_content()": 'read_pages(mode="text")',
-    "view_pages()": 'read_pages(mode="image")',
+    "get_page_content()": "read_pages()",
 }
 
 _FOLDER_TOOLS = ("list_documents", "search_documents", "get_folder_structure")
