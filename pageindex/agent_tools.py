@@ -1170,7 +1170,8 @@ def _documents_by_meaning(client, asked: list[str], top_k: Optional[int],
         message = (f"This search covers {len(ready)} documents, and one search looks at "
                    f"{MAX_DOCUMENTS} at most.")
         return _failure(message, None, {"summary": message, "options": [
-            "Narrow it with `path` to one folder, `collection` or `filter`",
+            "Narrow it with `path` to one folder, `collection`, `filter`, or "
+            "`recursive=false` to the documents at the library root",
             "When a listing alone picks the documents, list them with list_documents(), "
             "which has no such limit"]}, "INVALID_INPUT")
     try:
