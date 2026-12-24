@@ -4,6 +4,7 @@ import random
 
 import requests
 from requests.adapters import HTTPAdapter
+from requests.structures import CaseInsensitiveDict
 from urllib3.util.retry import Retry
 
 RETRY_STATUS = frozenset({408, 409, 429})
@@ -32,7 +33,8 @@ def should_retry(exc):
     if not (isinstance(exc, MidStreamFallbackError) or status in RETRY_STATUS or status in (502, 503, 504)
             or any(isinstance(link, httpx.HTTPStatusError) for link in chain)):
         return False
-    verdict = (getattr(exc, "litellm_response_headers", None) or {}).get("x-should-retry")
+    headers = CaseInsensitiveDict(getattr(exc, "litellm_response_headers", None))
+    verdict = headers.get("x-should-retry")
     if verdict in ("true", "false"):
         return verdict == "true"
     return status in RETRY_STATUS or status >= 500
@@ -40,9 +42,10 @@ def should_retry(exc):
 
 def retry_after(headers):
     """The server's Retry-After in seconds (retry-after-ms first) when it names 0-60, else None."""
+    headers = CaseInsensitiveDict(headers)
     for key, per_second in (("retry-after-ms", 1000), ("retry-after", 1)):
         try:
-            seconds = float((headers or {}).get(key, "")) / per_second
+            seconds = float(headers.get(key, "")) / per_second
         except (TypeError, ValueError):
             continue
         return seconds if 0 < seconds <= 60 else None
