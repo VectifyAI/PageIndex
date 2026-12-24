@@ -1,5 +1,6 @@
 """An MCP server over stdio for a local library: `pageindex mcp`. Its tools are the
-ones a local chat has (agent_tools), those that only read."""
+ones a local chat has (agent_tools): those that only read, and with `--manage` the
+one that deletes."""
 from __future__ import annotations
 
 import json
@@ -11,7 +12,7 @@ from .client import PageIndexLocalClient
 
 
 class _Reader(PageIndexLocalClient):
-    """A client to read a store with: without the settings of the models that
+    """A client to serve a store with: without the settings of the models that
     index and answer, whose libraries a server need not load."""
 
     def __init__(self, store, api_key: "str | None" = None):
@@ -20,7 +21,7 @@ class _Reader(PageIndexLocalClient):
                              search_api=search_api(api_key, self.BASE_URL))
 
 
-def definitions(client=None) -> "list[dict[str, Any]]":
+def definitions(client=None, include_management: bool = False) -> "list[dict[str, Any]]":
     """The tools as `tools/list` gives them, for a program that lists them itself:
     the desktop app does, without starting a server. Of ``client``, whose search may be
     by meaning; without one, by words."""
@@ -29,10 +30,11 @@ def definitions(client=None) -> "list[dict[str, Any]]":
     return [{"name": name, "description": description, "inputSchema": schema,
              "annotations": annotations[name],
              "_meta": {"anthropic/maxResultSizeChars": MAX_RESULT_CHARS}}
-            for name, description, schema, _ in _tool_specs(client, annotations=annotations)]
+            for name, description, schema, _ in _tool_specs(
+                client, include_management, annotations=annotations)]
 
 
-def server(store, api_key: "str | None" = None):
+def server(store, include_management: bool = False, api_key: "str | None" = None):
     """The store's tools as a server of the installed mcp, 1.x or 2.x: the two
     take their handlers differently."""
     import anyio.to_thread
@@ -40,8 +42,9 @@ def server(store, api_key: "str | None" = None):
     from mcp.server.lowlevel import Server
 
     reader = _Reader(store, api_key)
-    invoke = {name: call for name, _, _, call in _tool_specs(reader)}
-    tools = types.ListToolsResult.model_validate({"tools": definitions(reader)})
+    invoke = {name: call for name, _, _, call in _tool_specs(reader, include_management)}
+    tools = types.ListToolsResult.model_validate(
+        {"tools": definitions(reader, include_management)})
 
     async def call(name: str, arguments: "dict[str, Any] | None"):
         if name in invoke:
@@ -75,13 +78,13 @@ def server(store, api_key: "str | None" = None):
     return Server("pageindex", on_list_tools=list_v2, on_call_tool=call_v2, **about)
 
 
-def serve(store, api_key: "str | None" = None) -> None:
+def serve(store, include_management: bool = False, api_key: "str | None" = None) -> None:
     """Serves the store on stdin and stdout until stdin closes."""
     import anyio
     from mcp.server.stdio import stdio_server
 
     async def run():
-        made = server(store, api_key)
+        made = server(store, include_management, api_key)
         async with stdio_server() as (read, write):
             await made.run(read, write, made.create_initialization_options())
     anyio.run(run)
