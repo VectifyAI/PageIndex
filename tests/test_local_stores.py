@@ -111,8 +111,11 @@ def test_a_library_from_before_pdfs_were_kept(kind, client, tmp_path):
     assert _paths(found["results"][0]) == ["Archive/old.pdf"]
     text = _run(client, "read_pages", mode="text", path="Archive/old.pdf", pages="1")
     assert text["content"][0]["text"] == "The harvest of apples"
-    assert "Submit it again" in _run(
-        client, "read_pages", path="Archive/old.pdf", pages="1")["error"]
+    result, pictures = _pictures(client, "read_pages", path="Archive/old.pdf", pages="1")
+    assert result["content"] == text["content"] and not pictures
+    assert "Submit it again" in result["next_steps"]["options"][0]
+    assert "Submit it again" in _run(client, "zoom_in", path="Archive/old.pdf",
+                                     page_number=1, bbox=[0, 0, 1, 0.3])["error"]
     with pytest.raises(PageIndexAPIError, match="Submit it again"):
         client.page_image("pi-old", 1)
 
@@ -986,6 +989,20 @@ def test_reading_pictures(client, submit):
     assert "content omitted: ~" in read_pages(path="report.pdf", pages="1")
     assert "mode is" in _run(client, "read_pages", path="report.pdf", pages="1",
                              mode="picture")["error"]
+
+
+def test_a_picture_that_cannot_be_drawn_leaves_the_text(client, submit, monkeypatch):
+    submit()
+    text = _run(client, "read_pages", mode="text", path="report.pdf", pages="1")
+
+    def draw(*args):
+        raise OSError("damaged")
+    monkeypatch.setattr(client._api, "draw", draw)
+    result, pictures = _pictures(client, "read_pages", path="report.pdf", pages="1")
+    assert result["content"] == text["content"] and not pictures
+    assert "could not be drawn" in result["next_steps"]["options"][0]
+    assert "damaged" in _run(client, "zoom_in", path="report.pdf",
+                             page_number=1, bbox=[0, 0, 1, 0.3])["error"]
 
 
 def test_reading_pictures_shows_five_and_names_the_rest(client, submit):
