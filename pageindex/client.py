@@ -2853,8 +2853,8 @@ class PageIndexClient:
         calls executed server-side (lowest latency; requires an
         OpenAI-hosted model on the Responses API). The framework's own
         ``MCPServerStreamableHttp`` — ``params={"url":
-        f"{BASE_URL}/mcp?tools=read&tool_names=v2", "headers": {"Authorization":
-        "Bearer <your PageIndex API key>"}}`` (drop ``tools=read`` for
+        f"{BASE_URL}/mcp?tools=read", "headers": {"Authorization":
+        "Bearer <your PageIndex API key>"}}`` (drop ``?tools=read`` for
         the full tool set) — is the async-native alternative for its
         ``mcp_servers=`` slot.
 
@@ -2990,9 +2990,9 @@ class PageIndexClient:
         ``get_document_image``) as image blocks. The
         server-side alternative is the Messages API's beta
         MCP connector — ``mcp_servers=[{"type": "url", "name":
-        "pageindex", "url": f"{BASE_URL}/mcp?tools=read&tool_names=v2",
+        "pageindex", "url": f"{BASE_URL}/mcp?tools=read",
         "authorization_token": <your PageIndex API key>}]`` (drop
-        ``tools=read`` for the full tool set) — with no client-side
+        ``?tools=read`` for the full tool set) — with no client-side
         tools involved. Local: the in-process tools — the same set
         ``chat(protocol="messages")`` runs internally.
 
@@ -3275,10 +3275,7 @@ class PageIndexClient:
         server's ``cited_answer`` prompt — what own-model
         ``chat(citations=...)`` adds. Fetch it here to append to
         ``agent_instructions()`` for an agent you build with a framework —
-        it is guidance, so it belongs in the system prompt. It names the
-        tools the SDK serves: an MCP connection you make yourself needs
-        ``tool_names=v2`` in its address (``{BASE_URL}/mcp?tools=read&tool_names=v2``)
-        to serve the same ones.
+        it is guidance, so it belongs in the system prompt.
 
         ``format`` picks how a citation is written: ``"page"`` (the
         ``<cite doc= page= block=/>`` tags PageIndex chat writes and
