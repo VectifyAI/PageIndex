@@ -4,6 +4,7 @@ import requests
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Sequence, Union, Iterator
 import json
+import re
 import time
 import urllib.parse
 
@@ -20,6 +21,18 @@ UPLOAD_TIMEOUT = (None, 600)
 def _enc(value: str) -> str:
     """URL-encode a path segment (ids may contain / ? # or spaces)."""
     return urllib.parse.quote(str(value), safe="")
+
+
+def clean_key(key) -> str:
+    """The API key as a request can send it. Any other is refused here, unquoted: the
+    error requests raises quotes it, and may be read by a chat model."""
+    cleaned = key.strip() if isinstance(key, str) else ""
+    if not re.fullmatch("[!-~]+", cleaned):
+        raise PageIndexAPIError(
+            "api_key is not a PageIndex API key: one is a string without spaces, line "
+            "breaks or special characters. Copy it again from "
+            "https://developer.pageindex.ai/api-keys.")
+    return cleaned
 
 
 def _no_empty_ids(action: str, **ids: Optional[str]) -> None:
