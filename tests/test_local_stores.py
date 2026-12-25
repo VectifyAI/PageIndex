@@ -440,6 +440,17 @@ def test_the_tools_pick_documents_by_metadata(client, submit):
                   {"order_by": "price"}, {"order_by": "tags"}):
         refused = _run(client, "list_documents", **wrong)
         assert refused["errorCode"] == "INVALID_INPUT", wrong
+    # A field no document has is a mistake too, and not a filter that all or none meet.
+    for tool, more in (("list_documents", {}), ("search_documents", {"questions": ["3M"]})):
+        for wrong in ({"fiscal_year": {"$ne": 2023}}, {"fiscal_year": 2024},
+                      {"$or": [{"company": "3M"}, {"$and": [{"fiscal_year": 2024}]}]}):
+            refused = _run(client, tool, filter=json.dumps(wrong), **more)
+            assert refused.get("errorCode") == "INVALID_INPUT", (tool, wrong)
+            assert '"fiscal_year"' in refused["error"], (tool, wrong)
+            assert '"company"' in refused["error"], (tool, wrong)
+        # In a collection, one its documents have.
+        refused = _run(client, tool, collection="Papers", filter='{"company": "3M"}', **more)
+        assert refused["error"].endswith('"topic"'), tool
     # No filter lists every document; an empty one of another kind is a mistake.
     for tool, more in (("list_documents", {}), ("search_documents", {"questions": ["3M"]})):
         everything = _run(client, tool, **more)
