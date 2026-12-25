@@ -424,7 +424,7 @@ def test_the_tools_pick_documents_by_metadata(client, submit):
         "A.pdf", "b.pdf", "Old/c.pdf", inside, "d.pdf"]
     assert listed(recursive=True, order_by="year") == [
         "Old/c.pdf", "b.pdf", "A.pdf", inside, "d.pdf"]
-    assert listed(order_by="-pages", limit=1) == ["A.pdf"]
+    assert listed(order_by="-page_count", limit=1) == ["A.pdf"]
     # A field that only documents elsewhere have.
     top = _run(client, "list_documents", order_by="topic")
     assert _paths(top) == ["d.pdf", "A.pdf", "b.pdf"]
@@ -723,7 +723,7 @@ def test_search_documents(client, submit):
     found = _run(client, "search_documents", questions=["the cost of it", "pear", "zebra"])
     costs, pears, zebra = found["results"]
     assert costs["documents"] == [{"name": "apples.pdf", "path": "Research/apples.pdf",
-                                   "pages": 2, "matching_pages": [1],
+                                   "page_count": 2, "matching_pages": [1],
                                    "created_at": _run(client, "get_document", path=
                                                       "Research/apples.pdf")["created_at"],
                                    "description": "A test document.",
