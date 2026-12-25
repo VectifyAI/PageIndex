@@ -96,7 +96,7 @@ _LOCAL_PARAMS: dict[str, dict[str, Any]] = {
             "of filters. get_metadata_schema() gives the fields.")},
         "order_by": {"type": "string", "description": (
             'What to sort by in place of newest first: "name", "created_at", '
-            '"pages" or a metadata field, with "-" before it from the highest: '
+            '"page_count" or a metadata field, with "-" before it from the highest: '
             '"-year". Documents without the field come last.')},
     },
 }
@@ -415,7 +415,7 @@ def _ordered(client, documents: list[dict[str, Any]], order_by: str,
     only documents elsewhere in the library have it."""
     from .local_api import _type
     field = order_by.removeprefix("-")
-    own = {"name": "name", "created_at": "createdAt", "pages": "pageNum"}
+    own = {"name": "name", "created_at": "createdAt", "page_count": "pageNum"}
 
     def key(doc: dict[str, Any]) -> tuple:
         value = (doc[own[field]] if field in own
@@ -426,7 +426,7 @@ def _ordered(client, documents: list[dict[str, Any]], order_by: str,
             key(doc)[0] for doc in _scope_documents(_all_documents(client), allowed_ids)):
         raise PageIndexAPIError(
             f'order_by: no document has a "{field}" to sort by: it is "name", '
-            '"created_at", "pages" or a field get_metadata_schema() gives',
+            '"created_at", "page_count" or a field get_metadata_schema() gives',
             status_code=400)
     return (sorted(having, key=key, reverse=field != order_by)
             + [doc for doc in documents if not key(doc)[0]])
@@ -829,7 +829,7 @@ def _list_documents(client, path: str = "", folder_id: str = "root",
             **({"status": status} if status != "completed" else {}),
             "created_at": _normalize_created_at(doc.get("createdAt")),
             # Not in the cloud's listing: it saves a get_document() call.
-            "pages": doc.get("pageNum") or None,
+            "page_count": doc.get("pageNum") or None,
             **_beginning(client, doc),
         }
         metadata = _flat_metadata(doc.get("metadata"))
@@ -1073,7 +1073,7 @@ def _search_documents(client, questions: list[str], top_k: Optional[int] = None,
         doc = ready[doc_id]
         metadata = _flat_metadata(doc.get("metadata"))
         described = {"description": doc["description"]} if doc.get("description") else {}
-        return {"name": doc["name"], **_place(client, doc), "pages": doc["pageNum"],
+        return {"name": doc["name"], **_place(client, doc), "page_count": doc["pageNum"],
                 # Not in the cloud's results, these two: where this search found the
                 # words, and when the document was added.
                 "matching_pages": [page for page, _ in hits[:_SEARCH_RESULTS]],
@@ -1275,7 +1275,7 @@ def _get_document(client, path: str, wait_for_completion: bool = False,
         **({"error": entry["error"]} if entry.get("error") else {}),
         **({"outline_status": outline} if outline else {}),
         "created_at": _normalize_created_at(entry.get("createdAt")),
-        "pages": page_num or None,
+        "page_count": page_num or None,
         "folder_id": entry.get("folderId"),
     }
     metadata = _flat_metadata(entry.get("metadata"))
@@ -1334,7 +1334,7 @@ def _get_outline(client, path: str, part: int = 1, wait_for_completion: bool = F
             },
             "INTERNAL_ERROR",
         )
-    data = {**_reference(path, collection), "pages": entry.get("pageNum")}
+    data = {**_reference(path, collection), "page_count": entry.get("pageNum")}
     if not parts:
         return _success(
             {**data, "structure": "", "outline_status": "building" if building else "none"},
