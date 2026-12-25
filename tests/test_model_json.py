@@ -143,6 +143,25 @@ class TestNoTocSteps:
             step(*args)
         assert len(calls) == 2
 
+    @pytest.mark.parametrize("not_a_list", ["{}", '{"x": 1}', '{"table_of_contents": []}'])
+    def test_an_object_is_not_a_list_of_sections_and_is_asked_for_once_more(self, step, args, not_a_list):
+        fake, calls = _replies(not_a_list, SECTIONS)
+        with patch.object(classic, "llm_completion", fake):
+            assert step(*args)[0]["title"] == "Intro"
+        assert len(calls) == 2
+
+    def test_two_objects_raise(self, step, args):
+        fake, calls = _replies("{}", "{}")
+        with patch.object(classic, "llm_completion", fake), pytest.raises(ValueError, match="not a list"):
+            step(*args)
+        assert len(calls) == 2
+
+    def test_an_empty_list_is_a_valid_answer_and_costs_one_call(self, step, args):
+        fake, calls = _replies("[]")
+        with patch.object(classic, "llm_completion", fake):
+            assert step(*args) == []
+        assert len(calls) == 1
+
     def test_a_reply_that_did_not_finish_raises_without_a_retry(self, step, args):
         fake, calls = _replies(SECTIONS, finish="length")
         with patch.object(classic, "llm_completion", fake), pytest.raises(Exception, match="finish reason: length"):
@@ -159,6 +178,26 @@ def test_process_no_toc_does_not_drop_a_chunk_it_could_not_read():
          patch.object(classic, "page_list_to_group_text", return_value=["<physical_index_1>", "<physical_index_2>"]):
         with pytest.raises(ValueError):
             classic.process_no_toc([["p1"], ["p2"]], logger=Mock())
+
+
+def test_process_no_toc_does_not_drop_a_chunk_whose_reply_was_an_empty_object():
+    # An object parses, so it used to pass: extend({}) added nothing and the
+    # second chunk's sections were gone without a sign.
+    fake, _ = _replies(SECTIONS, "{}", "{}")
+    with patch.object(classic, "llm_completion", fake), \
+         patch.object(classic, "count_tokens", return_value=1), \
+         patch.object(classic, "page_list_to_group_text", return_value=["<physical_index_1>", "<physical_index_2>"]):
+        with pytest.raises(ValueError, match="not a list"):
+            classic.process_no_toc([["p1"], ["p2"]], logger=Mock())
+
+
+def test_process_no_toc_accepts_an_empty_list_for_a_chunk_with_no_new_heading():
+    fake, _ = _replies(SECTIONS, "[]")
+    with patch.object(classic, "llm_completion", fake), \
+         patch.object(classic, "count_tokens", return_value=1), \
+         patch.object(classic, "page_list_to_group_text", return_value=["<physical_index_1>", "<physical_index_2>"]):
+        result = classic.process_no_toc([["p1"], ["p2"]], logger=Mock())
+    assert [s["title"] for s in result] == ["Intro"]
 
 
 def test_yes_no_probes_keep_their_default_on_an_unreadable_reply():
