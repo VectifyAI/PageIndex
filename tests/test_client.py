@@ -4265,6 +4265,29 @@ def test_image_url_request_wiring(cloud):
         client.get_document_image("pi/1", "img-7.jpeg")
 
 
+def test_a_document_is_looked_up_by_its_whole_path(monkeypatch, cloud):
+    client, calls, fake = cloud
+    newest_first = [
+        {"id": "pi-old", "name": "report.pdf", "path": "Old/report.pdf", "collectionId": None},
+        {"id": "pi-q3", "name": "report.pdf", "path": "2024/Q3/report.pdf",
+         "collectionId": "c-1"}]
+
+    def handler(method, url, kw):
+        named = kw["params"]["name"] == "report.pdf"
+        return FakeResponse({"documents": newest_first[:kw["params"]["limit"]] if named else []})
+    _patch_requests(monkeypatch, handler)
+
+    assert client.get_document_id("Old/report.pdf") == "pi-old"
+    # However submit_document(path=) was given it.
+    for path in "2024/Q3/report.pdf", "/2024//Q3/report.pdf", "2024\\Q3\\report.pdf":
+        assert client.get_document_id(path) == "pi-q3"
+    # Deleted from its collection, say: the other one is not it.
+    with pytest.raises(PageIndexAPIError, match="No document named '2023/report.pdf'"):
+        client.get_document_id("2023/report.pdf")
+    with pytest.raises(PageIndexAPIError, match="names 2 documents"):
+        client.get_document_id("report.pdf")
+
+
 def test_folder_and_document_paths(cloud, monkeypatch):
     """Paths are folder names root first; get_folder_id reads one back, a
     document outside the API's folders is just its name, a path two
@@ -4285,7 +4308,8 @@ def test_folder_and_document_paths(cloud, monkeypatch):
                                  "folderId": doc_folders[doc_id]})
         if url.endswith("/docs/"):
             name = kw.get("params", {}).get("name", "")
-            docs = [{"id": did, "name": f"{did}.pdf"}
+            paths = {"pi-nested": "Research/Papers/pi-nested.pdf", "pi-library": None}
+            docs = [{"id": did, "name": f"{did}.pdf", "path": paths.get(did, f"{did}.pdf")}
                     for did in doc_folders if f"{did}.pdf" == name]
             return FakeResponse({"documents": docs})
         return FakeResponse({})
