@@ -843,26 +843,27 @@ def test_a_list_that_is_cut_says_how_many_are_left_out(client, submit):
     def search(name, **arguments):
         answer = _run(client, name, **arguments)
         result, = answer["results"]
-        assert ("`not_listed` counts" in str(answer["next_steps"])) is ("not_listed" in result)
+        assert ("`not_listed_count` counts" in str(answer["next_steps"])) is (
+            "not_listed_count" in result)
         return result
     documents = search("search_documents", questions=["apples"])
     assert len(documents["documents"] + documents["more_documents"]) == 10
-    assert documents["not_listed"] == 2
-    assert search("search_documents", questions=["apples"], top_k=3)["not_listed"] == 9
-    assert "not_listed" not in search("search_documents", questions=["apples"], top_k=12)
+    assert documents["not_listed_count"] == 2
+    assert search("search_documents", questions=["apples"], top_k=3)["not_listed_count"] == 9
+    assert "not_listed_count" not in search("search_documents", questions=["apples"], top_k=12)
     pages = search("search_pages", path="long.pdf", questions=["pears"])
-    assert len(pages["pages"] + pages["more_pages"]) == 10 and pages["not_listed"] == 2
-    assert "not_listed" not in search("search_pages", path="long.pdf", questions=["pears"],
+    assert len(pages["pages"] + pages["more_pages"]) == 10 and pages["not_listed_count"] == 2
+    assert "not_listed_count" not in search("search_pages", path="long.pdf", questions=["pears"],
                                       start_page=3)
 
     schema = _run(client, "get_metadata_schema")
-    assert "not_listed" not in schema["fields"]["company"]
+    assert "not_listed_count" not in schema["fields"]["company"]
     for number in range(12, 23):
         submit(f"{number}.pdf", metadata={"company": f"Company {number}"})
     schema = _run(client, "get_metadata_schema")
     assert len(schema["fields"]["company"]["values"]) == 20
-    assert schema["fields"]["company"]["not_listed"] == 3
-    assert "`not_listed` counts" in str(schema["next_steps"])
+    assert schema["fields"]["company"]["not_listed_count"] == 3
+    assert "`not_listed_count` counts" in str(schema["next_steps"])
 
 
 @pytest.mark.parametrize("questions, pages, named", [
