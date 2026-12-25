@@ -72,7 +72,7 @@ _MAX_QUESTIONS = TOOL_CONTRACT["search_pages"]["schema"]["properties"][
 _MAX_TOP_K = 50
 _SEARCH_RESULTS = 5  # a question's, and as many more named after them
 _MATCHES_NOT_LISTED = (
-    "`not_listed` counts the other matches, so what is listed is not all there is: "
+    "`not_listed_count` counts the other matches, so what is listed is not all there is: "
     f"see more with a higher `top_k` ({_MAX_TOP_K} at most)")
 _SCHEMA_VALUES = 20
 _PREVIEW_CHARACTERS = 300
@@ -533,7 +533,7 @@ def _reference(path: str, collection: Optional[str]) -> dict[str, str]:
 
 def _collections(client) -> list[dict[str, Any]]:
     return sorted(({"name": row["name"], "description": row["description"],
-                    "file_count": row["document_count"]}
+                    "document_count": row["document_count"]}
                    for row in client.list_collections()["collections"]),
                   key=lambda row: row["name"].casefold())
 
@@ -1025,7 +1025,8 @@ def _get_folder_structure(client, path: str = "",
             f"get_folder_structure({place}) on that folder.")
     if not folder and collection is None:
         # Unsaid, the tree's counts are taken for the whole library's.
-        filled = [row["file_count"] for row in _collections(client) if row["file_count"]]
+        filled = [row["document_count"] for row in _collections(client)
+                  if row["document_count"]]
         if filled:
             options.append(
                 f"The library holds {files + sum(filled)} document(s): {files} in this "
@@ -1044,13 +1045,13 @@ def _get_metadata_schema(client, collection: Optional[str] = None,
     if error is not None:
         return error
     documents = _scope_documents(_all_documents(client, **scope), _allowed_ids)
-    fields = _fields(documents, None)
+    fields = _fields(documents, None, "document_count")
     for field in fields.values():
         if "values" in field:
             every = field["values"]
             values = every[:_SCHEMA_VALUES]
             if len(every) > len(values):
-                field["not_listed"] = len(every) - len(values)
+                field["not_listed_count"] = len(every) - len(values)
             field["values"] = [row for row in values
                                if len(row["value"]) <= _VALUE_CHARACTERS]
             if len(field["values"]) < len(values):
@@ -1061,12 +1062,12 @@ def _get_metadata_schema(client, collection: Optional[str] = None,
                "search_documents()"] if fields else [
                "Find documents by their words with search_documents(), or by their "
                "names with list_documents()"]
-    if any("not_listed" in field for field in fields.values()):
-        options.append("`not_listed` counts a field's other values: a `filter` finds the "
+    if any("not_listed_count" in field for field in fields.values()):
+        options.append("`not_listed_count` counts a field's other values: a `filter` finds the "
                        "documents of those too")
     return _success({
         **({"collection": collection} if collection is not None else {}),
-        "documents": len(documents), "fields": fields,
+        "document_count": len(documents), "fields": fields,
     }, {"summary": f"{len(fields)} metadata field(s) in {len(documents)} document(s)",
         "options": options})
 
@@ -1164,7 +1165,7 @@ def _search_documents(client, questions: list[str], top_k: Optional[int] = None,
         more = rows[wanted:listing]
         results.append({"question": question, "documents": rows[:wanted],
                         **({"more_documents": more} if more else {}),
-                        **({"not_listed": len(ranked) - listing}
+                        **({"not_listed_count": len(ranked) - listing}
                            if len(ranked) > listing else {})})
 
     options = []
@@ -1178,7 +1179,7 @@ def _search_documents(client, questions: list[str], top_k: Optional[int] = None,
         if any("more_documents" in result for result in results):
             options.append("If those listed do not answer, read the more_documents "
                            "before searching again")
-        if any("not_listed" in result for result in results):
+        if any("not_listed_count" in result for result in results):
             options.append(_MATCHES_NOT_LISTED)
         if left_out:
             options.append("Documents that match far less are left out: pass `top_k` to "
@@ -1326,7 +1327,7 @@ def _search_pages(client, path: str, questions: list[str], top_k: Optional[int] 
                        **({"read": "image"} if page in pictured else {})}
                       for page in found[:wanted]],
             **({"more_pages": more} if more else {}),
-            **({"not_listed": len(found) - listing} if len(found) > listing else {})})
+            **({"not_listed_count": len(found) - listing} if len(found) > listing else {})})
 
     summary = f'Searched {last - first + 1} page(s) of "{path}"'
     if any(result["pages"] for result in results):
@@ -1334,7 +1335,7 @@ def _search_pages(client, path: str, questions: list[str], top_k: Optional[int] 
         options = ["Read the best pages with read_pages(), as pictures where you "
                    "will cite one. If they hold the answer, stop searching; if not, read "
                    "the more_pages, if any, before searching again"]
-        if any("not_listed" in result for result in results):
+        if any("not_listed_count" in result for result in results):
             options.append(_MATCHES_NOT_LISTED)
     else:
         summary += ": none has these words in its text."
@@ -2708,7 +2709,7 @@ def library_block(client) -> str:
     section("Its folders, each with how many documents are in it and under it:",
             [f"- {row['id']} ({row['file_count']})" for row in folders])
     section("Its collections, each with how many documents it has:",
-            [f"- {row['name']} ({row['file_count']})"
+            [f"- {row['name']} ({row['document_count']})"
              + (f": {row['description']}" if row["description"] else "")
              for row in _collections(client)])
     rows = []
