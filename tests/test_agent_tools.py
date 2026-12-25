@@ -258,45 +258,50 @@ def test_get_document_duplicate_names_resolve_newest(client, store_path):
 
 # ── get_outline ──
 
-def test_outline(client, store_path):
+def test_outline_is_the_cloud_outline_text(client, store_path):
     seed_doc(store_path, "pi-a", "report.pdf")
     payload, is_error = run(client, "get_outline", path="report.pdf")
     assert not is_error
     assert (payload["path"], payload["pages"]) == ("report.pdf", 2)
-    assert payload["outline"] == [
-        {"level": 1, "title": "Doc", "pages": "1-2", "summary": "root summary"},
-        {"level": 2, "title": "Intro", "pages": "1", "summary": "intro summary"},
-        {"level": 2, "title": "Body", "pages": "2", "summary": "body summary"}]
-    assert payload["next_steps"]["summary"] == "3 section(s)"
+    assert "pagination" not in payload and "total_parts" not in payload
+    assert payload["structure"] == (
+        "Doc  (p.1) — root summary\n"
+        "\tIntro  (p.1) — intro summary\n"
+        "\tBody  (p.2) — body summary")
+    assert payload["next_steps"]["options"] == []
 
 
 def test_a_document_without_an_outline_says_read_the_pages(client, store_path):
     seed_doc(store_path, "pi-a", "report.pdf", tree=[])
     payload, is_error = run(client, "get_outline", path="report.pdf")
     assert not is_error
-    assert (payload["outline"], payload["outline_status"]) == ([], "none")
+    assert (payload["structure"], payload["outline_status"]) == ("", "none")
     assert "read_pages()" in payload["next_steps"]["options"][0]
     document, _ = run(client, "get_document", path="report.pdf")
     assert document["outline_status"] == "none"
 
 
-def test_outline_sections():
-    from pageindex.agent_tools import _sections
-    assert _sections([{"title": "Part", "start_index": 1, "end_index": 4, "nodes": [
-        {"title": "", "nodes": [{"title": "  Two\n lines ", "start_index": 2, "end_index": 2}]},
-        {"title": "Chapter", "page_index": 3}]}, {"title": "Appendix"}]) == [
-        {"level": 1, "title": "Part", "pages": "1-4"},
-        {"level": 2, "title": "Two lines", "pages": "2"},
-        {"level": 2, "title": "Chapter", "pages": "3"},
-        {"level": 1, "title": "Appendix"}]
-    assert _sections([{"title": "", "nodes": []}]) == []
-    # A tree of v0.2.20 or older ends a chapter where its first section starts.
-    assert [section["pages"] for section in _sections([
-        {"title": "1", "start_index": 1, "end_index": 2, "nodes": [
-            {"title": "1.1", "start_index": 2, "end_index": 4, "nodes": [
-                {"title": "1.1.1", "start_index": 4, "end_index": 10}]}]},
-        {"title": "2", "start_index": 10, "end_index": 12}])] == [
-        "1-10", "2-10", "4-10", "10-12"]
+def test_outline_parts():
+    from pageindex.agent_tools import _outline_parts
+    flat = [{"title": "Cover", "start_index": 1},
+            {"title": "A | B", "start_index": 2},
+            {"title": "  Two\n lines ", "start_index": 2}]
+    assert _outline_parts(flat, 1000) == ["p.1 Cover\np.2 A \\| B|Two lines"]
+    nested = [{"title": "Part", "start_index": 1, "nodes": [
+        {"title": "", "nodes": [{"title": "Kept", "start_index": 2}]},
+        {"title": "Chapter", "start_index": 3, "nodes": [
+            {"title": "Section", "start_index": 4}]}]},
+        {"title": "Appendix"}]
+    whole = "\n".join(_outline_parts(nested, 1000))
+    assert whole == ("Part  (p.1)\n\tKept  (p.2)\n\tChapter  (p.3)\n"
+                     "\t\tSection  (p.4)\nAppendix")
+    # A later part opens with the headings that contain its first line,
+    # when they fit.
+    assert _outline_parts(nested, 30) == [
+        "Part  (p.1)\n\tKept  (p.2)",
+        "Part  (p.1)\n\tChapter  (p.3)",
+        "\t\tSection  (p.4)\nAppendix"]
+    assert _outline_parts([{"title": "", "nodes": []}], 1000) == []
     # Of the sections the optimizer folded into one, those its title leaves out;
     # sections of one page were first joined under a title made of theirs.
     for title, folded, shown in (
@@ -306,39 +311,31 @@ def test_outline_sections():
             ("Examinations",
              ["Planning; Testing", "Agents; Dealers", "Agents", "Dealers"],
              "Examinations [Planning; Testing; Agents; Dealers]")):
-        assert _sections([{"title": title, "key_items": folded}])[0]["title"] == shown
+        assert _outline_parts([{"title": title, "start_index": 1, "summary": "About it.",
+                                "key_items": folded}], 1000) == [
+            f"{shown}  (p.1) — About it."]
 
 
-def test_a_long_outline_loses_its_summaries_then_its_deepest_levels_then_its_end(
-        client, store_path):
-    def outline(summary=0, sections=0, chapters=60):
-        seed_doc(store_path, "pi-big", "big.pdf", tree=[{
-            "title": f"Chapter {number}", "start_index": number, "end_index": number,
-            "summary": "s" * summary, "nodes": [
-                {"title": "Section", "start_index": number, "end_index": number}] * sections,
-        } for number in range(1, chapters + 1)])
-        text, _ = call_tool(client, "get_outline", {"path": "big.pdf"})
+def test_a_long_outline_comes_in_parts(client, store_path):
+    seed_doc(store_path, "pi-big", "big.pdf", tree=[{
+        "title": f"Chapter {number}", "start_index": number, "end_index": number,
+        "summary": "s" * 4000} for number in range(1, 61)])
+    first, _ = run(client, "get_outline", path="big.pdf")
+    assert first["total_parts"] > 1
+    assert first["pagination"] == {
+        "part": 1, "total_parts": first["total_parts"], "has_more": True}
+    lines = []
+    for part in range(1, first["total_parts"] + 1):
+        text, _ = call_tool(client, "get_outline", {"path": "big.pdf", "part": part})
         assert len(text) <= 100_000
         payload = json.loads(text)
-        return payload["outline"], payload["next_steps"]
-
-    whole, steps = outline(summary=100, sections=5)
-    assert len(whole) == 360 and "summary" in whole[0]
-    assert steps["summary"] == "360 section(s)" and len(steps["options"]) == 1
-
-    short, steps = outline(summary=4000, sections=5)
-    assert len(short) == 360 and not any("summary" in section for section in short)
-    assert steps["summary"] == "360 section(s), without their summaries"
-    assert len(steps["options"]) == 1
-
-    top, steps = outline(sections=100)
-    assert [section["title"] for section in top] == [f"Chapter {n}" for n in range(1, 61)]
-    assert steps["summary"] == "60 section(s), without those below level 1"
-    assert "search_pages()" in steps["options"][1]
-
-    start, steps = outline(chapters=5000)
-    assert start[-1]["title"] == f"Chapter {len(start)}"
-    assert steps["summary"].endswith(f", without the {5000 - len(start)} after these")
+        lines.extend(payload["structure"].split("\n"))
+        assert payload["pagination"]["has_more"] == (part < first["total_parts"])
+        assert bool(payload["next_steps"]["options"]) == payload["pagination"]["has_more"]
+    assert lines == [f"Chapter {number}  (p.{number}) — {'s' * 4000}"
+                     for number in range(1, 61)]
+    last, _ = run(client, "get_outline", path="big.pdf", part=999)
+    assert last["pagination"]["part"] == first["total_parts"]
 
 
 # ── read_pages ──
