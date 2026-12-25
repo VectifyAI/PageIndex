@@ -33,6 +33,7 @@ import threading
 import time
 import weakref
 from collections import Counter
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -391,12 +392,38 @@ def _resolve_scope(client, path: str, recursive: bool, collection: Optional[str]
     return {"folder_id": folder or "root", "recursive": recursive}, error
 
 
-def _as_object(text: Any) -> Any:
-    """A filter from its JSON; what is none is left for list_documents to refuse."""
+def _as_filter(client, text: Any, collection: Optional[str],
+               allowed_ids: Optional[frozenset]) -> Any:
+    """A filter from its JSON; what is none is left for list_documents to refuse. One on
+    a field get_metadata_schema() does not give is refused here: no document would meet
+    it, or with $ne every one, as if the values were wrong and not the field."""
+    from .local_api import _fields
     try:
-        return json.loads(text) if isinstance(text, str) else text
+        wanted = json.loads(text) if isinstance(text, str) else text
     except ValueError:
         return text
+    scope, _ = _resolve_scope(client, "", True, collection, allowed_ids)
+    documents = _scope_documents(_all_documents(client, **scope), allowed_ids)
+    fields = _fields(documents)
+    for field in _filter_fields(wanted):
+        if documents and field not in fields:
+            raise PageIndexAPIError(
+                f'filter: no document here has a "{field}". ' + (
+                    "The metadata fields are " + ", ".join(f'"{name}"' for name in fields)
+                    if fields else "None has metadata"), status_code=400)
+    return wanted
+
+
+def _filter_fields(wanted: Any) -> Iterator[str]:
+    if isinstance(wanted, list):
+        for one in wanted:
+            yield from _filter_fields(one)
+    elif isinstance(wanted, dict):
+        for key, condition in wanted.items():
+            if key in ("$and", "$or"):
+                yield from _filter_fields(condition)
+            elif not str(key).startswith("$"):
+                yield key
 
 
 def _no_match_option(collection: Optional[str]) -> str:
@@ -790,7 +817,7 @@ def _list_documents(client, path: str = "", folder_id: str = "root",
 
     folders, collections = [], []
     if filter not in (None, ""):
-        scope["filter"] = _as_object(filter)
+        scope["filter"] = _as_filter(client, filter, collection, _allowed_ids)
     if _allowed_ids is None and not order_by:
         listing = client.list_documents(limit=limit, offset=offset, **scope)
         window, total = listing["documents"], listing["total"]
@@ -1055,7 +1082,7 @@ def _search_documents(client, questions: list[str], top_k: Optional[int] = None,
     if error is not None:
         return error
     if filter not in (None, ""):
-        scope["filter"] = _as_object(filter)
+        scope["filter"] = _as_filter(client, filter, collection, _allowed_ids)
     documents = _scope_documents(_all_documents(client, **scope), _allowed_ids)
     ready = {doc["id"]: doc for doc in documents if doc["status"] == "completed"}
     processing = sum(doc["status"] not in ("completed", "failed") for doc in documents)
