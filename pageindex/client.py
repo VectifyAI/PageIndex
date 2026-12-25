@@ -2665,19 +2665,21 @@ class PageIndexClient:
     def get_document_id(self, name: str) -> str:
         """
         Look up a document's ID by its name or path, like
-        ``"Research/Papers/attention.pdf"``. The folder part of a
-        library path is not checked, because document names are unique
-        across the library. In a collection several documents may have
-        one file name: its paths are matched whole.
+        ``"Research/Papers/attention.pdf"``. A path is matched whole:
+        with collections, several documents may have one file name.
 
         Raises PageIndexAPIError if no document has that name or path,
         or several do.
         """
-        docs = self._api.list_documents(
-            limit=1 if getattr(self, "api_key", None) else 10_000,
-            name=name.rsplit("/", 1)[-1]).get("documents", [])
-        docs = ([doc for doc in docs if doc.get("path") == name]
-                or [doc for doc in docs if "/" not in name or not doc.get("collectionId")])
+        from .local_api import _collection_path
+        # As it is, then in the one form submit_document(path=) keeps a path in.
+        for path in name, _collection_path(name, "Failed to look up document"):
+            docs = self._api.list_documents(
+                limit=10_000, name=path.rsplit("/", 1)[-1]).get("documents", [])
+            docs = ([doc for doc in docs if doc.get("path") == path]
+                    or ([] if "/" in path else docs))
+            if docs:
+                break
         if not docs:
             raise PageIndexAPIError(f"No document named {name!r} found.", status_code=404)
         if len(docs) > 1:
