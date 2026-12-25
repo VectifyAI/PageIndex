@@ -514,15 +514,15 @@ def test_the_tools_pick_documents_by_metadata(client, submit):
     submit("e.pdf", collection_id=papers, metadata={"topic": "rice"})
 
     schema = _run(client, "get_metadata_schema")
-    assert schema["documents"] == 5
-    assert schema["fields"]["topic"]["values"] == [{"value": "rice", "documents": 1}]
+    assert schema["document_count"] == 5
+    assert schema["fields"]["topic"]["values"] == [{"value": "rice", "document_count": 1}]
     assert schema["fields"]["tags"] == {
-        "type": "array", "items": {"type": "string"}, "documents": 1,
-        "values": [{"value": "x", "documents": 1}, {"value": "y", "documents": 1}]}
-    assert schema["fields"]["year"] == {"type": "number", "documents": 2,
+        "type": "array", "items": {"type": "string"}, "document_count": 1,
+        "values": [{"value": "x", "document_count": 1}, {"value": "y", "document_count": 1}]}
+    assert schema["fields"]["year"] == {"type": "number", "document_count": 2,
                                         "min": 2019, "max": 2024}
-    assert schema["fields"]["company"]["values"][0] == {"value": "3M", "documents": 2}
-    assert schema["fields"]["note"] == {"type": "string", "documents": 1, "values": [],
+    assert schema["fields"]["company"]["values"][0] == {"value": "3M", "document_count": 2}
+    assert schema["fields"]["note"] == {"type": "string", "document_count": 1, "values": [],
                                         "examples": ["n" * 100 + "…"]}
     assert list(_run(client, "get_metadata_schema", collection="papers")["fields"]) == ["topic"]
 
@@ -608,8 +608,8 @@ def test_the_tools_in_a_collection(client, submit):
     submit("harvest.pdf", collection_id=filings, metadata={"year": 2024})
     submit("other.pdf", collection_id=papers)
     assert _run(client, "list_collections")["collections"] == [
-        {"name": "Papers", "description": None, "file_count": 1},
-        {"name": "年报 2024", "description": "Annual reports", "file_count": 1}]
+        {"name": "Papers", "description": None, "document_count": 1},
+        {"name": "年报 2024", "description": "Annual reports", "document_count": 1}]
 
     # The library's own level shows them beside its folders, with their documents
     # when it lists every one; a folder has none.
@@ -686,7 +686,7 @@ def test_the_tools_in_the_folders_of_a_collection(client, submit):
     def listed(**scope):
         answer = _run(client, "list_documents", collection="Filings", **scope)
         return (sorted(document["path"] for document in answer["documents"]),
-                [(folder["path"], folder["documents"])
+                [(folder["path"], folder["document_count"])
                  for folder in answer.get("folders", [])])
 
     # A folder's own documents with its sub-folders, or every document below it.
@@ -703,10 +703,11 @@ def test_the_tools_in_the_folders_of_a_collection(client, submit):
 
     # The tree is of the collection's folders, not the library's.
     answer = _run(client, "get_folder_structure", collection="Filings")
-    year = {"path": "2024", "documents": 2, "folders": [
-        {"path": "2024/Q3", "documents": 1}, {"path": "2024/Q4", "documents": 1}]}
-    assert (answer["collection"], answer["path"], answer["documents"]) == ("Filings", "", 4)
-    assert answer["folders"] == [{"path": "2023", "documents": 1}, year]
+    year = {"path": "2024", "document_count": 2, "folders": [
+        {"path": "2024/Q3", "document_count": 1}, {"path": "2024/Q4", "document_count": 1}]}
+    assert (answer["collection"], answer["path"], answer["document_count"]) == (
+        "Filings", "", 4)
+    assert answer["folders"] == [{"path": "2023", "document_count": 1}, year]
     assert answer["next_steps"]["summary"] == "4 folder(s), 4 document(s)"
     assert 'list_documents(collection="Filings", path=…)' in answer["next_steps"]["options"][0]
     below = _run(client, "get_folder_structure", collection="Filings", path="2024")
@@ -780,26 +781,34 @@ def test_get_folder_structure(client, submit, monkeypatch):
         answer = _run(client, "get_folder_structure", **arguments)
         return {key: value for key, value in answer.items()
                 if key not in ("success", "next_steps")}
-    assert tree() == {"path": "", "documents": 0}
+    assert tree() == {"path": "", "document_count": 0}
     for name, parent in (("Research", None), ("2024", "Research"), ("Q1", "Research/2024"),
                          ("Legal", None)):
         client.create_folder(name, parent_folder_id=parent)
     submit(folder_id="Research/2024")
-    year = {"path": "Research/2024", "documents": 1,
-            "folders": [{"path": "Research/2024/Q1", "documents": 0}]}
-    assert tree() == {"path": "", "documents": 1, "folders": [
-        {"path": "Legal", "documents": 0},
-        {"path": "Research", "documents": 1, "folders": [year]}]}
+    year = {"path": "Research/2024", "document_count": 1,
+            "folders": [{"path": "Research/2024/Q1", "document_count": 0}]}
+    assert tree() == {"path": "", "document_count": 1, "folders": [
+        {"path": "Legal", "document_count": 0},
+        {"path": "Research", "document_count": 1, "folders": [year]}]}
     told = _run(client, "get_folder_structure")["next_steps"]
     assert told["summary"] == "4 folder(s), 1 document(s)" and len(told["options"]) == 1
     assert tree(path="Research/2024") == year
     assert _run(client, "get_folder_structure", path="None")["errorCode"] == "NOT_FOUND"
 
+    # As many levels as asked for: a folder counts and tells of what is below them.
+    assert tree(depth=1) == {"path": "", "document_count": 1, "folders": [
+        {"path": "Legal", "document_count": 0},
+        {"path": "Research", "document_count": 1, "truncated": True}]}
+    assert tree(path="Research", depth=1)["folders"] == [
+        {"path": "Research/2024", "document_count": 1, "truncated": True}]
+    assert tree(depth=3) == tree(depth=30) == tree()
+
     # Past the most folders one answer shows, the folder that has more says so.
     monkeypatch.setattr("pageindex.agent_tools._MAX_STRUCTURE_FOLDERS", 2)
     assert tree()["folders"] == [
-        {"path": "Legal", "documents": 0},
-        {"path": "Research", "documents": 1, "truncated": True}]
+        {"path": "Legal", "document_count": 0},
+        {"path": "Research", "document_count": 1, "truncated": True}]
     assert "get_folder_structure(path=…)" in _run(
         client, "get_folder_structure")["next_steps"]["options"][-1]
 
@@ -867,7 +876,7 @@ def test_list_documents(client, submit):
     submit("deep.pdf", folder_id="Research/2024")
     top = _run(client, "list_documents")
     assert _paths(top) == ["top.pdf"]
-    assert top["folders"] == [{"path": "Research", "documents": 1}]
+    assert top["folders"] == [{"path": "Research", "document_count": 1}]
     inner = _run(client, "list_documents", path="/Research/2024/")
     assert _paths(inner) == ["Research/2024/deep.pdf"] and inner["folders"] == []
     everything = _run(client, "list_documents", recursive=True)
@@ -1048,26 +1057,27 @@ def test_a_list_that_is_cut_says_how_many_are_left_out(client, submit):
     def search(name, **arguments):
         answer = _run(client, name, **arguments)
         result, = answer["results"]
-        assert ("`not_listed` counts" in str(answer["next_steps"])) is ("not_listed" in result)
+        assert ("`not_listed_count` counts" in str(answer["next_steps"])) is (
+            "not_listed_count" in result)
         return result
     documents = search("search_documents", questions=["apples"])
     assert len(documents["documents"] + documents["more_documents"]) == 10
-    assert documents["not_listed"] == 2
-    assert search("search_documents", questions=["apples"], top_k=3)["not_listed"] == 9
-    assert "not_listed" not in search("search_documents", questions=["apples"], top_k=12)
+    assert documents["not_listed_count"] == 2
+    assert search("search_documents", questions=["apples"], top_k=3)["not_listed_count"] == 9
+    assert "not_listed_count" not in search("search_documents", questions=["apples"], top_k=12)
     pages = search("search_pages", path="long.pdf", questions=["pears"])
-    assert len(pages["pages"] + pages["more_pages"]) == 10 and pages["not_listed"] == 2
-    assert "not_listed" not in search("search_pages", path="long.pdf", questions=["pears"],
+    assert len(pages["pages"] + pages["more_pages"]) == 10 and pages["not_listed_count"] == 2
+    assert "not_listed_count" not in search("search_pages", path="long.pdf", questions=["pears"],
                                       start_page=3)
 
     schema = _run(client, "get_metadata_schema")
-    assert "not_listed" not in schema["fields"]["company"]
+    assert "not_listed_count" not in schema["fields"]["company"]
     for number in range(12, 23):
         submit(f"{number}.pdf", metadata={"company": f"Company {number}"})
     schema = _run(client, "get_metadata_schema")
     assert len(schema["fields"]["company"]["values"]) == 20
-    assert schema["fields"]["company"]["not_listed"] == 3
-    assert "`not_listed` counts" in str(schema["next_steps"])
+    assert schema["fields"]["company"]["not_listed_count"] == 3
+    assert "`not_listed_count` counts" in str(schema["next_steps"])
 
 
 @pytest.mark.parametrize("questions, pages, named", [
