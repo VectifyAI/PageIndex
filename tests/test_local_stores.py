@@ -270,6 +270,23 @@ def test_collections(client, submit):
     assert [c["id"] for c in client.list_collections()["collections"]] == [papers]
 
 
+def test_a_path_that_ends_in_a_separator_is_a_folder_the_file_goes_in(client, submit):
+    filings = client.create_collection("Filings")["collection"]["id"]
+
+    def placed(name, path):
+        doc_id = submit(name, pages=(name, CHART), collection_id=filings, path=path)
+        assert client.get_document(doc_id)["name"] == name
+        return client.get_document_path(doc_id)
+
+    assert placed("report.pdf", "2025/Q1/") == "2025/Q1/report.pdf"
+    assert placed("other.pdf", " \\2025//Q1\\ ") == "2025/Q1/other.pdf"
+    assert placed("top.pdf", "/") == "top.pdf"
+    # Its path is then as one written out: another file is not put over it.
+    with pytest.raises(PageIndexAPIError, match="already another file") as raised:
+        submit("report.pdf", pages=("another", CHART), collection_id=filings, path="2025/Q1/")
+    assert raised.value.status_code == 409
+
+
 def test_a_document_has_a_path_in_its_collection(client, submit):
     filings = client.create_collection("Filings")["collection"]["id"]
     other = client.create_collection("Other")["collection"]["id"]
@@ -332,23 +349,6 @@ def test_a_document_has_a_path_in_its_collection(client, submit):
     assert client.get_document_path(add("new", path="2024-old")) == "2024-old"
     assert client.delete_collection(filings)["deleted_documents"] == 6
     assert client.list_documents()["total"] == 1
-
-
-def test_a_path_that_ends_in_a_separator_is_a_folder_the_file_goes_in(client, submit):
-    filings = client.create_collection("Filings")["collection"]["id"]
-
-    def placed(name, path):
-        doc_id = submit(name, pages=(name, CHART), collection_id=filings, path=path)
-        assert client.get_document(doc_id)["name"] == name
-        return client.get_document_path(doc_id)
-
-    assert placed("report.pdf", "2025/Q1/") == "2025/Q1/report.pdf"
-    assert placed("other.pdf", " \\2025//Q1\\ ") == "2025/Q1/other.pdf"
-    assert placed("top.pdf", "/") == "top.pdf"
-    # Its path is then as one written out: another file is not put over it.
-    with pytest.raises(PageIndexAPIError, match="already another file") as raised:
-        submit("report.pdf", pages=("another", CHART), collection_id=filings, path="2025/Q1/")
-    assert raised.value.status_code == 409
 
 
 def test_a_path_in_a_collection_is_local_only(tmp_path):
