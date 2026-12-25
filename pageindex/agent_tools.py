@@ -1557,7 +1557,13 @@ def _read_pictures(client, path: str, pages: str, wait_for_completion: bool = Fa
             for block in _draw(client, entry["id"], path, page, _region)]
     except Exception as exc:
         if _region is None:  # a failure here must not cost the caller the text
-            logger.warning("Page pictures failed for %s", entry["id"], exc_info=True)
+            if isinstance(exc, PageIndexAPIError):  # a document without pictures
+                payload, is_error = _read_text(
+                    client, path, pages, collection=collection, _allowed_ids=_allowed_ids)
+                if is_error:
+                    return payload, is_error
+            else:
+                logger.warning("Page pictures failed for %s", entry["id"], exc_info=True)
             payload["next_steps"]["options"].insert(
                 0, f"This is the text alone, as the pages could not be drawn: {exc}")
             return payload, False

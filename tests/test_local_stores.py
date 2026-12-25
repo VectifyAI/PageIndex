@@ -95,24 +95,25 @@ def test_a_folder_named_pagedb_is_not_the_package(tmp_path, monkeypatch):
     assert not pagedb_store.installed()
 
 
-def test_a_library_from_before_pdfs_were_kept(kind, client, tmp_path):
+def test_a_library_from_before_pdfs_were_kept(kind, client, tmp_path, caplog):
     """Its documents are searched and put in folders; only their pages' pictures
     take another submission."""
     if kind == "pagedb":
         pytest.skip("such libraries are JSON")
     DocStore(str(tmp_path / "store")).save_document("pi-old", {
         "id": "pi-old", "name": "old.pdf", "description": None, "status": "completed",
-        "createdAt": "2026-08-01T10:00:00.123000", "pageNum": 1, "folderId": None,
+        "createdAt": "2026-08-01T10:00:00.123000", "pageNum": 8, "folderId": None,
         "metadata": None, "mode": "flash"}, TREE,
-        [{"page_index": 1, "markdown": "The harvest of apples"}])
+        [{"page_index": page, "markdown": "The harvest of apples"} for page in range(1, 9)])
     client.create_folder("Archive")
     client.update_document("pi-old", folder_id="Archive")
     found = _run(client, "search_documents", questions=["apple"], path="Archive")
     assert _paths(found["results"][0]) == ["Archive/old.pdf"]
-    text = _run(client, "read_pages", mode="text", path="Archive/old.pdf", pages="1")
+    text = _run(client, "read_pages", mode="text", path="Archive/old.pdf", pages="1-8")
     assert text["content"][0]["text"] == "The harvest of apples"
-    result, pictures = _pictures(client, "read_pages", path="Archive/old.pdf", pages="1")
+    result, pictures = _pictures(client, "read_pages", path="Archive/old.pdf", pages="1-8")
     assert result["content"] == text["content"] and not pictures
+    assert result["returned_pages"] == "1-8" and "failed" not in caplog.text
     # The user is to, not an agent that has remove_document().
     way_out = "Only the user can change that, by deleting it"
     assert way_out in result["next_steps"]["options"][0]
