@@ -679,37 +679,85 @@ def get_json_content(response):
     return json_content
          
 
-def extract_json(content):
+_JSON_REPAIR_RE = re.compile(
+    r'"(?:\\.|[^"\\])*"'      # a string: copied through, never rewritten
+    r'|\bNone\b|\bTrue\b|\bFalse\b'  # Python literals outside a string
+    r'|,(?=\s*[\]}])'            # a trailing comma outside a string
+)
+_PY_LITERALS = {'None': 'null', 'True': 'true', 'False': 'false'}
+
+
+def _repair_json(text):
+    """`text` with the usual slips of a model reply fixed outside its strings:
+    Python `None`/`True`/`False`, trailing commas. A raw line break inside a
+    string becomes a space. What a string says is otherwise left as written."""
+    def fix(match):
+        token = match.group(0)
+        if token.startswith('"'):
+            return re.sub(r'[\r\n\t]', ' ', token)
+        return _PY_LITERALS.get(token, '')
+    return _JSON_REPAIR_RE.sub(fix, text)
+
+
+_MAX_JSON_STARTS = 50
+
+
+def _json_candidates(text):
+    """Strings that may begin with the reply's JSON, most likely first: the whole
+    reply when it opens with a brace or bracket; what follows an opening fence
+    (```json or a bare ```); the whole reply; then what follows each brace or
+    bracket, for a value that has prose before it. Each is read up to the end of
+    its first complete value, so nothing after it matters, a closing fence or a
+    ``` inside a string included."""
+    if text[:1] in '{[':
+        yield text
+    for fence in re.finditer(r'```(?:json)?[ \t]*\r?\n?', text, re.I):
+        after = text[fence.end():].lstrip()
+        if after[:1] in ('{', '['):  # a ``` inside a string is not followed by a value
+            yield after
+    if text[:1] not in '{[':
+        yield text
+    for n, start in enumerate(re.finditer(r'[\[{]', text)):
+        if n == _MAX_JSON_STARTS:
+            break
+        yield text[start.start():]
+
+
+def parse_model_json(content):
+    """The JSON object or array in a model reply. Raises ValueError when there is none.
+
+    A candidate is parsed as written first, so a reply that is valid JSON comes
+    back exactly as the model wrote it (a string that says "None" still does).
+    Only a candidate that does not parse is repaired, and only outside strings.
+    """
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("model returned no content")
+    decoder = json.JSONDecoder()
+    for candidate in _json_candidates(content.strip()):
+        for attempt in (candidate, _repair_json(candidate)):
+            try:
+                value = decoder.raw_decode(attempt)[0]
+            except json.JSONDecodeError:
+                continue
+            if isinstance(value, (dict, list)):  # not `None` or `3` read from prose
+                return value
+    raise ValueError(f"no JSON in model reply: {content[:200]!r}")
+
+
+def extract_json(content, strict=False):
+    """The JSON value in a model reply.
+
+    On a reply with no parsable JSON this logs the start of it and returns `{}`,
+    which suits a caller that has a default for a missing field. A caller whose
+    result defines the document structure passes `strict=True` instead: an empty
+    result there only fails later, far from its cause, so it raises ValueError.
+    """
     try:
-        # First, try to extract JSON enclosed within ```json and ```
-        start_idx = content.find("```json")
-        if start_idx != -1:
-            start_idx += 7  # Adjust index to start after the delimiter
-            end_idx = content.rfind("```")
-            json_content = content[start_idx:end_idx].strip()
-        else:
-            # If no delimiters, assume entire content could be JSON
-            json_content = content.strip()
-
-        # Clean up common issues that might cause parsing errors
-        json_content = json_content.replace('None', 'null')  # Replace Python None with JSON null
-        json_content = json_content.replace('\n', ' ').replace('\r', ' ')  # Remove newlines
-        json_content = ' '.join(json_content.split())  # Normalize whitespace
-
-        # Attempt to parse and return the JSON object
-        return json.loads(json_content)
-    except json.JSONDecodeError as e:
+        return parse_model_json(content)
+    except ValueError as e:
+        if strict:
+            raise
         logging.error(f"Failed to extract JSON: {e}")
-        # Try to clean up the content further if initial parsing fails
-        try:
-            # Remove any trailing commas before closing brackets/braces
-            json_content = json_content.replace(',]', ']').replace(',}', '}')
-            return json.loads(json_content)
-        except Exception:
-            logging.error("Failed to parse JSON even after cleanup")
-            return {}
-    except Exception as e:
-        logging.error(f"Unexpected error while extracting JSON: {e}")
         return {}
 
 def write_node_id(data, node_id=0):

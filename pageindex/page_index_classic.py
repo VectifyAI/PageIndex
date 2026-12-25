@@ -636,11 +636,7 @@ def generate_toc_continue(toc_content, part, model=None):
         + '\nPrevious tree structure\n:' + _secure_doc_text(json.dumps(toc_content, indent=2))
     )
     
-    response, finish_reason = llm_completion(model=model, prompt=prompt, return_finish_reason=True)
-    if finish_reason == 'finished':
-        return extract_json(response)
-    else:
-        raise Exception(f'finish reason: {finish_reason}')
+    return _ask_for_toc_json(model, prompt)
     
 ### add verify completeness
 def generate_toc_init(part, model=None):
@@ -670,12 +666,32 @@ def generate_toc_init(part, model=None):
     Directly return the final JSON structure. Do not output anything else."""
 
     prompt = _SYSTEM_HARDENING + prompt + '\nGiven text\n:' + _secure_doc_text(part)
-    response, finish_reason = llm_completion(model=model, prompt=prompt, return_finish_reason=True)
+    return _ask_for_toc_json(model, prompt)
 
-    if finish_reason == 'finished':
-         return extract_json(response)
-    else:
-        raise Exception(f'finish reason: {finish_reason}')
+def _ask_for_toc_json(model, prompt):
+    """A section list from the model for process_no_toc, the last mode there is.
+
+    A reply that does not parse, or parses to something other than a list (an
+    object such as {} is valid JSON but holds no sections), is asked for once more,
+    since llm_completion only retries a failed call and not a reply that came back
+    as prose. If the second one is no list either, this raises: an empty result
+    would pass for a document with no sections (generate_toc_continue's would drop
+    its whole chunk without a sign), and nothing after this step can tell. An
+    empty list is a valid answer: a chunk can hold no new heading.
+    """
+    for attempt in range(2):
+        response, finish_reason = llm_completion(model=model, prompt=prompt, return_finish_reason=True)
+        if finish_reason != 'finished':
+            raise Exception(f'finish reason: {finish_reason}')
+        try:
+            sections = extract_json(response, strict=True)
+            if not isinstance(sections, list):
+                raise ValueError(f'model reply is not a list of sections: {str(response)[:200]!r}')
+            return sections
+        except ValueError:
+            if attempt:
+                raise
+
 
 def process_no_toc(page_list, start_index=1, model=None, logger=None):
     page_contents=[]
