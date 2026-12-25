@@ -1,6 +1,7 @@
 """Local mode's two stores, JSON files and PageDB: what works on one works on the other."""
 import base64
 import json
+import sqlite3
 import sys
 import threading
 from io import BytesIO
@@ -909,6 +910,19 @@ def test_search_keeps_a_word_of_two_scripts_together(question, best):
              "ﾃﾞｰﾀｾﾝﾀｰ料金"]
     hits, = search([question], [("d", n, text) for n, text in enumerate(texts, 1)])
     assert hits[0][1] == best
+
+
+def test_search_works_on_an_sqlite_before_3_27(monkeypatch):
+    class Old(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if "remove_diacritics 2" in sql:  # as SQLite 3.26 answers
+                raise sqlite3.OperationalError("error in tokenizer constructor")
+            return super().execute(sql, *args)
+    connect = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 26, 0))
+    monkeypatch.setattr(sqlite3, "connect", lambda path: connect(path, factory=Old))
+    hits, = search(["cafe"], [("d", 1, "The café opens"), ("d", 2, "A lease")])
+    assert [page for _, page, _ in hits] == [1]
 
 
 @pytest.mark.parametrize("name, question, page", [
