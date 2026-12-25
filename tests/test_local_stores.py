@@ -15,9 +15,9 @@ from pageindex import PageIndexAPIError, PageIndexClient, agent_tools, pagedb_st
 from pageindex.agent_tools import _tool_specs, call_tool
 from pageindex.flash import page_index_flash
 from pageindex.local_api import LocalAPI
+from pageindex.local_page_search import listed
 from pageindex.local_search import passages, search
 from pageindex.local_store import DocStore
-from pageindex.meaning_search import listed
 from pageindex.pdf_pages import PDFIUM_LOCK, draw
 
 TEXT = [(40, 740 - 14 * line, 10, f"Line {line}: the harvest costs of apples.")
@@ -1086,11 +1086,11 @@ def test_zoom_in_refuses(client, submit, page_number, bbox, error):
                          page_number=page_number, bbox=bbox)["error"]
 
 
-# ── search by meaning ──
+# ── Page Search ──
 
 @pytest.fixture
 def judge(monkeypatch, client):
-    """The library searched by meaning, by an API that finds a page or document 0.9
+    """The library with Page Search, by an API that finds a page or document 0.9
     likely when it was sent the question, 0.1 when not. ``sent``: each request's body."""
     import requests
     judge = SimpleNamespace(sent=[], status=200, fails=())
@@ -1115,7 +1115,7 @@ def judge(monkeypatch, client):
     return judge
 
 
-def test_search_pages_by_meaning(client, submit, judge):
+def test_page_search_in_a_document(client, submit, judge):
     submit(pages=[TEXT, CHART, TEXT])
     here = {"path": "report.pdf"}
     found = _run(client, "search_pages", questions=["pears", "zebra"], **here)
@@ -1136,7 +1136,7 @@ def test_search_pages_by_meaning(client, submit, judge):
     assert partly["failed_pages"] == [3] and partly["results"][0]["pages"] == pears["pages"]
 
 
-def test_search_documents_by_meaning(client, submit, judge):
+def test_page_search_across_documents(client, submit, judge):
     papers = client.create_collection("Papers")["collection"]["id"]
     apples = submit("apples.pdf", metadata={"year": 2026}, collection_id=papers)
     submit("pears.pdf", [CHART, TEXT])
@@ -1152,10 +1152,10 @@ def test_search_documents_by_meaning(client, submit, judge):
     assert {"image" in document for document in judge.sent[-1]["documents"]} == {True, False}
 
 
-def test_a_search_by_meaning_too_big_for_a_request_goes_in_several(
+def test_a_page_search_too_big_for_a_request_goes_in_several(
         client, submit, judge, monkeypatch):
     submit(pages=[TEXT, CHART, TEXT])
-    monkeypatch.setattr("pageindex.meaning_search._MAX_BYTES", 5000)
+    monkeypatch.setattr("pageindex.local_page_search._MAX_BYTES", 5000)
     found = _run(client, "search_pages", path="report.pdf", questions=["harvest"])
     assert [[page["page"] for page in body["pages"]] for body in judge.sent] == [[1], [2], [3]]
     assert [page["page"] for page in found["results"][0]["pages"]] == [1, 3]
@@ -1164,7 +1164,7 @@ def test_a_search_by_meaning_too_big_for_a_request_goes_in_several(
 def test_a_search_of_too_many_documents_can_be_narrowed_to_the_root(
         client, submit, judge, monkeypatch):
     """The documents at the root are in no folder and no collection to name."""
-    monkeypatch.setattr("pageindex.meaning_search.MAX_DOCUMENTS", 1)
+    monkeypatch.setattr("pageindex.local_page_search.MAX_DOCUMENTS", 1)
     papers = client.create_collection("Papers")["collection"]["id"]
     submit("apples.pdf", collection_id=papers)
     submit("pears.pdf")
@@ -1175,11 +1175,24 @@ def test_a_search_of_too_many_documents_can_be_narrowed_to_the_root(
     assert [doc["name"] for doc in found["results"][0]["documents"]] == ["pears.pdf"]
 
 
-def test_a_refused_search_by_meaning_says_why(client, submit, judge):
+def test_a_refused_page_search_says_why_and_what_else_there_is(client, submit, judge):
     submit()
     judge.status = 402
     for name, more in (("search_pages", {"path": "report.pdf"}), ("search_documents", {})):
-        assert "Insufficient credits" in _run(client, name, questions=["pears"], **more)["error"]
+        answer = _run(client, name, questions=["pears"], **more)
+        assert "Insufficient credits" in answer["error"]
+        assert 'no key or credits: set search="keyword".' in answer["next_steps"]["options"][1]
+
+
+def test_a_wrong_key_in_the_environment_stops_only_a_search(
+        client, submit, judge, monkeypatch):
+    submit()
+    monkeypatch.setenv("PAGEINDEX_API_KEY", "your key here")
+    client = PageIndexClient(storage=client.storage_path)
+    assert client.list_documents()["total"] == 1
+    error = _run(client, "search_documents", questions=["pears"])["error"]
+    assert "PAGEINDEX_API_KEY is not a PageIndex API key" in error
+    assert "your key here" not in error and not judge.sent
 
 
 def test_pages_that_cannot_be_read_are_not_said_to_be_searched(
@@ -1196,7 +1209,7 @@ def test_pages_that_cannot_be_read_are_not_said_to_be_searched(
     ([0.26, 0.31, 0.24, 0.3], None, ([1, 3, 0], [2])),  # as shown: 0.26 is 0.3
     ([0.1, 0.0, 0.24], 2, ([2, 0], [])),
     ([], None, ([], []))])
-def test_what_a_search_by_meaning_lists(relevance, top_k, expected):
+def test_what_page_search_lists(relevance, top_k, expected):
     assert listed(dict(enumerate(relevance)), top_k) == expected
 
 
@@ -1204,8 +1217,8 @@ def test_a_search_is_described_as_it_is_done(client, judge, tmp_path):
     def described(client):
         return {name: description + json.dumps(schema)
                 for name, description, schema, _ in _tool_specs(client)}
-    by_meaning = described(client)
-    by_words = described(PageIndexClient(storage_path=str(tmp_path / "other")))
+    by_page_search = described(client)
+    by_keyword_search = described(PageIndexClient(storage_path=str(tmp_path / "other")))
     for name in ("search_pages", "search_documents"):
-        assert "relevance" in by_meaning[name] and "not meaning" in by_words[name]
-    assert "which is priced" in by_meaning["list_documents"]
+        assert "relevance" in by_page_search[name] and "not meaning" in by_keyword_search[name]
+    assert "which is priced" in by_page_search["list_documents"]

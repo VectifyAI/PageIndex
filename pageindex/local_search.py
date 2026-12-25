@@ -1,4 +1,4 @@
-"""Search by words over pages read into memory: SQLite's FTS5 ranks them (BM25). A
+"""Keyword Search over pages read into memory: SQLite's FTS5 ranks them (BM25). A
 library in JSON files is searched so; one in PageDB has an index, and takes from
 here a question's words that count and the passages its pages are found by."""
 from __future__ import annotations

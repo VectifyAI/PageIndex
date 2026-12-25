@@ -7,7 +7,7 @@ but for four tools it names otherwise: list_documents() is the cloud's
 browse_documents(), get_outline() its get_document_structure(), read_pages()
 its get_page_content() and view_pages(), and zoom_in() the latter's `box`.
 `pageindex mcp` serves the local tools too. A local library has no stored
-images, and its search is by words, so the guidance strings (tool
+images, and Keyword Search is its own, so the guidance strings (tool
 descriptions) adapt to the local surface: they never teach capabilities that
 only exist on the cloud.
 
@@ -1070,8 +1070,8 @@ def _search_documents(client, questions: list[str], top_k: Optional[int] = None,
     documents = _scope_documents(_all_documents(client, **scope), _allowed_ids)
     ready = {doc["id"]: doc for doc in documents if doc["status"] == "completed"}
     processing = sum(doc["status"] not in ("completed", "failed") for doc in documents)
-    if client._api.by_meaning and ready:
-        return _documents_by_meaning(client, asked, None if top_k is None else wanted, ready,
+    if client._api.page_search and ready:
+        return _judged_documents(client, asked, None if top_k is None else wanted, ready,
                                      processing, scope, collection)
 
     def listed(doc_id: str, hits: list, about: bool) -> dict[str, Any]:
@@ -1161,11 +1161,11 @@ def _search_documents(client, questions: list[str], top_k: Optional[int] = None,
         {"summary": summary, "options": options})
 
 
-def _documents_by_meaning(client, asked: list[str], top_k: Optional[int],
+def _judged_documents(client, asked: list[str], top_k: Optional[int],
                           ready: dict[str, dict[str, Any]], processing: int,
                           scope: dict[str, Any], collection: Optional[str]) -> _ToolResult:
     """What the cloud's search_documents answers, over the local documents ``ready``."""
-    from .meaning_search import MAX_DOCUMENTS, listed
+    from .local_page_search import MAX_DOCUMENTS, listed
     if len(ready) > MAX_DOCUMENTS:
         message = (f"This search covers {len(ready)} documents, and one search looks at "
                    f"{MAX_DOCUMENTS} at most.")
@@ -1177,7 +1177,8 @@ def _documents_by_meaning(client, asked: list[str], top_k: Optional[int],
     try:
         scores, failed = client._api.judge_documents(list(ready.values()), asked)
     except (PageIndexAPIError, OSError) as exc:
-        return _search_failure(exc, "Pick documents by their names with list_documents()")
+        return _search_failure(client, exc,
+                               "Pick documents by their names with list_documents()")
 
     def row(doc_id: str, relevance: float) -> dict[str, Any]:
         doc = ready[doc_id]
@@ -1225,10 +1226,12 @@ def _documents_by_meaning(client, asked: list[str], top_k: Optional[int],
         {"summary": summary, "options": options})
 
 
-def _search_failure(exc: Exception, instead: str) -> _ToolResult:
+def _search_failure(client, exc: Exception, instead: str) -> _ToolResult:
     return _failure(str(exc), None, {
         "summary": "The search could not be done",
         "options": [f"{instead}, and tell the user what the error says",
+                    "Tell the user too: Keyword Search runs on this machine, with no key "
+                    f"or credits: set {client._keyword_search}.",
                     "Search again only if the error looks temporary"]}, "INTERNAL_ERROR")
 
 
@@ -1259,8 +1262,8 @@ def _search_pages(client, path: str, questions: list[str], top_k: Optional[int] 
             "INVALID_INPUT")
 
     pictured = set(client._api.picture_pages(entry["id"]))
-    if client._api.by_meaning:
-        return _pages_by_meaning(client, entry, asked, None if top_k is None else wanted,
+    if client._api.page_search:
+        return _judged_pages(client, entry, asked, None if top_k is None else wanted,
                                  first, last, pictured, _reference(path, collection))
     results = []
     for question, hits in zip(asked, client._api.search(asked, [entry["id"]])):
@@ -1300,16 +1303,16 @@ def _search_pages(client, path: str, questions: list[str], top_k: Optional[int] 
         {"summary": summary, "options": options})
 
 
-def _pages_by_meaning(client, entry: dict[str, Any], asked: list[str],
+def _judged_pages(client, entry: dict[str, Any], asked: list[str],
                       top_k: Optional[int], first: int, last: int, pictured: set[int],
                       reference: dict[str, str]) -> _ToolResult:
     """What the cloud's search_pages answers, over a local document."""
-    from .meaning_search import listed
+    from .local_page_search import listed
     try:
         scores, failed = client._api.judge_pages(entry["id"], asked, first, last)
     except (PageIndexAPIError, OSError) as exc:
-        return _search_failure(exc, "Find the part to read with get_outline(), "
-                                    "then read it with read_pages()")
+        return _search_failure(client, exc, "Find the part to read with get_outline(), "
+                                            "then read it with read_pages()")
     results = []
     for k, question in enumerate(asked):
         relevance = {page: each[k] for page, each in scores.items()}
@@ -1957,7 +1960,7 @@ _LOCAL_REQUIRED: dict[str, list[str]] = {"search_documents": ["questions"]}
 
 # The cloud's search reads with a model; a local one matches words, unless the client
 # has an api_key: it is then the cloud's, and described and priced as there.
-_BY_WORDS = (
+_KEYWORD_SEARCH = (
     "It matches words and their forms (`cost` finds `costs`), not meaning, so ask "
     "with the words the {0} would use (names, terms, figures), in the language of the "
     "{0}, which may not be the user's: a question in Chinese about a report in English "
@@ -1966,7 +1969,7 @@ _LOCAL_DESCRIPTIONS: dict[str, str] = {
     "search_documents": (
         "Find which documents likely answer each question, best match first, by the "
         "words of their file names, descriptions and pages. Free. "
-        f"{_BY_WORDS.format('documents')} Each document "
+        f"{_KEYWORD_SEARCH.format('documents')} Each document "
         "comes with its page count, when it was added, its metadata, what it is about "
         "and its `matching_pages`, best first (none when only its name or description "
         "matched): read them with "
@@ -1979,7 +1982,7 @@ _LOCAL_DESCRIPTIONS: dict[str, str] = {
     ),
     "search_pages": (
         "Find the pages of one document that help answer each question, best match "
-        f"first, each with the passage that matched. Free. {_BY_WORDS.format('document')} "
+        f"first, each with the passage that matched. Free. {_KEYWORD_SEARCH.format('document')} "
         "Any one word is a match, so add other words for the same thing: `revenue net "
         "sales turnover`. "
         "A passage is not the whole answer: read the pages with `read_pages()`. It "
@@ -2058,13 +2061,13 @@ _LOCAL_PARAM_REWRITES: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
         (', including the read-only "Shared with me" and "Following" folders', ""),
         (", directly-shared documents for the read-only folders", "")),
 }
-# Where a search is by words, and free.
-_BY_WORDS_REWRITES: dict[str, tuple[tuple[str, str], ...]] = {
+# For Keyword Search, which is free.
+_KEYWORD_SEARCH_REWRITES: dict[str, tuple[tuple[str, str], ...]] = {
     "list_documents": ((
         "use `search_documents()`, which is priced, only when a listing",
         "use `search_documents()` when a listing"),),
 }
-_BY_WORDS_PARAM_REWRITES: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
+_KEYWORD_SEARCH_PARAM_REWRITES: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
     ("search_pages", "end_page"): (
         (" A part of the document costs only its pages.", ""),),
     **{(tool, "questions"): ((
@@ -2082,21 +2085,21 @@ def _named_locally(text: str) -> str:
     return text
 
 
-def _local_description(name: str, by_meaning: bool = False) -> str:
-    if not by_meaning and name in _LOCAL_DESCRIPTIONS:
+def _local_description(name: str, page_search: bool = False) -> str:
+    if not page_search and name in _LOCAL_DESCRIPTIONS:
         return _LOCAL_DESCRIPTIONS[name]
     return _named_locally(_rewrite(
         _contract(name)["description"], _LOCAL_REWRITES.get(name, ()) + (
-            () if by_meaning else _BY_WORDS_REWRITES.get(name, ()))))
+            () if page_search else _KEYWORD_SEARCH_REWRITES.get(name, ()))))
 
 
-def _local_schema(name: str, by_meaning: bool = False) -> dict[str, Any]:
+def _local_schema(name: str, page_search: bool = False) -> dict[str, Any]:
     schema = copy.deepcopy(_contract(name)["schema"])
     schema["properties"].update(copy.deepcopy(_LOCAL_PARAMS.get(name, {})))
     for param in _LOCAL_HIDDEN_PARAMS.get(name, ()):
         schema["properties"].pop(param, None)
     for (tool_name, param), rewrites in (*_LOCAL_PARAM_REWRITES.items(), *(
-            () if by_meaning else _BY_WORDS_PARAM_REWRITES.items())):
+            () if page_search else _KEYWORD_SEARCH_PARAM_REWRITES.items())):
         if tool_name == name:
             spec = schema["properties"][param]
             spec["description"] = _rewrite(spec["description"], rewrites)
@@ -2461,8 +2464,8 @@ def _tool_specs(client, include_management: bool = False, doc_ids=None,
     if annotations is not None:
         annotations.update({name: _contract(name)["annotations"] for name in names
                             if _contract(name).get("annotations")})
-    by_meaning = client is not None and client._api.by_meaning
-    return [(name, _local_description(name, by_meaning), _local_schema(name, by_meaning),
+    page_search = client is not None and client._api.page_search
+    return [(name, _local_description(name, page_search), _local_schema(name, page_search),
              local_invoke(name)) for name in names]
 
 

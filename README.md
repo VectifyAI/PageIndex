@@ -150,7 +150,7 @@ AMD’s total net revenue was **$34.639 billion in fiscal 2025**, up **$8.854 bi
 | Indexing | On your machine | Managed by PageIndex |
 | Storage | Local directory | Cloud storage |
 | Citations | Page-level | Page, with a box around the evidence |
-| Search | By words | By meaning |
+| Search | [Keyword Search or Page Search](#local-search) | Page Search |
 | Multimodal understanding | Charts, tables and figures | ✓ |
 | [Collections & metadata](https://pageindex.ai/docs/documents/collections) | ✓ | ✓ |
 | [Folders](https://pageindex.ai/docs/documents/folders) | ✓ | ✓ |
@@ -217,7 +217,7 @@ Model names follow [LiteLLM's naming](https://docs.litellm.ai/docs/providers). T
 
 For other providers, see the [LiteLLM provider list](https://docs.litellm.ai/docs/providers).
 
-Indexed documents are kept in `./.pageindex`. To keep them elsewhere, name a folder: `storage="./my-index"`.
+Indexed documents are kept in `./.pageindex`. To keep them elsewhere, name a folder: `storage="./my-library"`.
 
 </details>
 
@@ -275,18 +275,31 @@ pageindex add report.pdf paper.pdf
 claude mcp add pageindex-local -- pageindex mcp --storage-path "$PWD/.pageindex"
 ```
 
-An MCP client may start the server in another folder, so give the full path. Add `--manage` to let the client delete documents too. The tools list and search the documents, and read their outlines, page text and page pictures. Search is by the words of file names and pages, not meaning, unless you turn on [search by meaning](#search-by-meaning). A document indexed before its PDF was kept has no page pictures until you delete it and submit its PDF again.
+An MCP client may start the server in another folder, so give the full path. Add `--manage` to let the client delete documents too. The tools list and search the documents, and read their outlines, page text and page pictures. With `PAGEINDEX_API_KEY` set, they search with [Page Search](#local-search), which is charged. A document indexed before its PDF was kept has no page pictures until you delete it and submit its PDF again.
 
-<a id="search-by-meaning"></a>
-**Search by meaning.** By default the agent finds documents and pages by their words, all on your machine. Give the client a [PageIndex API key](https://developer.pageindex.ai/api-keys) beside `storage=` and it finds them by what they say:
+<a id="local-search"></a>
+**Choose how your library is searched.** The agent finds documents and pages in one of two ways:
+
+- **Keyword Search** matches words. It runs on your machine and is free.
+- **Page Search** scores how likely each page is to answer the question, and also reads scans and charts. It needs a [PageIndex API key](https://developer.pageindex.ai/api-keys) and is charged.
+
+With a key, in `api_key=`, `PAGEINDEX_API_KEY` or `.env`, the default is Page Search. Without one, it is Keyword Search. `search=` changes it, for the client or for one question:
 
 ```python
-client = PageIndexClient(storage="./my-index", api_key="YOUR_API_KEY")
+client = PageIndexClient(storage="local", api_key="YOUR_API_KEY")                    # Page Search
+client = PageIndexClient(storage="local", api_key="YOUR_API_KEY", search="keyword")  # Keyword Search
+client.chat("What changed in 2025?", search="page")                                  # this question only
 ```
 
-`storage=` keeps your library on your machine; with a key and no `storage=`, documents live in PageIndex Cloud. Each search sends the PageIndex API the text of the pages it looks at, and pictures of those that are scans or charts. A search across documents also sends the name and metadata of each one. The API scores what it is sent and does not store it. A search costs what it does on PageIndex Cloud: by the page inside a document, by the document across a library.
+`storage="local"` keeps your library on your machine; with `api_key=` and no `storage=`, documents live in PageIndex Cloud.
 
-For an MCP client, add `--search-by-meaning` to `pageindex mcp` and set `PAGEINDEX_API_KEY` in its environment.
+Page Search sends the PageIndex API the text of the pages it looks at, and pictures of those that are scans or charts. A search across documents also sends the name and metadata of each one. The API scores what it is sent and does not store it. One question costs $0.10 per 1,000 pages inside a document, and $0.30 per 1,000 documents across a library. See [Pricing](https://pageindex.ai/pricing).
+
+For an MCP client, set the key in the server's environment, and choose with `pageindex mcp --search keyword` or `--search page`:
+
+```bash
+claude mcp add pageindex-local -e PAGEINDEX_API_KEY=YOUR_API_KEY -- pageindex mcp --storage-path "$PWD/.pageindex"
+```
 
 A PageIndex tree looks like a table of contents optimized for LLMs and agents. With an index model, each node has a summary too:
 

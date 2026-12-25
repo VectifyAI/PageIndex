@@ -15,6 +15,8 @@ class _Reader(PageIndexLocalClient):
     """A client to serve a store with: without the settings of the models that
     index and answer, whose libraries a server need not load."""
 
+    _keyword_search = "--search keyword"
+
     def __init__(self, store, api_key: "str | None" = None):
         from .local_api import LocalAPI, search_api
         self._api = LocalAPI("", store=store,
@@ -23,8 +25,8 @@ class _Reader(PageIndexLocalClient):
 
 def definitions(client=None, include_management: bool = False) -> "list[dict[str, Any]]":
     """The tools as `tools/list` gives them, for a program that lists them itself:
-    the desktop app does, without starting a server. Of ``client``, whose search may be
-    by meaning; without one, by words."""
+    the desktop app does, without starting a server. They are described for the search
+    ``client`` has; without one, for Keyword Search."""
     from .integrations.claude_agent_sdk import MAX_RESULT_CHARS
     annotations: "dict[str, Any]" = {}
     return [{"name": name, "description": description, "inputSchema": schema,
