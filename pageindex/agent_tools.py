@@ -746,7 +746,12 @@ def _format_page_spec(pages: list[int]) -> str:
     return ",".join(ranges)
 
 
-# ── outline ──
+# ── outline text ──
+# A stored tree as the cloud renders it: one line per heading, indented one tab
+# per level, "Title  (p.N) — summary"; an outline whose headings are all at the
+# top level, each with a page and no summary, one line per page instead,
+# "p.N Title|Title". Only here, a title is followed by the "[titles; …]" of the
+# sections folded into it, which the cloud does not name.
 
 def _serialized_size(value: Any) -> int:
     return len(json.dumps(value, ensure_ascii=False))
@@ -756,19 +761,9 @@ def _one_line(text: str) -> str:
     return " ".join(text.split())
 
 
-def _last_page(node: dict[str, Any]) -> Optional[int]:
-    """The last page of a stored node with all that is under it. A tree stored before
-    v0.2.21 ends a node where its first child starts."""
-    ends = [node.get("end_index"), *(
-        _last_page(child) for child in node.get("nodes") or [] if isinstance(child, dict))]
-    return max((end for end in ends if type(end) is int), default=None)
-
-
-def _sections(tree: Any, level: int = 1,
-              found: Optional[list] = None) -> list[dict[str, Any]]:
-    """A stored tree's titled nodes in order, each with its level, title, pages
-    and, when it has one, summary. A title is followed by the "[titles; …]" of
-    the sections folded into it."""
+def _headings(tree: Any, level: int = 1,
+              found: Optional[list] = None) -> "list[tuple[str, Optional[int], int, Optional[str]]]":
+    """(title, first page, level, summary) per titled node, in order."""
     found = [] if found is None else found
     for node in tree if isinstance(tree, list) else [tree]:
         if not isinstance(node, dict):
@@ -782,44 +777,52 @@ def _sections(tree: Any, level: int = 1,
                           "; " in item and all(part in items for part in item.split("; ")))]
             if folded:
                 title += f" [{'; '.join(folded)}]"
-            first = next((node[key] for key in ("start_index", "page", "page_index")
-                          if type(node.get(key)) is int), None)
-            last = _last_page(node)
+            page = next((node[key] for key in ("start_index", "page", "page_index")
+                         if type(node.get(key)) is int), None)
             summary = node.get("summary")
-            found.append({
-                "level": level, "title": title,
-                **({} if first is None else
-                   {"pages": str(first) if last in (None, first) else f"{first}-{last}"}),
-                **({"summary": _one_line(summary)} if isinstance(summary, str)
-                   and summary.strip() else {})})
+            found.append((title, page, level,
+                          _one_line(summary) if isinstance(summary, str)
+                          and summary.strip() else None))
         # An untitled node's children keep their place rather than vanish.
-        _sections(node.get("nodes"), level + 1 if title else level, found)
+        _headings(node.get("nodes"), level + 1 if title else level, found)
     return found
 
 
-def _fit_outline(sections: list[dict[str, Any]], budget: int) -> "tuple[list[dict], str]":
-    """The outline in at most ``budget`` characters, and what that left out: the
-    summaries first, then the deepest levels, then the end."""
-    if _serialized_size(sections) <= budget:
-        return sections, ""
-    left_out = (["their summaries"] if any("summary" in section for section in sections)
-                else [])
-    sections = [{key: value for key, value in section.items() if key != "summary"}
-                for section in sections]
-    levels = depth = max(section["level"] for section in sections)
-    while depth > 1 and _serialized_size(sections) > budget:
-        depth -= 1
-        sections = [section for section in sections if section["level"] <= depth]
-    if depth < levels:
-        left_out.append(f"those below level {depth}")
-    kept, size = 0, 2
-    for section in sections:
-        size += _serialized_size(section) + 2
-        if size > budget:
-            left_out.append(f"the {len(sections) - kept} after these")
-            break
-        kept += 1
-    return sections[:kept], ", without " + " and ".join(left_out)
+def _outline_parts(tree: Any, budget: int) -> list[str]:
+    """The tree's outline text in parts of at most ``budget`` characters, cut
+    at line boundaries (a line longer than that gets a part to itself). A
+    part after the first begins with the headings that contain its first
+    one, when they fit. A tree without headings has no parts."""
+    headings = _headings(tree)
+    if any(level > 1 or page is None or summary
+           for _, page, level, summary in headings):
+        lines = [(level, "\t" * (level - 1) + title
+                  + (f"  (p.{page})" if page is not None else "")
+                  + (f" — {summary}" if page is not None and summary else ""))
+                 for title, page, level, summary in headings]
+    else:
+        by_page: dict[int, list[str]] = {}
+        for title, page, _, _ in headings:
+            by_page.setdefault(page, []).append(title.replace("|", "\\|"))
+        lines = [(1, f"p.{page} {'|'.join(titles)}")
+                 for page, titles in sorted(by_page.items())]
+    parts: list[list[str]] = []
+    size = 0
+    ancestors: list[tuple[int, str]] = []
+    for level, line in lines:
+        while ancestors and ancestors[-1][0] >= level:
+            ancestors.pop()
+        if parts and size + 1 + len(line) <= budget:
+            parts[-1].append(line)
+            size += 1 + len(line)
+        else:
+            with_context = [ancestor for _, ancestor in ancestors] + [line]
+            part = (with_context if len("\n".join(with_context)) <= budget
+                    else [line])
+            parts.append(part)
+            size = len("\n".join(part))
+        ancestors.append((level, line))
+    return ["\n".join(part) for part in parts]
 
 
 # ── tool implementations (client-backed; mode-blind) ──
@@ -1403,7 +1406,7 @@ def _get_document(client, path: str, wait_for_completion: bool = False,
     outline = None
     if is_ready:
         tree = client.get_tree(entry["id"], include_text=False).get("result")
-        outline = ("ready" if _sections(tree) else
+        outline = ("ready" if _headings(tree) else
                    "building" if client._api.outline_building(entry["id"]) else "none")
     address = (f'path: "{path}"' if collection is None else
                f'collection: "{collection}", path: "{path}"')
@@ -1454,7 +1457,7 @@ def _get_document(client, path: str, wait_for_completion: bool = False,
     })
 
 
-def _get_outline(client, path: str, wait_for_completion: bool = False,
+def _get_outline(client, path: str, part: int = 1, wait_for_completion: bool = False,
                  collection: Optional[str] = None,
                  _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
     entry, error = _resolve_document(client, path, allowed_ids=_allowed_ids,
@@ -1475,9 +1478,10 @@ def _get_outline(client, path: str, wait_for_completion: bool = False,
         while True:
             # Asked before the outline is read: one finished in between is read.
             building = client._api.outline_building(entry["id"])
-            sections = _sections(client.get_tree(
-                entry["id"], node_summary=True, include_text=False).get("result"))
-            if (sections or not (building and wait_for_completion)
+            parts = _outline_parts(client.get_tree(
+                entry["id"], node_summary=True, include_text=False).get("result"),
+                _CHAR_BUDGET)
+            if (parts or not (building and wait_for_completion)
                     or time.monotonic() >= deadline):
                 break
             time.sleep(_TOOL_WAIT_INTERVAL)
@@ -1496,9 +1500,9 @@ def _get_outline(client, path: str, wait_for_completion: bool = False,
             "INTERNAL_ERROR",
         )
     data = {**_reference(path, collection), "pages": entry.get("pageNum")}
-    if not sections:
+    if not parts:
         return _success(
-            {**data, "outline": [], "outline_status": "building" if building else "none"},
+            {**data, "structure": "", "outline_status": "building" if building else "none"},
             {"summary": "This document's outline is still being built." if building
                         else "This document has no outline.",
              "options": ["Read it directly with read_pages(), starting "
@@ -1508,13 +1512,23 @@ def _get_outline(client, path: str, wait_for_completion: bool = False,
                             "wait_for_completion=true, which waits for it"]
                            if building else [])]},
         )
-    outline, left_out = _fit_outline(sections, _CHAR_BUDGET)
+    total_parts = len(parts)
+    if total_parts == 1:
+        return _success({**data, "structure": parts[0]},
+                        {"summary": "Document outline retrieved successfully.", "options": []})
+    try:
+        part = min(max(int(part), 1), total_parts)
+    except (TypeError, ValueError):
+        part = 1
+    has_more = part < total_parts
     return _success(
-        {**data, "outline": outline},
-        {"summary": f"{len(outline)} section(s){left_out}",
-         "options": ["Read the pages of the sections that should hold the answer",
-                     *(["Find what is in the sections left out with search_pages()"]
-                       if len(outline) < len(sections) else [])]},
+        {**data, "total_parts": total_parts, "structure": parts[part - 1],
+         "pagination": {"part": part, "total_parts": total_parts, "has_more": has_more}},
+        {"summary": f"Showing part {part} of {total_parts}.",
+         "options": [f"Request next part with part: {part + 1}",
+                     f"Jump to last part with part: {total_parts}",
+                     "Proceed to read_pages() for specific sections"]} if has_more else
+        {"summary": "All parts retrieved for current pagination.", "options": []},
     )
 
 
@@ -2003,7 +2017,6 @@ _LOCAL_HIDDEN_PARAMS: dict[str, tuple[str, ...]] = {
     # doc_name(s): the cloud names a collection's document by it, having no path for one.
     "remove_document": ("folder_id", "doc_names"),
     **{tool: ("folder_id", "doc_name") for tool in _DOCUMENT_TOOLS},
-    "get_outline": ("folder_id", "part", "doc_name"),
 }
 # A local collection's documents have paths, and so folders, which the cloud's do not.
 _LOCAL_PARAMS.update({tool: {**_LOCAL_PARAMS.get(tool, {}), "collection": {
@@ -2091,16 +2104,7 @@ _LOCAL_REWRITES: dict[str, tuple[tuple[str, str], ...]] = {
         "for a folder path, returns that subtree only.",
         "for a folder path, returns that subtree only. With `collection`, the tree is of "
         "the folders inside that collection: pass one's `path` with the `collection`."),),
-    "get_outline": ((_CLOUD_NAMED_BY, _NAMED_BY), (
-        "The outline is text: one heading per line, indented one tab per level, with "
-        "its first page as `(p.N)` (a section ends where the next heading at its level "
-        "or above begins); an outline without levels instead takes one line per page, "
-        "`p.N` and that page's headings separated by `|`. Use the `part` parameter to "
-        "iterate large outlines until `pagination.has_more` is false; a later part "
-        "begins with the headings that contain its first one.",
-        "`outline` has each section in order, with its `level` (from 1), `title`, "
-        "`pages` and, when it has one, `summary`; one too long for a response is cut, "
-        "and `next_steps` says what was left out."),),
+    "get_outline": ((_CLOUD_NAMED_BY, _NAMED_BY),),
     "remove_document": ((
         " A document still processing (e.g. just uploaded) cannot be deleted until "
         "processing finishes.", ""),),

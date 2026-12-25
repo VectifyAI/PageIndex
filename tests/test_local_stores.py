@@ -650,7 +650,7 @@ def test_the_tools_in_a_collection(client, submit):
     # By the `doc_name` the cloud's tools name it by, too.
     assert _run(client, "get_document", collection="年报 2024",
                 doc_name="harvest.pdf")["path"] == "harvest.pdf"
-    assert "Pears" in str(_run(client, "get_outline", **here)["outline"])
+    assert "Pears" in _run(client, "get_outline", **here)["structure"]
     read = _run(client, "read_pages", mode="text", pages="1", **here)
     assert "apples" in read["content"][0]["text"]
     assert _run(client, "search_pages", questions=["apples"], **here)["results"][0]["pages"]
@@ -1158,8 +1158,8 @@ def test_a_document_is_named_by_its_file_name_when_no_other_has_it(client, submi
 def test_get_document_and_its_outline(client, submit):
     submit()
     assert _run(client, "get_document", path="report.pdf")["outline_status"] == "ready"
-    outline = _run(client, "get_outline", path="report.pdf")["outline"]
-    assert "Fruit" in str(outline) and "Pears" in str(outline)
+    outline = _run(client, "get_outline", path="report.pdf")["structure"]
+    assert "Fruit" in outline and "Pears" in outline
 
 
 # ── pictures ──
