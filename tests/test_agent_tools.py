@@ -120,8 +120,11 @@ def test_local_schema_structure_matches_contract():
         assert set(contract["schema"].get("required", [])) <= set(
             local.get("required", [])) <= set(local["properties"]), name
         # A parameter of the contract that is described otherwise here is compared too.
-        own = set(_LOCAL_PARAMS.get(name, ())) - set(contract["schema"]["properties"])
-        assert stripped(local, drop=own) == stripped(contract["schema"], drop=hidden), name
+        # One that leaves out a bound of the contract's is its own.
+        own = {param for param, spec in _LOCAL_PARAMS.get(name, {}).items()
+               if param not in contract["schema"]["properties"] or None in spec.values()}
+        assert stripped(local, drop=own) == stripped(
+            contract["schema"], drop={*hidden, *own}), name
 
 
 def test_local_guidance_references_only_local_tools(client):

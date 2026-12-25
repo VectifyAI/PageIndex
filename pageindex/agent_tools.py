@@ -28,6 +28,7 @@ import html
 import inspect
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -98,6 +99,11 @@ _LOCAL_PARAMS: dict[str, dict[str, Any]] = {
             'What to sort by in place of newest first: "name", "created_at", '
             '"page_count" or a metadata field, with "-" before it from the highest: '
             '"-year". Documents without the field come last.')},
+    },
+    "get_folder_structure": {
+        "depth": {"default": None, "maximum": None, "description": (
+            "How many levels of folders to show: 1 for those directly in the folder. "
+            "Left out, all of them.")},
     },
 }
 _LOCAL_PARAMS["search_documents"] = {"filter": _LOCAL_PARAMS["list_documents"]["filter"]}
@@ -873,7 +879,7 @@ def _list_documents(client, path: str = "", folder_id: str = "root",
     if not recursive and not offset:  # the cloud gives them with every page
         here = (scope.get("path", "") if collection is not None
                 else "" if scope["folder_id"] == "root" else scope["folder_id"])
-        folders = [{"path": row["id"], "documents": row["file_count"]}
+        folders = [{"path": row["id"], "document_count": row["file_count"]}
                    for row in (_folders(client) if collection is None else _folders(
                        client, _all_documents(client, collection_id=scope["collection_id"])))
                    if (row["parent_folder_id"] or "") == here]
@@ -975,12 +981,16 @@ def _list_collections(client) -> tuple[dict, bool]:
                     'search_documents(questions=[…], collection="<name>")']})
 
 
-def _get_folder_structure(client, path: str = "",
+def _get_folder_structure(client, path: str = "", depth: Optional[int] = None,
                           collection: Optional[str] = None) -> tuple[dict, bool]:
     """The library's folders, or those the paths of a collection's documents name: the
-    folder as its `path` ("" for the top) and `documents`, its count at any depth, with
-    its `folders` nested the same way. A folder is `truncated` when not all of its
-    folders are shown."""
+    folder as its `path` ("" for the top) and `document_count`, its count at any depth,
+    with its `folders` nested the same way, ``depth`` levels of them or all. A folder is
+    `truncated` when not all of its folders are shown."""
+    try:
+        levels = math.inf if depth is None else max(int(depth), 1)
+    except (TypeError, ValueError):
+        levels = math.inf
     scope: dict[str, Any] = {}
     if collection is None:
         folder, error = _resolve_folder(client, path)
@@ -997,31 +1007,31 @@ def _get_folder_structure(client, path: str = "",
     shown: list[dict] = []
     truncated = False
 
-    def node(path: str, documents: int) -> dict:
+    def node(path: str, documents: int, levels: float) -> dict:
         nonlocal truncated
-        out: dict[str, Any] = {"path": path, "documents": documents}
+        out: dict[str, Any] = {"path": path, "document_count": documents}
         folders = []
         for row in children.get(path, []):
-            if len(shown) == _MAX_STRUCTURE_FOLDERS:
+            if not levels or len(shown) == _MAX_STRUCTURE_FOLDERS:
                 out["truncated"] = truncated = True
                 break
             shown.append(row)
-            folders.append(node(row["id"], row["file_count"]))
+            folders.append(node(row["id"], row["file_count"], levels - 1))
         if folders:
             out["folders"] = folders
         return out
 
     files = client.list_documents(limit=1, **(scope or {
         "folder_id": folder or "root", "recursive": True}))["total"]
-    tree = node(folder, files)
+    tree = node(folder, files, levels)
     # What a call that looks into one of these folders takes.
     place = ("" if collection is None else f'collection="{collection}", ') + "path=…"
     options = [f"List a folder's documents with list_documents({place}), or search them "
                f"with search_documents(questions=…, {place})"]
     if truncated:
         options.append(
-            f"A folder marked `truncated` has more folders than the "
-            f"{_MAX_STRUCTURE_FOLDERS} one answer shows: see them with "
+            "A folder marked `truncated` has folders not shown here, below `depth` or "
+            f"past the {_MAX_STRUCTURE_FOLDERS} one answer shows: see them with "
             f"get_folder_structure({place}) on that folder.")
     if not folder and collection is None:
         # Unsaid, the tree's counts are taken for the whole library's.
@@ -2013,8 +2023,7 @@ _DOCUMENT_TOOLS = ("get_document", "get_outline", "search_pages", "read_pages",
 _LOCAL_HIDDEN_PARAMS: dict[str, tuple[str, ...]] = {
     "list_documents": ("folder_id", "sort"),
     "search_documents": ("query", "limit", "folder_id"),
-    # depth, include_counts: of the cloud's tree. The local one is whole, with counts.
-    "get_folder_structure": ("folder_id", "depth", "include_counts"),
+    "get_folder_structure": ("folder_id", "include_counts"),
     # doc_name(s): the cloud names a collection's document by it, having no path for one.
     "remove_document": ("folder_id", "doc_names"),
     **{tool: ("folder_id", "doc_name") for tool in _DOCUMENT_TOOLS},
@@ -2102,6 +2111,9 @@ _LOCAL_REWRITES: dict[str, tuple[tuple[str, str], ...]] = {
         "documents with the document tools by `collection` and the document's `path`.")),
     "get_document": ((_CLOUD_NAMED_BY, _NAMED_BY),),
     "get_folder_structure": ((
+        "each folder with its `path`.",
+        "each folder with its `path` and `document_count`, which counts the documents of "
+        "the folders under it too."), (
         "for a folder path, returns that subtree only.",
         "for a folder path, returns that subtree only. With `collection`, the tree is of "
         "the folders inside that collection: pass one's `path` with the `collection`."),),
@@ -2171,8 +2183,11 @@ def _local_description(name: str, page_search: bool = False) -> str:
 def _local_schema(name: str, page_search: bool = False) -> dict[str, Any]:
     schema = copy.deepcopy(_contract(name)["schema"])
     for param, spec in copy.deepcopy(_LOCAL_PARAMS.get(name, {})).items():
-        # Over the cloud's, when it has the parameter: only what is said here changes.
-        schema["properties"][param] = {**schema["properties"].get(param, {}), **spec}
+        # Over the cloud's, when it has the parameter: only what is said here changes,
+        # and what is None here is left out.
+        spec = {**schema["properties"].get(param, {}), **spec}
+        schema["properties"][param] = {
+            key: value for key, value in spec.items() if value is not None}
     for param in _LOCAL_HIDDEN_PARAMS.get(name, ()):
         schema["properties"].pop(param, None)
     for (tool_name, param), rewrites in (*_LOCAL_PARAM_REWRITES.items(), *(
