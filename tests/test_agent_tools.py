@@ -200,7 +200,7 @@ def test_list_documents_scopes_that_are_not_here_are_refused(client, store_path)
     bad_sort, is_error = run(client, "list_documents", sort="relevance")
     assert is_error and bad_sort["errorCode"] == "INVALID_INPUT"
     listed, is_error = run(client, "list_documents", path="")
-    assert not is_error and listed["documents"][0]["pages"] == 2
+    assert not is_error and listed["documents"][0]["page_count"] == 2
 
 
 def test_expand_pages_enforces_contract_pattern():
@@ -229,7 +229,7 @@ def test_get_document(client, store_path):
     assert not is_error
     assert payload["name"] == "report.pdf"
     assert payload["status"] == "completed"
-    assert payload["pages"] == 2
+    assert payload["page_count"] == 2
     assert payload["folder_id"] is None
     assert payload["created_at"].endswith("Z")
     assert payload["metadata"] == {"team": "research"}
@@ -262,7 +262,7 @@ def test_outline_is_the_cloud_outline_text(client, store_path):
     seed_doc(store_path, "pi-a", "report.pdf")
     payload, is_error = run(client, "get_outline", path="report.pdf")
     assert not is_error
-    assert (payload["path"], payload["pages"]) == ("report.pdf", 2)
+    assert (payload["path"], payload["page_count"]) == ("report.pdf", 2)
     assert "pagination" not in payload and "total_parts" not in payload
     assert payload["structure"] == (
         "Doc  (p.1) — root summary\n"
@@ -2603,15 +2603,15 @@ def test_live_cloud_envelope_field_parity(tmp_path):
 
     for name in cloud:
         assert cloud[name].get("success") is True, name
-        # `total` is a local addition, and `pages` the local name of `page_count`.
-        missing = set(local[name]) - set(cloud[name]) - {"total", "pages"}
+        # `total` is a local addition.
+        missing = set(local[name]) - set(cloud[name]) - {"total"}
         assert not missing, (name, missing)
         assert (set(local[name]["next_steps"])
                 <= set(cloud[name]["next_steps"]) | {"auto_retry"}), name
 
     local_doc = local["browse_documents"]["documents"][0]
     cloud_doc = cloud_browse["documents"][0]
-    assert set(local_doc) - set(cloud_doc) <= {"metadata", "pages", "preview"}
+    assert set(local_doc) - set(cloud_doc) <= {"metadata", "page_count", "preview"}
     assert (set(local["get_page_content"]["content"][0])
             <= set(cloud["get_page_content"]["content"][0]))
 
