@@ -732,11 +732,11 @@ def _in_folder(folder_id: str | None, folder: str, recursive: bool) -> bool:
     return (folder_id or "") == folder
 
 
-def _fields(documents: list[dict]) -> dict[str, dict]:
+def _fields(documents: list[dict], count: str = "documents") -> dict[str, dict]:
     """The metadata fields of documents, each with its type, how many documents have it
-    and its values: a number's least and greatest, a string's 20 commonest, by the
-    documents that have them. In a collection a field has one type; elsewhere this is
-    the commonest, and may be a list."""
+    (as ``count``) and its values: a number's least and greatest, a string's 20
+    commonest, by the documents that have them. In a collection a field has one type;
+    elsewhere this is the commonest, and may be a list."""
     values: dict[str, dict[tuple, list]] = {}
     for meta in documents:
         for key, value in (meta.get("metadata") or {}).items():
@@ -750,14 +750,14 @@ def _fields(documents: list[dict]) -> dict[str, dict]:
         (listed, kind), sets = max(kinds.items(), key=lambda item: len(item[1]))
         fields[key] = field = {
             **({"type": "array", "items": {"type": kind}} if listed else {"type": kind}),
-            "documents": len(sets)}
+            count: len(sets)}
         found = [item for items in sets for item in items]
         if kind == "number":
             field.update(min=min(found), max=max(found))
         elif kind == "string":
             commonest = sorted(Counter(found).items(), key=lambda kv: (-kv[1], kv[0]))
-            field["values"] = [{"value": value, "documents": count}
-                               for value, count in commonest[:20]]
+            field["values"] = [{"value": value, count: having}
+                               for value, having in commonest[:20]]
     return fields
 
 

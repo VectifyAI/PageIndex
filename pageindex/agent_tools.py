@@ -465,7 +465,7 @@ def _reference(path: str, collection: Optional[str]) -> dict[str, str]:
 
 def _collections(client) -> list[dict[str, Any]]:
     return sorted(({"name": row["name"], "description": row["description"],
-                    "file_count": row["document_count"]}
+                    "document_count": row["document_count"]}
                    for row in client.list_collections()["collections"]),
                   key=lambda row: row["name"].casefold())
 
@@ -982,7 +982,8 @@ def _get_folder_structure(client, path: str = "", depth: int = 10,
                 "folder size limit). Use get_folder_structure(path=...) on a deeper "
                 "folder to explore further.")
     if not folder:  # unsaid, the tree's counts are taken for the whole library's
-        filled = [row["file_count"] for row in _collections(client) if row["file_count"]]
+        filled = [row["document_count"] for row in _collections(client)
+                  if row["document_count"]]
         if filled:
             options.append(
                 f"The library holds {files + sum(filled)} document(s): {files} in this "
@@ -999,7 +1000,7 @@ def _get_metadata_schema(client, collection: Optional[str] = None,
     if error is not None:
         return error
     documents = _scope_documents(_all_documents(client, **scope), _allowed_ids)
-    fields = _fields(documents)
+    fields = _fields(documents, count="document_count")
     for field in fields.values():
         if "values" in field:
             values = field["values"]
@@ -1015,7 +1016,7 @@ def _get_metadata_schema(client, collection: Optional[str] = None,
                "names with list_documents()"]
     return _success({
         **({"collection": collection} if collection is not None else {}),
-        "documents": len(documents), "fields": fields,
+        "document_count": len(documents), "fields": fields,
     }, {"summary": f"{len(fields)} metadata field(s) in {len(documents)} document(s)",
         "options": options})
 
@@ -2459,7 +2460,7 @@ def library_block(client) -> str:
     section("Its folders, each with how many documents are in it and under it:",
             [f"- {row['id']} ({row['file_count']})" for row in folders])
     section("Its collections, each with how many documents it has:",
-            [f"- {row['name']} ({row['file_count']})"
+            [f"- {row['name']} ({row['document_count']})"
              + (f": {row['description']}" if row["description"] else "")
              for row in _collections(client)])
     rows = []
