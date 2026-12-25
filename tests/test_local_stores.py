@@ -389,15 +389,15 @@ def test_the_tools_pick_documents_by_metadata(client, submit):
     submit("e.pdf", collection_id=papers, metadata={"topic": "rice"})
 
     schema = _run(client, "get_metadata_schema")
-    assert schema["documents"] == 5
-    assert schema["fields"]["topic"]["values"] == [{"value": "rice", "documents": 1}]
+    assert schema["document_count"] == 5
+    assert schema["fields"]["topic"]["values"] == [{"value": "rice", "document_count": 1}]
     assert schema["fields"]["tags"] == {
-        "type": "array", "items": {"type": "string"}, "documents": 1,
-        "values": [{"value": "x", "documents": 1}, {"value": "y", "documents": 1}]}
-    assert schema["fields"]["year"] == {"type": "number", "documents": 2,
+        "type": "array", "items": {"type": "string"}, "document_count": 1,
+        "values": [{"value": "x", "document_count": 1}, {"value": "y", "document_count": 1}]}
+    assert schema["fields"]["year"] == {"type": "number", "document_count": 2,
                                         "min": 2019, "max": 2024}
-    assert schema["fields"]["company"]["values"][0] == {"value": "3M", "documents": 2}
-    assert schema["fields"]["note"] == {"type": "string", "documents": 1, "values": [],
+    assert schema["fields"]["company"]["values"][0] == {"value": "3M", "document_count": 2}
+    assert schema["fields"]["note"] == {"type": "string", "document_count": 1, "values": [],
                                         "examples": ["n" * 100 + "…"]}
     assert list(_run(client, "get_metadata_schema", collection="papers")["fields"]) == ["topic"]
 
@@ -483,8 +483,8 @@ def test_the_tools_in_a_collection(client, submit):
     submit("harvest.pdf", collection_id=filings, metadata={"year": 2024})
     submit("other.pdf", collection_id=papers)
     assert _run(client, "list_collections")["collections"] == [
-        {"name": "Papers", "description": None, "file_count": 1},
-        {"name": "年报 2024", "description": "Annual reports", "file_count": 1}]
+        {"name": "Papers", "description": None, "document_count": 1},
+        {"name": "年报 2024", "description": "Annual reports", "document_count": 1}]
 
     # The library's own level shows them beside its folders, with their documents
     # when it lists every one; a folder has none.
@@ -845,26 +845,27 @@ def test_a_list_that_is_cut_says_how_many_are_left_out(client, submit):
     def search(name, **arguments):
         answer = _run(client, name, **arguments)
         result, = answer["results"]
-        assert ("`not_listed` counts" in str(answer["next_steps"])) is ("not_listed" in result)
+        assert ("`not_listed_count` counts" in str(answer["next_steps"])) is (
+            "not_listed_count" in result)
         return result
     documents = search("search_documents", questions=["apples"])
     assert len(documents["documents"] + documents["more_documents"]) == 10
-    assert documents["not_listed"] == 2
-    assert search("search_documents", questions=["apples"], top_k=3)["not_listed"] == 9
-    assert "not_listed" not in search("search_documents", questions=["apples"], top_k=12)
+    assert documents["not_listed_count"] == 2
+    assert search("search_documents", questions=["apples"], top_k=3)["not_listed_count"] == 9
+    assert "not_listed_count" not in search("search_documents", questions=["apples"], top_k=12)
     pages = search("search_pages", path="long.pdf", questions=["pears"])
-    assert len(pages["pages"] + pages["more_pages"]) == 10 and pages["not_listed"] == 2
-    assert "not_listed" not in search("search_pages", path="long.pdf", questions=["pears"],
+    assert len(pages["pages"] + pages["more_pages"]) == 10 and pages["not_listed_count"] == 2
+    assert "not_listed_count" not in search("search_pages", path="long.pdf", questions=["pears"],
                                       start_page=3)
 
     schema = _run(client, "get_metadata_schema")
-    assert "not_listed" not in schema["fields"]["company"]
+    assert "not_listed_count" not in schema["fields"]["company"]
     for number in range(12, 23):
         submit(f"{number}.pdf", metadata={"company": f"Company {number}"})
     schema = _run(client, "get_metadata_schema")
     assert len(schema["fields"]["company"]["values"]) == 20
-    assert schema["fields"]["company"]["not_listed"] == 3
-    assert "`not_listed` counts" in str(schema["next_steps"])
+    assert schema["fields"]["company"]["not_listed_count"] == 3
+    assert "`not_listed_count` counts" in str(schema["next_steps"])
 
 
 @pytest.mark.parametrize("questions, pages, named", [
