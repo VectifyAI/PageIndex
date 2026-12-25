@@ -82,8 +82,8 @@ def test_a_key_that_no_request_can_send_is_refused_unquoted(arguments):
 
 
 def test_cloud_rejects_local_args():
-    with pytest.raises(PageIndexAPIError, match="model, storage_path"):
-        PageIndexClient(api_key="k", model="m", storage_path="/tmp/x")
+    with pytest.raises(PageIndexAPIError, match="model, summary_model"):
+        PageIndexClient(api_key="k", model="m", summary_model="s")
 
 
 def test_local_client_does_not_touch_disk(tmp_path):
@@ -369,15 +369,85 @@ def test_storage_refuses_what_disagrees_with_it(monkeypatch):
         PageIndexLocalClient(storage="cloud")
 
 
-def test_a_key_beside_local_storage_is_only_for_searching(tmp_path, monkeypatch):
+def _search_key(client):
+    """The key a local client's Page Search has; None is Keyword Search."""
+    api = client._api._search_api
+    return api and api.api_key
+
+
+@pytest.mark.parametrize("local", [
+    {"storage": "local"}, {"storage": "./x"}, {"storage": "./x", "index": "i"},
+    {"storage_path": "./x"}, {"storage_path": "./x", "index_model": "i"},
+    {"mode": "local"}, {"mode": " Local ", "index_model": "i"}, {"index": "local"},
+    {"index": {"mode": "local"}}, {"index": {"storage_path": "./x", "model": "i"}}])
+def test_a_key_beside_any_word_of_local_is_only_for_page_search(local):
+    client = PageIndexClient("k", **local)
+    assert _search_key(client) == "k" and not hasattr(client, "api_key")
+    without = PageIndexClient(**local)
+    assert _search_key(without) is None
+    assert (client.storage_path, client.index_model) == (
+        without.storage_path, without.index_model)
+
+
+def test_which_search_a_local_library_gets(monkeypatch):
     from pageindex import PageIndexLocalClient
+    monkeypatch.setenv("PAGEINDEX_SEARCH_API_KEY", "pis-env")  # only for the cloud
+    for new in (PageIndexClient, PageIndexLocalClient):
+        monkeypatch.setenv("PAGEINDEX_API_KEY", "")
+        assert _search_key(new()) is _search_key(new(search="keyword")) is None
+        with pytest.raises(PageIndexAPIError, match=(
+                '^search="page" needs a PageIndex API key: pass api_key=..., or set')):
+            new(search="page")
+        monkeypatch.setenv("PAGEINDEX_API_KEY", " pi-env\n")
+        assert _search_key(new()) == _search_key(new(search="page")) == "pi-env"
+        given = {"api_key": "pi-given", "storage": "local"}
+        assert _search_key(new(**given)) == "pi-given"
+        assert _search_key(new(search="keyword")) is None
+        assert _search_key(new(**given, search="keyword")) is None
+        with pytest.raises(PageIndexAPIError, match='"keyword" or "page", got "bm25"'):
+            new(search="bm25")
+
+
+def test_base_url_goes_with_a_key_from_the_environment(monkeypatch):
+    with pytest.raises(PageIndexAPIError, match="no key for it"):
+        PageIndexClient(base_url="https://api.example")
     monkeypatch.setenv("PAGEINDEX_API_KEY", "pi-env")
-    for client in (PageIndexClient("k", storage=tmp_path, index="i"),
-                   PageIndexLocalClient(api_key="k", storage=tmp_path, index="i")):
-        assert client._api.by_meaning and client.storage_path == tmp_path
-        assert client.index_model == "i" and not hasattr(client, "api_key")
-    # The environment's key sends nothing.
-    assert not PageIndexClient(storage=tmp_path)._api.by_meaning
+    client = PageIndexClient(base_url="https://api.example/")
+    assert client._api._search_api.BASE_URL == "https://api.example"
+
+
+def test_cloud_documents_have_page_search_only():
+    cloud = PageIndexClient(api_key="k", search="page")
+    assert cloud.api_key == "k" and cloud._searching_with("page") is cloud
+    for refused in (lambda: PageIndexClient(api_key="k", search="keyword"),
+                    lambda: cloud.chat("q", search="keyword")):
+        with pytest.raises(PageIndexAPIError, match="Keyword Search is for a local library"):
+            refused()
+
+
+@pytest.mark.parametrize("lane, how", [
+    ("run_chat_completions", {}), ("run_chat_stream", {"stream": True}),
+    ("run_chat_completions", {"protocol": "chat_completions"}),
+    ("run_responses", {"protocol": "responses"}),
+    ("run_messages", {"protocol": "messages"})])
+def test_chat_changes_the_search_for_one_call(lane, how, monkeypatch):
+    seen = []
+
+    def run(client, *args, **kwargs):
+        seen.append(client)
+        return {"choices": [{"message": {"content": "answer"}}]}
+    monkeypatch.setattr(f"pageindex.local_chat.{lane}", run)
+    client = PageIndexClient("k", storage="local", chat_model="anthropic/m")
+    keyword = PageIndexClient("k", storage="local", chat_model="anthropic/m",
+                              search="keyword")
+    for asked in (client, keyword):
+        before = _search_key(asked)
+        for search, key in (("keyword", None), ("page", "k"), (None, before)):
+            asked.chat("q", search=search, **how)
+            assert _search_key(seen[-1]) == key and _search_key(asked) == before
+            assert seen[-1]._api._store is asked._api._store
+    with pytest.raises(PageIndexAPIError, match='needs a PageIndex API key'):
+        PageIndexClient().chat("q", search="page", **how)
 
 
 def test_storage_cloud_without_a_key_names_a_way_out(monkeypatch):
@@ -529,6 +599,29 @@ def test_env_key_found_from_cwd(tmp_path):
                          capture_output=True, text=True)
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "ok"
+
+
+def test_a_local_library_reads_the_key_from_dotenv(tmp_path):
+    """The client and `pageindex mcp` alike."""
+    (tmp_path / ".env").write_text("PAGEINDEX_API_KEY=pi-dotenv-cwd\n")
+    (tmp_path / "store").mkdir()
+    (tmp_path / "app.py").write_text(
+        "import sys\n"
+        "from types import SimpleNamespace\n"
+        "from pageindex import cli, library_mcp, local_store\n"
+        "if sys.argv[1] == 'client':\n"
+        "    from pageindex import PageIndexClient\n"
+        "    print(PageIndexClient()._api._search_api.api_key)\n"
+        "else:\n"
+        "    local_store.open_store = lambda _: SimpleNamespace(exists=lambda: True)\n"
+        "    library_mcp.serve = lambda store, manage, key: print(key)\n"
+        "    cli.main(['mcp'])\n")
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).parent.parent)}
+    env.pop("PAGEINDEX_API_KEY", None)
+    for how in ("client", "mcp"):
+        out = subprocess.run([sys.executable, "app.py", how], cwd=tmp_path, env=env,
+                             capture_output=True, text=True)
+        assert out.stdout.strip() == "pi-dotenv-cwd", out.stderr
 
 
 def test_env_not_loaded_from_install_dir(tmp_path, tmp_path_factory):
@@ -5811,8 +5904,6 @@ def test_mode_declaration_top_level(monkeypatch):
     monkeypatch.delenv("PAGEINDEX_API_KEY")
     with pytest.raises(PageIndexAPIError, match="PAGEINDEX_API_KEY"):
         PageIndexClient(mode="cloud")
-    with pytest.raises(PageIndexAPIError, match="conflicts with api_key"):
-        PageIndexClient(api_key="k", mode="local")
     with pytest.raises(PageIndexAPIError, match='"cloud" or "local"'):
         PageIndexClient(mode="banana")
 
