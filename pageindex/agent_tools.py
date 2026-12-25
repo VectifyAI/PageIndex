@@ -1155,7 +1155,7 @@ def _search_documents(client, questions: list[str], top_k: Optional[int] = None,
                     for doc_id, pages in found.items()}
             least = _LEAST_SHARE * max(best.values(), default=0)
             alike = [doc_id for doc_id in ranked if best[doc_id] >= least]
-            left_out |= len(alike) < min(len(ranked), wanted + _SEARCH_RESULTS)
+            left_out |= len(alike) < len(ranked)
             ranked = alike
         rows = [listed(doc_id, found[doc_id], place < wanted)
                 for place, doc_id in enumerate(ranked[:wanted + _SEARCH_RESULTS])]

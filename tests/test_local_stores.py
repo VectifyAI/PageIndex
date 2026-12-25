@@ -999,6 +999,20 @@ def test_a_name_in_capitals_is_no_common_word(client, submit):
     assert [_paths(result) for result in found["results"]] == [["WHO.pdf"], ["WHO.pdf"], []]
 
 
+def test_a_full_list_still_says_weaker_matches_are_left_out(client, submit):
+    for number in range(10):
+        submit(f"{number}.pdf", ["The force majeure clause of this contract.", CHART])
+
+    def says_so():
+        answer = _run(client, "search_documents", questions=["force majeure clause"])
+        found, = answer["results"]
+        assert len(found["documents"] + found["more_documents"]) == 10
+        return "match far less are left out" in str(answer["next_steps"])
+    assert not says_so()
+    submit("weak.pdf", ["A clause about parking.", CHART])
+    assert says_so()
+
+
 def test_a_list_that_is_cut_says_how_many_are_left_out(client, submit):
     submit("long.pdf", [CHART] * 12)
     for number in range(12):
