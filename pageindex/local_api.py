@@ -136,14 +136,17 @@ class LocalAPI:
             raise PageIndexAPIError(
                 "Failed to submit document: collection_id cannot be combined with "
                 "folder_id.", status_code=400)
+        into_folder = False
         if path is not None:
             if collection_id is None:
                 raise PageIndexAPIError(
                     "Failed to submit document: path is where a document goes in a "
                     "collection: pass collection_id too. In the library's folders it "
                     "goes by folder_id.", status_code=400)
+            # Ending in a separator, it is a folder, for the file under its own name.
+            into_folder = str(path).replace("\\", "/").rstrip().endswith("/")
             path = _collection_path(path, "Failed to submit document")
-            if not path:
+            if not path and not into_folder:
                 raise PageIndexAPIError(
                     "Failed to submit document: a path needs a name.", status_code=400)
         for name, value in (("outline_structure", outline_structure), ("tier", tier)):
@@ -175,6 +178,8 @@ class LocalAPI:
             raise PageIndexAPIError(
                 "Failed to submit document: only PDF files are supported in local mode."
             )
+        if into_folder:
+            path = _collection_path(f"{path}/{doc_name}", "Failed to submit document")
 
         try:
             page_texts = self._extract_page_texts(file_path)

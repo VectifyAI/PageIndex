@@ -288,13 +288,13 @@ def test_a_document_has_a_path_in_its_collection(client, submit):
 
     # Its file name unless a path is given, which is kept in one form however written.
     plain = add("plain", "plain.pdf")
-    q3 = add("q3", path=" \\2024//Q3/ report.pdf/")
+    q3 = add("q3", path=" \\2024//Q3/ report.pdf")
     assert client.get_document(q3)["name"] == "report.pdf"
     assert client.get_document(q3)["folderId"] is None
     assert client.get_document_path(q3) == "2024/Q3/report.pdf"
     assert client.get_document_path(plain) == "plain.pdf"
     assert client.get_tree(q3)["result"] and client.page_image(q3, 1)
-    for path in ("2024/../x.pdf", "./x.pdf", "a\tb.pdf", "/", ""):
+    for path in ("2024/../x.pdf", "./x.pdf", "a\tb.pdf", "../", " ", ""):
         refused(400, "path", path=path)
 
     # The same file is the document it is already: at its path, or, without one,
@@ -332,6 +332,23 @@ def test_a_document_has_a_path_in_its_collection(client, submit):
     assert client.get_document_path(add("new", path="2024-old")) == "2024-old"
     assert client.delete_collection(filings)["deleted_documents"] == 6
     assert client.list_documents()["total"] == 1
+
+
+def test_a_path_that_ends_in_a_separator_is_a_folder_the_file_goes_in(client, submit):
+    filings = client.create_collection("Filings")["collection"]["id"]
+
+    def placed(name, path):
+        doc_id = submit(name, pages=(name, CHART), collection_id=filings, path=path)
+        assert client.get_document(doc_id)["name"] == name
+        return client.get_document_path(doc_id)
+
+    assert placed("report.pdf", "2025/Q1/") == "2025/Q1/report.pdf"
+    assert placed("other.pdf", " \\2025//Q1\\ ") == "2025/Q1/other.pdf"
+    assert placed("top.pdf", "/") == "top.pdf"
+    # Its path is then as one written out: another file is not put over it.
+    with pytest.raises(PageIndexAPIError, match="already another file") as raised:
+        submit("report.pdf", pages=("another", CHART), collection_id=filings, path="2025/Q1/")
+    assert raised.value.status_code == 409
 
 
 def test_a_path_in_a_collection_is_local_only(tmp_path):

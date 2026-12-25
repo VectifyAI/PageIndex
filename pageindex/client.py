@@ -1051,7 +1051,9 @@ class PageIndexClient:
                 documents' paths name, and no others. Without it, the document
                 goes at its file name. A path is kept in one form however it
                 is written: ``/`` between its parts, none empty, and ``.``
-                and ``..`` refused. Submitting a file that is there already,
+                and ``..`` refused. One that ends in ``/`` is a folder, which
+                the document goes in under its file's name:
+                ``"2024/Q3/"``. Submitting a file that is there already,
                 at this path or, without a path, anywhere in the collection,
                 returns the document it is, with ``metadata``, when given, in
                 place of its own; the same file at another path is another
