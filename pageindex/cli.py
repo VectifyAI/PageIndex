@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 
 from ._version import sdk_version
@@ -24,15 +23,15 @@ def _add(arguments) -> int:
 
 
 def _mcp(arguments) -> int:
+    from .client import _env_search_key
     from .library_mcp import serve
     from .local_store import open_store
     from .pagedb_store import open_library
-    api_key = None
-    if arguments.search_by_meaning:
-        api_key = os.environ.get("PAGEINDEX_API_KEY", "").strip()
-        if not api_key:
-            raise PageIndexAPIError("--search-by-meaning needs a PageIndex API key in the "
-                                    "PAGEINDEX_API_KEY environment variable.")
+    api_key = None if arguments.search == "keyword" else _env_search_key()
+    if arguments.search == "page" and api_key is None:
+        raise PageIndexAPIError(
+            "--search page needs a PageIndex API key: set PAGEINDEX_API_KEY. Get one at "
+            "https://developer.pageindex.ai/api-keys.")
     if arguments.library is not None:
         if arguments.manage:
             raise PageIndexAPIError("--manage is for --storage-path: the documents of a "
@@ -67,17 +66,20 @@ def main(argv: "list[str] | None" = None) -> int:
     mcp = commands.add_parser(
         "mcp", help="serve local documents to an MCP client over stdio",
         description="An MCP server over stdio with tools that read the documents kept "
-                    "on this machine. Only --search-by-meaning needs an API key.")
+                    "on this machine. Only Page Search needs an API key.")
     where = mcp.add_mutually_exclusive_group()
     where.add_argument("--storage-path", default=".pageindex", metavar="DIR",
                        help="the storage_path documents were submitted with "
                             "(default: %(default)s)")
     where.add_argument("--library", metavar="DIR",
                        help="the folder of a PageDB collection that another program keeps")
-    mcp.add_argument("--search-by-meaning", action="store_true",
-                     help="search with the PageIndex API, by the key in PAGEINDEX_API_KEY: "
-                          "each search sends it the pages it looks at, or each document's "
-                          "name, metadata and first pages, and is priced as a cloud search")
+    mcp.add_argument("--search", choices=("keyword", "page"),
+                     help="keyword: Keyword Search, on this machine and free. page: Page "
+                          "Search, with the PageIndex API: each search sends it the pages "
+                          "it looks at, or each document's name, metadata and first pages, "
+                          "and is priced as a cloud search (default: page when "
+                          "PAGEINDEX_API_KEY is set, in the environment or .env, else "
+                          "keyword)")
     mcp.add_argument("--manage", action="store_true",
                      help="also let the MCP client delete documents")
     mcp.set_defaults(run=_mcp)

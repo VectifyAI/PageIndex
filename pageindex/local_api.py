@@ -30,7 +30,7 @@ _SURROGATES = re.compile("[\ud800-\udfff]")
 # The most page_image() and zoom_in() draw a page, or a part of one, at.
 _LARGE = {"dpi": 600, "max_side": 1568}
 
-# What a search by meaning judges: a page's text up to here, and a document by its
+# What Page Search judges: a page's text up to here, and a document by its
 # first pages'.
 _JUDGED_PAGE_CHARACTERS = 20_000
 _JUDGED_DOCUMENT_CHARACTERS = 8_000
@@ -50,17 +50,18 @@ def _now_iso() -> str:
 
 
 def search_api(api_key: str | None, base_url: str):
-    """The API that searches by meaning, given the key for it."""
+    """The API that Page Search asks, given the key for it."""
     if api_key is None:
         return None
-    from .cloud_api import CloudAPI, clean_key
-    return CloudAPI(SimpleNamespace(api_key=clean_key(api_key), BASE_URL=base_url))
+    from .cloud_api import CloudAPI
+    return CloudAPI(SimpleNamespace(api_key=api_key, BASE_URL=base_url))
 
 
 class LocalAPI:
     """Backs PageIndexClient's local mode. One instance per client. A folder's id is
     its path, and the documents are in ``store``, by default the one that
-    ``storage_path`` has. ``search_api``, a CloudAPI, is what searches by meaning."""
+    ``storage_path`` has. ``search_api``, a CloudAPI, is for Page Search; without one
+    it is Keyword Search."""
 
     def __init__(self, storage_path: str, model: str | None = None,
                  summary_model: str | None = None,
@@ -136,14 +137,17 @@ class LocalAPI:
             raise PageIndexAPIError(
                 "Failed to submit document: collection_id cannot be combined with "
                 "folder_id.", status_code=400)
+        into_folder = False
         if path is not None:
             if collection_id is None:
                 raise PageIndexAPIError(
                     "Failed to submit document: path is where a document goes in a "
                     "collection: pass collection_id too. In the library's folders it "
                     "goes by folder_id.", status_code=400)
+            # Ending in a separator, it is a folder, for the file under its own name.
+            into_folder = str(path).replace("\\", "/").rstrip().endswith("/")
             path = _collection_path(path, "Failed to submit document")
-            if not path:
+            if not path and not into_folder:
                 raise PageIndexAPIError(
                     "Failed to submit document: a path needs a name.", status_code=400)
         for name, value in (("outline_structure", outline_structure), ("tier", tier)):
@@ -175,6 +179,8 @@ class LocalAPI:
             raise PageIndexAPIError(
                 "Failed to submit document: only PDF files are supported in local mode."
             )
+        if into_folder:
+            path = _collection_path(f"{path}/{doc_name}", "Failed to submit document")
 
         try:
             page_texts = self._extract_page_texts(file_path)
@@ -563,15 +569,15 @@ class LocalAPI:
         return self._store.search_names(questions, doc_ids)
 
     @property
-    def by_meaning(self) -> bool:
-        """Whether a search is by meaning: it sends the API what it searches."""
+    def page_search(self) -> bool:
+        """Whether a search is Page Search, which sends the API what it searches."""
         return self._search_api is not None
 
     def judge_pages(self, doc_id: str, questions: list[str],
                     first: int, last: int) -> tuple[dict[int, list[float]], list[int]]:
         """How likely each page from ``first`` to ``last`` is to help answer each
         question, and the pages that could not be judged."""
-        from .meaning_search import scores
+        from .local_page_search import scores
         pictured = set(self.picture_pages(doc_id))
         return scores(self._search_api, "page", "page", questions, (
             {"page": page["page_index"],
@@ -585,7 +591,7 @@ class LocalAPI:
         """How likely each of these listed documents is to have what answers each
         question, by its name, metadata and first pages, and those that could not be
         judged."""
-        from .meaning_search import scores
+        from .local_page_search import scores
 
         def sent(document: dict) -> dict[str, Any]:
             pages = (self._store.get_pages(document["id"]) or [])[:_JUDGED_DOCUMENT_PAGES]
