@@ -1,4 +1,4 @@
-"""Search by meaning for a local library: the PageIndex API scores the pages or
+"""Page Search over a local library: the PageIndex API scores the pages or
 documents it is sent, 0 to 1 for each question, and keeps none of them. Which ones are
 listed is decided here, as the API does for the documents it stores."""
 from __future__ import annotations
