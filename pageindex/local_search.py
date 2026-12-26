@@ -59,9 +59,10 @@ def passages(question: str, pages: "dict[int, str]") -> "dict[int, str]":
 
 def _index(pages: "Iterable[tuple[str, int, str]]") -> sqlite3.Connection:
     db = sqlite3.connect(":memory:")
+    diacritics = 2 if sqlite3.sqlite_version_info >= (3, 27) else 1  # 2 is new in 3.27
     db.execute("CREATE VIRTUAL TABLE pages USING fts5("
                "text, doc_id UNINDEXED, page UNINDEXED, "
-               "tokenize = 'porter unicode61 remove_diacritics 2')")
+               f"tokenize = 'porter unicode61 remove_diacritics {diacritics}')")
     db.executemany("INSERT INTO pages VALUES (?, ?, ?)", (
         (re.sub(f"([{_UNSPACED}])", r" \1 ", _spelled_out(text)), doc_id, page)
         for doc_id, page, text in pages))

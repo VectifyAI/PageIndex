@@ -1,6 +1,7 @@
 """Local mode's two stores, JSON files and PageDB: what works on one works on the other."""
 import base64
 import json
+import sqlite3
 import sys
 import threading
 from io import BytesIO
@@ -95,28 +96,31 @@ def test_a_folder_named_pagedb_is_not_the_package(tmp_path, monkeypatch):
     assert not pagedb_store.installed()
 
 
-def test_a_library_from_before_pdfs_were_kept(kind, client, tmp_path):
+def test_a_library_from_before_pdfs_were_kept(kind, client, tmp_path, caplog):
     """Its documents are searched and put in folders; only their pages' pictures
     take another submission."""
     if kind == "pagedb":
         pytest.skip("such libraries are JSON")
     DocStore(str(tmp_path / "store")).save_document("pi-old", {
         "id": "pi-old", "name": "old.pdf", "description": None, "status": "completed",
-        "createdAt": "2026-08-01T10:00:00.123000", "pageNum": 1, "folderId": None,
+        "createdAt": "2026-08-01T10:00:00.123000", "pageNum": 8, "folderId": None,
         "metadata": None, "mode": "flash"}, TREE,
-        [{"page_index": 1, "markdown": "The harvest of apples"}])
+        [{"page_index": page, "markdown": "The harvest of apples"} for page in range(1, 9)])
     client.create_folder("Archive")
     client.update_document("pi-old", folder_id="Archive")
     found = _run(client, "search_documents", questions=["apple"], path="Archive")
     assert _paths(found["results"][0]) == ["Archive/old.pdf"]
-    text = _run(client, "read_pages", mode="text", path="Archive/old.pdf", pages="1")
+    text = _run(client, "read_pages", mode="text", path="Archive/old.pdf", pages="1-8")
     assert text["content"][0]["text"] == "The harvest of apples"
-    result, pictures = _pictures(client, "read_pages", path="Archive/old.pdf", pages="1")
+    result, pictures = _pictures(client, "read_pages", path="Archive/old.pdf", pages="1-8")
     assert result["content"] == text["content"] and not pictures
-    assert "Submit it again" in result["next_steps"]["options"][0]
-    assert "Submit it again" in _run(client, "zoom_in", path="Archive/old.pdf",
-                                     page_number=1, bbox=[0, 0, 1, 0.3])["error"]
-    with pytest.raises(PageIndexAPIError, match="Submit it again"):
+    assert result["returned_pages"] == "1-8" and "failed" not in caplog.text
+    # The user is to, not an agent that has remove_document().
+    way_out = "Only the user can change that, by deleting it"
+    assert way_out in result["next_steps"]["options"][0]
+    assert way_out in _run(client, "zoom_in", path="Archive/old.pdf",
+                           page_number=1, bbox=[0, 0, 1, 0.3])["error"]
+    with pytest.raises(PageIndexAPIError, match=way_out):
         client.page_image("pi-old", 1)
 
 
@@ -844,6 +848,51 @@ def test_a_name_in_capitals_is_no_common_word(client, submit):
     assert [_paths(result) for result in found["results"]] == [["WHO.pdf"], ["WHO.pdf"], []]
 
 
+def test_a_full_list_still_says_weaker_matches_are_left_out(client, submit):
+    for number in range(10):
+        submit(f"{number}.pdf", ["The force majeure clause of this contract.", CHART])
+
+    def says_so():
+        answer = _run(client, "search_documents", questions=["force majeure clause"])
+        found, = answer["results"]
+        assert len(found["documents"] + found["more_documents"]) == 10
+        return "match far less are left out" in str(answer["next_steps"])
+    assert not says_so()
+    submit("weak.pdf", ["A clause about parking.", CHART])
+    assert says_so()
+
+
+def test_a_list_that_is_cut_says_how_many_are_left_out(client, submit):
+    submit("long.pdf", [CHART] * 12)
+    for number in range(12):
+        submit(f"{number}.pdf", metadata={"company": f"Company {number}"})
+
+    def search(name, **arguments):
+        answer = _run(client, name, **arguments)
+        result, = answer["results"]
+        assert ("`not_listed_count` counts" in str(answer["next_steps"])) is (
+            "not_listed_count" in result)
+        return result
+    documents = search("search_documents", questions=["apples"])
+    assert len(documents["documents"] + documents["more_documents"]) == 10
+    assert documents["not_listed_count"] == 2
+    assert search("search_documents", questions=["apples"], top_k=3)["not_listed_count"] == 9
+    assert "not_listed_count" not in search("search_documents", questions=["apples"], top_k=12)
+    pages = search("search_pages", path="long.pdf", questions=["pears"])
+    assert len(pages["pages"] + pages["more_pages"]) == 10 and pages["not_listed_count"] == 2
+    assert "not_listed_count" not in search("search_pages", path="long.pdf", questions=["pears"],
+                                      start_page=3)
+
+    schema = _run(client, "get_metadata_schema")
+    assert "not_listed_count" not in schema["fields"]["company"]
+    for number in range(12, 23):
+        submit(f"{number}.pdf", metadata={"company": f"Company {number}"})
+    schema = _run(client, "get_metadata_schema")
+    assert len(schema["fields"]["company"]["values"]) == 20
+    assert schema["fields"]["company"]["not_listed_count"] == 3
+    assert "`not_listed_count` counts" in str(schema["next_steps"])
+
+
 @pytest.mark.parametrize("questions, pages, named", [
     (["zebra"], {}, True), (["cost", "zebra"], {}, True), (["cost"], {}, False),
     (["zebra"], {"start_page": 3}, False)])
@@ -889,6 +938,19 @@ def test_search_keeps_a_word_of_two_scripts_together(question, best):
              "ﾃﾞｰﾀｾﾝﾀｰ料金"]
     hits, = search([question], [("d", n, text) for n, text in enumerate(texts, 1)])
     assert hits[0][1] == best
+
+
+def test_search_works_on_an_sqlite_before_3_27(monkeypatch):
+    class Old(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if "remove_diacritics 2" in sql:  # as SQLite 3.26 answers
+                raise sqlite3.OperationalError("error in tokenizer constructor")
+            return super().execute(sql, *args)
+    connect = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 26, 0))
+    monkeypatch.setattr(sqlite3, "connect", lambda path: connect(path, factory=Old))
+    hits, = search(["cafe"], [("d", 1, "The café opens"), ("d", 2, "A lease")])
+    assert [page for _, page, _ in hits] == [1]
 
 
 @pytest.mark.parametrize("name, question, page", [
@@ -1020,8 +1082,14 @@ def test_reading_pictures(client, submit):
     assert "apples" in result["content"][0]["text"]
     assert [block["type"] for block in pictures] == ["text", "image"] * 2
 
+    # A plain function returns one JSON string.
     read_pages, = (tool for tool in client.agent_tools() if tool.__name__ == "read_pages")
-    assert "content omitted: ~" in read_pages(path="report.pdf", pages="1")
+    whole = json.loads(read_pages(path="report.pdf", pages="1-2"))
+    stubs = whole.pop("attachments")
+    assert whole == result
+    assert "Page 2 of report.pdf:\n[image/jpeg content omitted: ~" in stubs
+    assert "attachments" not in json.loads(read_pages(
+        path="report.pdf", pages="1", mode="text"))
     assert "mode is" in _run(client, "read_pages", path="report.pdf", pages="1",
                              mode="picture")["error"]
 

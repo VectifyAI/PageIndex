@@ -744,9 +744,10 @@ def _in_folder(folder_id: str | None, folder: str, recursive: bool) -> bool:
     return (folder_id or "") == folder
 
 
-def _fields(documents: list[dict], count: str = "documents") -> dict[str, dict]:
+def _fields(documents: list[dict], most: int | None = 20,
+            count: str = "documents") -> dict[str, dict]:
     """The metadata fields of documents, each with its type, how many documents have it
-    (as ``count``) and its values: a number's least and greatest, a string's 20
+    (as ``count``) and its values: a number's least and greatest, a string's ``most``
     commonest, by the documents that have them. In a collection a field has one type;
     elsewhere this is the commonest, and may be a list."""
     values: dict[str, dict[tuple, list]] = {}
@@ -769,7 +770,7 @@ def _fields(documents: list[dict], count: str = "documents") -> dict[str, dict]:
         elif kind == "string":
             commonest = sorted(Counter(found).items(), key=lambda kv: (-kv[1], kv[0]))
             field["values"] = [{"value": value, count: having}
-                               for value, having in commonest[:20]]
+                               for value, having in commonest[:most]]
     return fields
 
 

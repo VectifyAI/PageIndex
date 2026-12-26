@@ -177,6 +177,9 @@ def test_list_documents_pagination(client, store_path):
     assert [d["name"] for d in first["documents"]] == ["doc2.pdf", "doc1.pdf"]
     assert first["has_more"] is True and first["next_offset"] == 2
     assert "page through the rest" in json.dumps(first["next_steps"])
+    # Without the first call's recursive or path, it would page another listing.
+    assert any("same arguments and `offset: next_offset`" in option
+               for option in first["next_steps"]["options"])
     second, _ = run(client, "list_documents", limit=2, offset=2)
     assert [d["name"] for d in second["documents"]] == ["doc0.pdf"]
     assert second["has_more"] is False
@@ -1989,6 +1992,11 @@ def test_agent_tools_functions_render_images_as_stubs(monkeypatch):
     monkeypatch.setattr(mcp_bridge, "McpBridge", _ImageBridge)
     fn = PageIndexCloudClient(api_key="pi-test-key").agent_tools()[0]
     assert fn(image_path="x") == "page 1\n[image/png content omitted: ~1 KB]"
+    monkeypatch.setattr(_ImageBridge, "call_tool", lambda self, name, arguments: (
+        [{"type": "text", "text": '{"success": true}'},
+         {"type": "image", "mimeType": "image/png", "data": "QUJD"}], False))
+    whole = json.loads(fn(image_path="x"))
+    assert whole["success"] and "[image/png content omitted: ~1 KB]" in whole["attachments"]
 
 
 def test_openai_mcp_server_carries_mcp_types(client, store_path, monkeypatch):

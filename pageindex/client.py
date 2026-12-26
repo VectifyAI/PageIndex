@@ -740,7 +740,8 @@ class PageIndexClient:
                     "configure there; remove them. (chat_model= / chat= "
                     "stay yours: they run the chat agent in your process "
                     "with your own model.)")
-            self.api_key = cloud_key
+            from .cloud_api import CloudAPI, clean_key
+            self.api_key = clean_key(cloud_key)
             if base_url is not None:
                 if not isinstance(base_url, str):
                     raise PageIndexAPIError(
@@ -751,7 +752,6 @@ class PageIndexClient:
                         "base_url is empty — it configures nothing. Pass a "
                         "real value, or drop the argument.")
                 self.BASE_URL = base_url
-            from .cloud_api import CloudAPI
             self._api = CloudAPI(self)
             if chat_mode == "own":
                 from .utils import ConfigLoader
@@ -1153,7 +1153,8 @@ class PageIndexClient:
         One page as JPEG bytes: the image itself, where ``page_image_url()``
         gives a link to it. With ``box``, only that part of the page, drawn
         sharper, to read small print. A local document submitted before its
-        PDF was kept with it raises PageIndexAPIError: submit it again.
+        PDF was kept with it raises PageIndexAPIError: delete it, then submit
+        its PDF again.
 
             crop = client.page_image(doc_id, 12, box=(0.1, 0.4, 0.9, 0.7))
 
