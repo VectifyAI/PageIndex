@@ -22,14 +22,16 @@ _DRAWING_SHARE = 0.005
 _MAX_FORM_DEPTH = 6
 
 
-def picture_pages(path) -> "list[int]":
-    """The pages that are pictures: scans and charts, whose text may be incomplete."""
-    import pypdfium2 as pdfium
+def picture_pages(path, folder, max_side: int) -> "list[int]":
+    """The pages that are pictures: scans and charts, whose text may be incomplete.
+    Each is drawn into ``folder`` under its number, as ``draw`` draws a whole page."""
     found = []
-    with PDFIUM_LOCK, closing(pdfium.PdfDocument(path)) as pdf:
+    with PDFIUM_LOCK, closing(_open(path)) as pdf:
         for number in range(1, len(pdf) + 1):
             with closing(pdf[number - 1]) as page:
                 if _is_picture(page):
+                    folder.mkdir(exist_ok=True)
+                    (folder / f"{number}.jpeg").write_bytes(_jpeg(page, max_side))
                     found.append(number)
     return found
 
@@ -37,19 +39,28 @@ def picture_pages(path) -> "list[int]":
 def draw(path, number: int, max_side: int, box=None, dpi: "int | None" = None) -> bytes:
     """A page, or its part ``box`` (x0, y0, x1, y1, as fractions from the top left),
     as a JPEG of at most ``max_side`` pixels a side, and ``dpi``."""
-    import pypdfium2 as pdfium
-    x0, y0, x1, y1 = box or (0, 0, 1, 1)
-    with PDFIUM_LOCK, closing(pdfium.PdfDocument(path)) as pdf:
-        pdf.init_forms()  # or the values filled into a form are left out
+    with PDFIUM_LOCK, closing(_open(path)) as pdf:
         with closing(pdf[number - 1]) as page:
-            width, height = page.get_size()
-            scale = max_side / max((x1 - x0) * width, (y1 - y0) * height)
-            if dpi is not None:
-                scale = min(scale, dpi / 72)
-            image = page.render(scale=scale, crop=(
-                x0 * width, (1 - y1) * height, (1 - x1) * width, y0 * height)).to_pil()
-            out = io.BytesIO()
-            image.convert("RGB").save(out, "JPEG", quality=75)
+            return _jpeg(page, max_side, box, dpi)
+
+
+def _open(path):
+    import pypdfium2 as pdfium
+    pdf = pdfium.PdfDocument(path)
+    pdf.init_forms()  # or the values filled into a form are left out
+    return pdf
+
+
+def _jpeg(page, max_side: int, box=None, dpi: "int | None" = None) -> bytes:
+    x0, y0, x1, y1 = box or (0, 0, 1, 1)
+    width, height = page.get_size()
+    scale = max_side / max((x1 - x0) * width, (y1 - y0) * height)
+    if dpi is not None:
+        scale = min(scale, dpi / 72)
+    image = page.render(scale=scale, crop=(
+        x0 * width, (1 - y1) * height, (1 - x1) * width, y0 * height)).to_pil()
+    out = io.BytesIO()
+    image.convert("RGB").save(out, "JPEG", quality=75)
     return out.getvalue()
 
 
