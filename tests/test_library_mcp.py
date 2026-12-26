@@ -196,6 +196,47 @@ def test_pageindex_mcp_over_stdio(kind, tmp_path, monkeypatch):
     assert client.list_documents()["total"] == 1
 
 
+def test_an_mcp_client_deletes_documents_only_with_manage(tmp_path, monkeypatch):
+    import anyio
+    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (TREE, None))
+    client = PageIndexClient(storage_path=str(tmp_path / "store"))
+    (tmp_path / "report.pdf").write_bytes(build_pdf([LINES, "A chart of pears"]))
+    client.submit_document(str(tmp_path / "report.pdf"))
+    _, tools, _, (_, removed) = anyio.run(
+        _talk, "--manage", "--storage-path", str(tmp_path / "store"))
+    assert [tool["name"] for tool in tools] == list(tool_names(include_management=True))
+    assert [tool["name"] for tool in tools if tool["annotations"]["destructiveHint"]] == [
+        "remove_document"]
+    assert json.loads(removed["content"][0]["text"])["results"][0]["status"] == "deleted"
+    assert client.list_documents()["total"] == 0
+
+
+@pytest.mark.parametrize("library", [None, ""])  # "" as from a variable that is not set
+def test_manage_is_not_for_another_programs_library(library, collection, capsys):
+    if library is None:
+        library = str(collection.path)
+    assert cli.main(["mcp", "--manage", "--library", library]) == 1
+    assert "deleted by the program that keeps it" in capsys.readouterr().err
+
+
+def test_pageindex_add(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (TREE, None))
+    good, bad = tmp_path / "report.pdf", tmp_path / "notes.txt"
+    good.write_bytes(build_pdf([LINES, "A chart of pears"]))
+    bad.write_text("notes")
+    store = str(tmp_path / "store")
+    assert cli.main(["add", str(good), "--storage-path", store]) == 0
+    assert capsys.readouterr().out == "report.pdf\n"
+    # One that fails is told, and does not keep the others out.
+    assert cli.main(["add", str(tmp_path / "gone.pdf"), str(bad), str(good),
+                     "--storage-path", store]) == 1
+    out, err = capsys.readouterr()
+    assert out == "report_1.pdf\n"
+    assert "gone.pdf" in err and "only PDF files" in err
+    names = [d["name"] for d in PageIndexClient(storage_path=store).list_documents()["documents"]]
+    assert sorted(names) == ["report.pdf", "report_1.pdf"]
+
+
 def test_pageindex_mcp_of_another_programs_library(collection):
     import anyio
     for path in ("queued.pdf", "failed.pdf"):
