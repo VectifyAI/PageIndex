@@ -92,6 +92,7 @@ class CloudAPI:
         index: bool = True,
         outline_structure: Optional[str] = None,
         tier: Optional[str] = None,
+        path: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Upload a PDF document for processing; the tree is built in the background,
@@ -107,6 +108,7 @@ class CloudAPI:
             metadata (dict, optional): Your own JSON-serializable tags for the document;
                 returned in get_tree/get_ocr responses and list_documents entries. Defaults to None.
             collection_id (str, optional): Collection ID to store the document in, in place of a folder. Defaults to None.
+            path (str, optional): With collection_id, where the document goes in the collection. Defaults to its file name.
             outline_structure (str, optional): The outline the default
                 pipeline builds, "flat" (the default) or "hierarchical".
             tier (str, optional): What finds its headings: "lite",
@@ -138,6 +140,8 @@ class CloudAPI:
             data['metadata'] = json.dumps(metadata)
         if collection_id is not None:
             data['collection_id'] = collection_id
+        if path is not None:
+            data['path'] = path
         for name, value in (("outline_structure", outline_structure), ("tier", tier)):
             if value is None:
                 continue
@@ -602,7 +606,7 @@ class CloudAPI:
                 status_code=response.status_code)
         return response.json() if response.content else {}
 
-    def list_documents(self, limit: int = 50, offset: int = 0, folder_id: Optional[str] = None, name: Optional[str] = None, recursive: bool = False, collection_id: Optional[str] = None, metadata_filter: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def list_documents(self, limit: int = 50, offset: int = 0, folder_id: Optional[str] = None, name: Optional[str] = None, recursive: bool = False, collection_id: Optional[str] = None, metadata_filter: Optional[Dict[str, Any]] = None, path: Optional[str] = None) -> Dict[str, Any]:
         """
         List all documents for the authenticated user with pagination.
 
@@ -615,6 +619,8 @@ class CloudAPI:
                 Defaults to False (direct contents only).
             collection_id (str, optional): Return one collection's documents. Defaults to None.
             metadata_filter (dict, optional): Return only the documents whose metadata meets it. Defaults to None.
+            path (str, optional): With collection_id, return the document at this path in the collection,
+                or those of the folder at it and of the folders below. Defaults to None.
 
         Returns:
             dict: API response containing:
@@ -640,6 +646,8 @@ class CloudAPI:
             params["collection_id"] = collection_id
         if metadata_filter is not None:
             params["metadata_filter"] = json.dumps(metadata_filter)
+        if path is not None:
+            params["path"] = path
 
         response = self._http.get(
             f"{self.BASE_URL}/docs/",
@@ -984,6 +992,7 @@ class CloudAPI:
         recursive: bool = False,
         metadata_filter: Optional[Dict[str, Any]] = None,
         top_k: Optional[int] = None,
+        path: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Judge each document in scope on how likely it holds what answers each question.
@@ -995,7 +1004,8 @@ class CloudAPI:
         _no_empty_ids("search documents", collection_id=collection_id, folder_id=folder_id)
         payload = {"questions": questions, "document_ids": document_ids,
                    "collection_id": collection_id, "folder_id": folder_id,
-                   "recursive": recursive, "metadata_filter": metadata_filter, "top_k": top_k}
+                   "recursive": recursive, "metadata_filter": metadata_filter, "top_k": top_k,
+                   "path": path}
         response = self._http.post(
             f"{self.BASE_URL}/docs/search/",
             headers=self._headers(),
