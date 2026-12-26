@@ -25,10 +25,15 @@ _MAX_FORM_DEPTH = 6
 def picture_pages(path, folder, max_side: int) -> "list[int]":
     """The pages that are pictures: scans and charts, whose text may be incomplete.
     Each is drawn into ``folder`` under its number, as ``draw`` draws a whole page."""
+    from pypdfium2 import PdfiumError
     found = []
     with PDFIUM_LOCK, closing(_open(path)) as pdf:
         for number in range(1, len(pdf) + 1):
-            with closing(pdf[number - 1]) as page:
+            try:
+                page = pdf[number - 1]
+            except PdfiumError:  # a page the PDF counts and does not have
+                continue
+            with closing(page):
                 if _is_picture(page):
                     folder.mkdir(exist_ok=True)
                     (folder / f"{number}.jpeg").write_bytes(_jpeg(page, max_side))
