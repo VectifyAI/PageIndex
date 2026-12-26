@@ -461,7 +461,54 @@ def test_a_toc_item_whose_page_the_next_opens_still_ends_on_its_own_page():
         ("Overview", 5, 5), ("Scope", 5, 9), ("Terms", 9, 9), ("Annex", 8, 12)]
 
 
+def test_a_skipped_toc_level_keeps_same_page_headings_in_order_after_merge():
+    items = [{"structure": code, "title": title, "physical_index": 1}
+             for code, title in [("1", "Risk"), ("1.1", "Audit"),
+                                 ("1.2.1", "Exposure"), ("1.3", "Limits")]]
+    tree = tree_optimize.merge_tree(utils.post_processing(items, 1))
+    assert tree[0]["key_items"] == ["Audit", "Exposure", "Limits"]
+
+
+@pytest.mark.parametrize("codes, levels", [
+    (["1", "1.1", "1.10", "1.1.2"], [1, 2, 2, 2]),
+    (["1", "2", "1.1", "1.1.1"], [1, 1, 1, 2]),
+    (["1", "1.1", "1", "1.1.1"], [1, 2, 1, 2]),
+    (["1", None, "1.1"], [1, 1, 1]),
+], ids=["similar-numbers", "new-chapter", "numbering-restarts", "unnumbered"])
+def test_toc_does_not_reopen_a_previous_branch(codes, levels):
+    items = [{"structure": code, "title": str(page), "physical_index": page}
+             for page, code in enumerate(codes, 1)]
+    headings = utils.outline_headings(utils.post_processing(items, len(items)))
+    assert [(h["page"], h["level"]) for h in headings] == list(enumerate(levels, 1))
+
+
 LARGE = SimpleNamespace(max_page_num_each_node=10, max_token_num_each_node=20000, model="m")
+
+
+def test_standard_toc_keeps_the_children_of_an_unplaced_heading_in_order(monkeypatch):
+    def toc(*args, **kwargs):
+        return [{"structure": "1", "title": "Risk", "physical_index": 1},
+                {"structure": "1.1", "title": "Audit", "physical_index": 2},
+                {"structure": "1.2", "title": "Market", "physical_index": None},
+                {"structure": "1.2.1", "title": "Exposure", "physical_index": 4},
+                {"structure": "1.3", "title": "Limits", "physical_index": 8},
+                {"structure": "2", "title": "Appendix", "physical_index": 12}]
+
+    async def confirm_heading(model, prompt):
+        return '{"answer": "yes", "start_begin": "yes"}'
+
+    monkeypatch.setattr(classic, "check_toc", lambda *args: {})
+    monkeypatch.setattr(classic, "process_no_toc", toc)
+    monkeypatch.setattr(classic, "llm_acompletion", confirm_heading)
+    pages = [("text", 1)] * 15
+    tree = asyncio.run(classic.tree_parser(pages, LARGE, logger=SimpleNamespace(info=print)))
+
+    assert [n["title"] for n in tree] == ["Risk", "Appendix"]
+    assert tree[0]["nodes"] == [
+        {"title": "Risk (intro)", "start_index": 1, "end_index": 1},
+        {"title": "Audit", "start_index": 2, "end_index": 3},
+        {"title": "Exposure", "start_index": 4, "end_index": 7},
+        {"title": "Limits", "start_index": 8, "end_index": 11}]
 
 
 def test_large_node_split_keeps_existing_children(monkeypatch):
