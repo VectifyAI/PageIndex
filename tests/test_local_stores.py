@@ -1198,6 +1198,14 @@ def test_page_image(client, submit):
         client.page_image("pi-none", 1)
 
 
+def test_a_picture_page_is_shown_as_drawn_when_its_document_was_added(
+        client, submit, tmp_path):
+    doc_id = submit()
+    for pdf in (tmp_path / "store").rglob("*.pdf"):
+        pdf.unlink()
+    assert client._api.draw(doc_id, 2)[0][:2] == b"\xff\xd8"
+
+
 @pytest.mark.parametrize("read", [
     lambda pdf: draw(pdf, 1, 100),
     lambda pdf: page_index_flash(pdf, summary=False, optimize=False)], ids=["draw", "index"])
