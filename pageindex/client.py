@@ -583,7 +583,7 @@ class PageIndexClient:
     construction instead of inferring it from api_key.
 
     Local mode differences (all documented per method): indexing is
-    synchronous, only PDFs are supported, and collections /
+    synchronous, only PDFs are supported, and declared metadata fields /
     ``beta_headers`` / the deprecated retrieval API (``submit_query``,
     ``get_retrieval``) are cloud-only.
     """
@@ -935,15 +935,17 @@ class PageIndexClient:
                 by its first value, up to 32 keys. In a collection a document
                 takes at most 16 keys, names up to 64 characters and strings
                 up to 512; a breach or another type raises PageIndexAPIError
-                (HTTP 400).
+                (HTTP 400). Local: metadata needs no schema; in a collection,
+                each value is a string, number or boolean, of the type its
+                other documents have that key in.
             wait (bool): Return only once the document is ready for use.
                 Cloud: polls status until "completed" (raises on "failed" or
                 after ``timeout`` seconds). Local: indexing is synchronous
                 already, so this changes nothing. Leave False to submit many
                 documents concurrently and poll afterwards.
-            collection_id (str, optional): Cloud-only collection to store the
-                document in, in place of a folder: passing ``folder_id`` too
-                raises PageIndexAPIError (HTTP 400).
+            collection_id (str, optional): The ID of the collection to store
+                the document in, in place of a folder: passing ``folder_id``
+                too raises PageIndexAPIError (HTTP 400).
             outline_structure (str, optional): Cloud-only, with the default
                 pipeline: the outline the upload builds. "flat" (the default)
                 lists the headings at one level; "hierarchical" nests them,
@@ -1742,7 +1744,7 @@ class PageIndexClient:
                 ``"root"`` is the whole library.
                 Keep it identical across a conversation's calls.
             collection_id: Collection ID to keep discovery in that
-                collection's documents. Cloud own-model chat only: the
+                collection's documents. Own-model chat only: the
                 conversation opens with the collection's targeting text
                 (``collection_context``), and every tool that takes a
                 collection searches this one.
@@ -2194,7 +2196,7 @@ class PageIndexClient:
                 conversation with the folder's targeting text, ahead of the
                 document block. ``"root"`` is the whole library.
             collection_id: Collection ID to keep discovery in that
-                collection's documents, as in ``chat()``: cloud own-model
+                collection's documents, as in ``chat()``: own-model
                 chat only, not with ``doc_id`` or ``folder_id``.
             temperature: Sampling temperature, passed through to the model.
             stream_metadata: With stream=True, yield chunk dicts instead of
@@ -2384,7 +2386,7 @@ class PageIndexClient:
                 documents, as the leading targeting text ahead of the
                 document block. ``"root"`` is the whole library.
             collection_id: Collection ID to keep discovery in that
-                collection's documents (cloud-only), as in ``chat()``;
+                collection's documents, as in ``chat()``;
                 not with ``doc_id`` or ``folder_id``.
             instructions: Appended to the managed system prompt.
             temperature / top_p: Passed through to the model.
@@ -2497,7 +2499,7 @@ class PageIndexClient:
                 documents, as the leading targeting text ahead of the
                 document block. ``"root"`` is the whole library.
             collection_id: Collection ID to keep discovery in that
-                collection's documents (cloud-only), as in ``chat()``;
+                collection's documents, as in ``chat()``;
                 not with ``doc_id`` or ``folder_id``.
             system: Appended after the managed system blocks.
             temperature / top_p / top_k / stop_sequences: Passed through.
@@ -2543,11 +2545,10 @@ class PageIndexClient:
     def get_document(self, doc_id: str) -> dict[str, Any]:
         """
         Get document metadata: {'id', 'name', 'description', 'status',
-        'createdAt', 'pageNum', 'folderId', 'metadata'}. Status is one of
-        "queued", "processing", "completed", "failed" (local documents are
-        always "completed"). 'metadata' is your own tags from
-        ``submit_document``, or None. A cloud document also carries
-        'collectionId': its collection, or None.
+        'createdAt', 'pageNum', 'folderId', 'collectionId', 'metadata'}. Status
+        is one of "queued", "processing", "completed", "failed" (local
+        documents are always "completed"). 'metadata' is your own tags from
+        ``submit_document``, or None.
 
         'createdAt' is UTC with no timezone marker, in both modes. To show
         it in the user's timezone::
@@ -2607,10 +2608,10 @@ class PageIndexClient:
                 folder; "root" is the library root.
             recursive (bool): Include documents in ``folder_id``'s
                 descendant folders, flattened into one list.
-            collection_id (str, optional): Cloud-only: list one collection's
+            collection_id (str, optional): List one collection's
                 documents. Passing ``folder_id`` or ``recursive`` too raises
                 PageIndexAPIError (HTTP 400).
-            filter (dict, optional): Cloud-only: list only the documents
+            filter (dict, optional): List only the documents
                 whose metadata meets it, e.g. ``{"year": {"$gte": 2023}}``.
                 A key alone is equality; the operators are $eq, $ne, $in,
                 $gt, $gte, $lt, $lte, and $and / $or over a list of filters.
@@ -2624,17 +2625,10 @@ class PageIndexClient:
         collection, and for a folder reached only through a share of
         something below it.
         """
-        if filter is not None:
-            return self._require_cloud(
-                "list_documents(filter=) is cloud-only — metadata filters "
-                "are not supported in local mode. Create the client with an "
-                "api_key to use them."
-            ).list_documents(limit=limit, offset=offset, folder_id=folder_id,
-                             recursive=recursive, collection_id=collection_id,
-                             metadata_filter=filter)
         return self._api.list_documents(limit=limit, offset=offset,
                                         folder_id=folder_id, recursive=recursive,
-                                        collection_id=collection_id)
+                                        collection_id=collection_id,
+                                        metadata_filter=filter)
 
     def update_document(self, doc_id: str, *,
                         metadata: Optional[dict[str, Any]] = None,
@@ -2642,7 +2636,10 @@ class PageIndexClient:
         """
         Set metadata keys on a document: a key set to None is removed, and
         the keys not named stay. The metadata rules of ``submit_document()``
-        apply: a breach raises PageIndexAPIError (HTTP 400).
+        apply: a breach raises PageIndexAPIError (HTTP 400). Local: in a
+        collection, the document's own value counts for a key's type too;
+        when no other document has the key, remove it first to set another
+        type.
 
             client.update_document(doc_id, metadata={"year": 2025, "draft": None})
 
@@ -3339,14 +3336,12 @@ class PageIndexClient:
         tools address it by. ``chat(collection_id=...)`` places it for you
         and holds the tools to that collection; on the framework routes it
         steers the agent, and the tools still reach your other documents.
-        Cloud-only: local libraries have no collections. Raises
-        PageIndexAPIError if the collection does not exist.
+        Raises PageIndexAPIError if the collection does not exist.
         """
         from .agent_tools import collection_targeting_block
         if collection_id is None:
             raise PageIndexAPIError("collection_id must be a non-empty string.")
-        return cast(str, collection_targeting_block(
-            self, collection_id, "collection_context")[0])
+        return cast(str, collection_targeting_block(self, collection_id)[0])
 
     # ---------- FOLDER MANAGEMENT ----------
 
@@ -3420,44 +3415,32 @@ class PageIndexClient:
         Create a collection: a flat set of documents beside the folders, with
         metadata fields of its own. A document is stored in a folder or in one
         collection (``submit_document(collection_id=...)``). A name another of
-        your collections has raises PageIndexAPIError (HTTP 409). Cloud-only:
-        local mode raises PageIndexAPIError.
+        your collections has raises PageIndexAPIError (HTTP 409).
 
         Returns:
             dict: {'collection': {'id', 'name', 'description'}}.
         """
-        return self._require_cloud(
-            "create_collection is cloud-only — collections are not supported "
-            "in local mode. Create the client with an api_key to use them."
-        ).create_collection(name=name, description=description)
+        return self._api.create_collection(name=name, description=description)
 
     def list_collections(self) -> dict[str, Any]:
         """
-        List collections, newest first. Cloud-only: local mode raises
-        PageIndexAPIError.
+        List collections, newest first.
 
         Returns:
             dict: {'collections': [...], 'total'}; each collection is {'id',
             'name', 'description', 'metadata_schema', 'created_at',
             'document_count'}.
         """
-        return self._require_cloud(
-            "list_collections is cloud-only — collections are not supported "
-            "in local mode. Create the client with an api_key to use them."
-        ).list_collections()
+        return self._api.list_collections()
 
     def get_collection(self, collection_id: str) -> dict[str, Any]:
         """
         Get one collection, as ``list_collections()`` gives it: {'id',
         'name', 'description', 'metadata_schema', 'created_at',
         'document_count'}. Raises PageIndexAPIError if you have no such
-        collection. Cloud-only: local mode raises PageIndexAPIError.
+        collection.
         """
-        collections = self._require_cloud(
-            "get_collection is cloud-only — collections are not supported "
-            "in local mode. Create the client with an api_key to use them."
-        ).list_collections()["collections"]
-        for collection in collections:
+        for collection in self._api.list_collections()["collections"]:
             if collection["id"] == collection_id:
                 return collection
         raise PageIndexAPIError(
@@ -3466,15 +3449,10 @@ class PageIndexClient:
     def get_collection_id(self, name: str) -> str:
         """
         Look up a collection's ID by its name, in any case. Raises
-        PageIndexAPIError if no collection has that name. Cloud-only: local
-        mode raises PageIndexAPIError.
+        PageIndexAPIError if no collection has that name.
         """
-        collections = self._require_cloud(
-            "get_collection_id is cloud-only — collections are not supported "
-            "in local mode. Create the client with an api_key to use them."
-        ).list_collections()["collections"]
         wanted = name.strip().casefold()
-        for collection in collections:
+        for collection in self._api.list_collections()["collections"]:
             if collection["name"].casefold() == wanted:
                 return collection["id"]
         raise PageIndexAPIError(
@@ -3485,15 +3463,12 @@ class PageIndexClient:
         Delete a collection and every document in it. A document still
         queued or processing stays, with the collection, while the rest is
         deleted, and PageIndexAPIError (HTTP 409) is raised: call again once
-        it has finished. Cloud-only: local mode raises PageIndexAPIError.
+        it has finished.
 
         Returns:
             dict: {'collection_id', 'deleted': True, 'deleted_documents'}.
         """
-        return self._require_cloud(
-            "delete_collection is cloud-only — collections are not supported "
-            "in local mode. Create the client with an api_key to use them."
-        ).delete_collection(collection_id=collection_id)
+        return self._api.delete_collection(collection_id=collection_id)
 
     # ---------- METADATA SCHEMAS ----------
 
@@ -3534,8 +3509,8 @@ class PageIndexClient:
             {'collection_id', 'schema'}. 'schema' is {'fields': ...}.
         """
         return self._require_cloud(
-            "create_metadata_schema is cloud-only — local mode has no "
-            "metadata schemas. Create the client with an api_key to use them."
+            "create_metadata_schema is cloud-only — in local mode a collection "
+            "learns its fields from its documents' metadata."
         ).create_metadata_schema(
             folder_id=folder_id, fields=fields, collection_id=collection_id,
         )
@@ -3557,8 +3532,8 @@ class PageIndexClient:
         there are, and each field gives how many carry it (``documents``), a
         number's ``min`` and ``max``, and a string's 20 commonest ``values``
         as ``{'value', 'documents'}``; counts adding up to less than the
-        field's ``documents`` mean more values exist. Cloud-only: local mode
-        raises PageIndexAPIError.
+        field's ``documents`` mean more values exist. Local mode takes a
+        collection only.
 
         Args:
             folder_id (str, optional): Any folder ID, or "root" for the
@@ -3570,10 +3545,8 @@ class PageIndexClient:
             dict: {'folder_id', 'workspace_id', 'inherited', 'schema'}; for a
             collection, {'collection_id', 'documents', 'schema'}.
         """
-        return self._require_cloud(
-            "get_metadata_schema is cloud-only — local mode has no "
-            "metadata schemas. Create the client with an api_key to use them."
-        ).get_metadata_schema(folder_id=folder_id, collection_id=collection_id)
+        return self._api.get_metadata_schema(folder_id=folder_id,
+                                             collection_id=collection_id)
 
     def delete_metadata_schema(
         self,
@@ -3604,8 +3577,8 @@ class PageIndexClient:
             {'collection_id', 'deleted': True}.
         """
         return self._require_cloud(
-            "delete_metadata_schema is cloud-only — local mode has no "
-            "metadata schemas. Create the client with an api_key to use them."
+            "delete_metadata_schema is cloud-only — in local mode a collection "
+            "learns its fields from its documents' metadata."
         ).delete_metadata_schema(folder_id=folder_id,
                                  collection_id=collection_id)
 

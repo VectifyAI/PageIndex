@@ -1933,31 +1933,13 @@ def test_traversal_ids_are_contained(local_client, indexed_doc, tmp_path):
     assert (store_root / "docs").exists()
 
 
-def test_metadata_schemas_are_cloud_only(local_client):
+def test_declared_and_folder_metadata_fields_are_cloud_only(local_client):
     with pytest.raises(PageIndexAPIError, match="cloud-only"):
         local_client.create_metadata_schema("f", {"year": {"type": "number"}})
     with pytest.raises(PageIndexAPIError, match="cloud-only"):
         local_client.get_metadata_schema("f")
     with pytest.raises(PageIndexAPIError, match="cloud-only"):
         local_client.delete_metadata_schema("f")
-
-
-def test_collections_are_cloud_only(local_client, sample_pdf):
-    for call in (lambda: local_client.create_collection("papers"),
-                 local_client.list_collections,
-                 lambda: local_client.delete_collection("c"),
-                 lambda: local_client.get_metadata_schema(collection_id="c")):
-        with pytest.raises(PageIndexAPIError, match="cloud-only"):
-            call()
-    with pytest.raises(PageIndexAPIError, match="collection_context is cloud-only"):
-        local_client.collection_context("c")
-    from pageindex.agent_tools import targeting_block
-    with pytest.raises(PageIndexAPIError, match="collection_id is cloud-only"):
-        targeting_block(local_client, None, collection_id="c")  # chat(collection_id=)
-    for call in (lambda: local_client.submit_document(sample_pdf, collection_id="c"),
-                 lambda: local_client.list_documents(collection_id="c")):
-        with pytest.raises(PageIndexAPIError, match="collections are not supported"):
-            call()
 
 
 # ── local: retrieval endpoints are cloud-only ──
@@ -3569,15 +3551,13 @@ def test_update_document_changes_only_the_keys_named(served):
     assert calls[-1]["json"] == {"year": 2025}
 
 
-def test_list_documents_by_metadata(served, local_client):
+def test_list_documents_by_metadata(served):
     client, calls, answers = served
     answers.to = lambda method, path, kw: {"documents": [], "total": 0}
     wanted = {"year": {"$gte": 2023}}
     client.list_documents(collection_id="c-1", filter=wanted)
     assert calls[-1]["params"] == {"limit": 50, "offset": 0, "collection_id": "c-1",
                                    "metadata_filter": json.dumps(wanted)}
-    with pytest.raises(PageIndexAPIError, match="cloud-only"):
-        local_client.list_documents(filter=wanted)
 
 
 def test_wait_document(served, monkeypatch):
@@ -3672,12 +3652,9 @@ def test_get_collection(served):
     assert raised.value.status_code == 404
 
 
-def test_page_image_url_and_collections_are_cloud_only(local_client):
-    for call in (lambda: local_client.page_image_url("d", 1),
-                 lambda: local_client.get_collection("c"),
-                 lambda: local_client.get_collection_id("c")):
-        with pytest.raises(PageIndexAPIError, match="cloud-only"):
-            call()
+def test_page_image_url_is_cloud_only(local_client):
+    with pytest.raises(PageIndexAPIError, match="cloud-only"):
+        local_client.page_image_url("d", 1)
 
 
 def test_cloud_collection_metadata_schema(cloud):

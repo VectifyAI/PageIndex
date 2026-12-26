@@ -155,7 +155,7 @@ AMD’s total net revenue was **$34.639 billion in fiscal 2025**, up **$8.854 bi
 | Citations | Page-level | Page, with a box around the evidence |
 | Search | By words | By meaning |
 | Multimodal understanding | Charts, tables and figures | ✓ |
-| [Collections & metadata](https://pageindex.ai/docs/documents/collections) | — | ✓ |
+| [Collections & metadata](https://pageindex.ai/docs/documents/collections) | ✓ | ✓ |
 | [Folders](https://pageindex.ai/docs/documents/folders) | ✓ | ✓ |
 | [MCP server](https://pageindex.ai/docs/sdk/agents#connect-over-mcp) | On your machine | ✓ |
 
@@ -263,6 +263,15 @@ folder = client.create_folder("Research")["folder"]["id"]     # "Research"
 client.submit_document("paper.pdf", folder_id=folder)         # index into it
 client.update_document(doc_id, folder_id=folder)              # or move a document there
 client.chat("What do these papers agree on?", folder_id=folder)
+```
+
+Or keep them in a collection, a set of documents beside the folders that you filter by metadata:
+
+```python
+papers = client.create_collection("Papers")["collection"]["id"]
+client.submit_document("paper.pdf", collection_id=papers, metadata={"year": 2024})
+client.list_documents(collection_id=papers, filter={"year": {"$gte": 2023}})
+client.chat("What do these papers agree on?", collection_id=papers)
 ```
 
 **Use them from an MCP client.** `pageindex mcp` lets Claude Code, Codex and other MCP clients read your indexed documents. It runs on your machine over stdio and needs no API key:

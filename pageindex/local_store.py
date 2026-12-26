@@ -20,6 +20,8 @@ logger = logging.getLogger(__name__)
 
 #: The longest side of a page's picture, the size the cloud's chat sees one at.
 PAGE_SIDE = 1320
+#: The file, beside a store's documents, of its collections: {id: {name, ...}}.
+COLLECTIONS = "collections.json"
 
 
 def open_store(storage_path):
@@ -135,10 +137,13 @@ class DocStore:
         self._docs = self._root / "docs"
         self._manifest = self._root / "manifest.json"
         self._folders = self._root / "folders.json"
+        self._collections = self._root / COLLECTIONS
 
     def exists(self) -> bool:
-        """Whether a document or folder is kept here: a "docs" folder may be any."""
-        return self._folders.is_file() or any(self._docs.glob("*/doc.json"))
+        """Whether a document, folder or collection is kept here: a "docs" folder may
+        be any."""
+        return (self._folders.is_file() or self._collections.is_file()
+                or any(self._docs.glob("*/doc.json")))
 
     def _doc_dir(self, doc_id: str) -> Path | None:
         if not _is_safe_id(doc_id):
@@ -161,9 +166,11 @@ class DocStore:
         return locked(self._root)
 
     # ── documents ──
-    def add_pdf(self, doc_id: str, pdf: str) -> "list[str] | None":
-        """Keeps the PDF under an id ``save_document`` then makes a document of.
-        Returns its pages' texts, when the store reads them itself."""
+    def add_pdf(self, doc_id: str, pdf: str,
+                collection_id: "str | None" = None) -> "list[str] | None":
+        """Keeps the PDF under an id ``save_document`` then makes a document of, in the
+        collection that its meta names too. Returns its pages' texts, when the store
+        reads them itself."""
         from pypdfium2 import PdfiumError
         doc_dir = self._docs / doc_id
         doc_dir.mkdir(parents=True)
@@ -279,6 +286,23 @@ class DocStore:
             if inside(meta.get("folderId")):
                 self.delete_document(meta["id"])
         _write_json_atomic(self._folders, [f for f in self.folders() if not inside(f)])
+
+    # ── collections: a document's is its meta's collectionId ──
+    def collections(self) -> "dict[str, dict]":
+        """What is kept of each collection, by its id, oldest first."""
+        return _read_list(self._collections) or {}
+
+    def create_collection(self, collection_id: str, row: dict) -> None:
+        self._root.mkdir(parents=True, exist_ok=True)
+        _write_json_atomic(self._collections, {**self.collections(), collection_id: row})
+
+    def delete_collection(self, collection_id: str) -> None:
+        """With every document in it."""
+        for meta in self.list_metas():
+            if meta.get("collectionId") == collection_id:
+                self.delete_document(meta["id"])
+        _write_json_atomic(self._collections, {
+            key: row for key, row in self.collections().items() if key != collection_id})
 
     # ── search and pictures ──
     def search(self, questions: list[str], doc_ids: list[str]) -> list:
