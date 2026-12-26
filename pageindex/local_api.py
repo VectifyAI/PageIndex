@@ -43,6 +43,12 @@ def _scrub_surrogates(text: str) -> str:
     return _SURROGATES.sub("\ufffd", text)
 
 
+def _pages_listed(node) -> int:
+    """How many pages a PDF's tree of pages has, those PyPDF2 leaves out too."""
+    kids = node.get("/Kids")
+    return 1 if kids is None else sum(_pages_listed(kid.get_object()) for kid in kids)
+
+
 def _now_iso() -> str:
     """Naive UTC, millisecond precision."""
     now = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -365,6 +371,12 @@ class LocalAPI:
         import PyPDF2
         with open(file_path, "rb") as f:
             reader = PyPDF2.PdfReader(f)
+            read = len(reader.pages)
+            listed = _pages_listed(reader.trailer["/Root"]["/Pages"])
+            if read != listed:  # the pages after one left out would be numbered wrong
+                raise PageIndexAPIError(
+                    f"Failed to submit document: only {read} of the {listed} pages "
+                    "the PDF lists can be read.")
             # PyPDF2 decodes broken ToUnicode maps with surrogatepass; lone
             # surrogates would crash every utf-8 JSON save downstream.
             return [_scrub_surrogates(page.extract_text() or "")
