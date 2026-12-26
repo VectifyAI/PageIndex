@@ -4,6 +4,7 @@ import requests
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Sequence, Union, Iterator
 import json
+import re
 import time
 import urllib.parse
 
@@ -20,6 +21,18 @@ UPLOAD_TIMEOUT = (None, 600)
 def _enc(value: str) -> str:
     """URL-encode a path segment (ids may contain / ? # or spaces)."""
     return urllib.parse.quote(str(value), safe="")
+
+
+def clean_key(key, name: str = "api_key") -> str:
+    """The API key as a request can send it. Any other is refused here, unquoted: the
+    error requests raises quotes it, and may be read by a chat model."""
+    cleaned = key.strip() if isinstance(key, str) else ""
+    if not re.fullmatch("[!-~]+", cleaned):
+        raise PageIndexAPIError(
+            f"{name} is not a PageIndex API key: one is a string without spaces, line "
+            "breaks or special characters. Copy it again from "
+            "https://developer.pageindex.ai/api-keys.")
+    return cleaned
 
 
 def _no_empty_ids(action: str, **ids: Optional[str]) -> None:
@@ -992,6 +1005,24 @@ class CloudAPI:
         if response.status_code != 200:
             raise PageIndexAPIError(
                 f"Failed to search documents: {response.text}",
+                status_code=response.status_code)
+        return response.json()
+
+    def score(self, kind: str, body: bytes) -> Dict[str, Any]:
+        """The score of each page or document in ``body``, for each question in it.
+        ``kind``: "page" or "document"."""
+        # A client checks its api_key when it is made, but the environment's only here:
+        # one that never searches must work with any.
+        key = clean_key(self.api_key, "PAGEINDEX_API_KEY")
+        response = self._http.post(
+            f"{self.BASE_URL}/{kind}-search/",
+            headers={"api_key": key, "Content-Type": "application/json"},
+            data=body,
+            timeout=UPLOAD_TIMEOUT
+        )
+        if response.status_code != 200:
+            raise PageIndexAPIError(
+                f"Failed to search {kind}s: {response.text}",
                 status_code=response.status_code)
         return response.json()
 

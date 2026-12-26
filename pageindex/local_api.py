@@ -1,6 +1,7 @@
 """Local implementation of the PageIndex SDK surface."""
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import multiprocessing
@@ -10,6 +11,7 @@ import re
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any, Callable, Sequence
 
 # utils, which loads the LLM libraries, is imported where it is used: reading a
@@ -25,6 +27,12 @@ _SURROGATES = re.compile("[\ud800-\udfff]")
 
 # The most page_image() and zoom_in() draw a page, or a part of one, at.
 _LARGE = {"dpi": 600, "max_side": 1568}
+
+# What Page Search judges: a page's text up to here, and a document by its
+# first pages'.
+_JUDGED_PAGE_CHARACTERS = 20_000
+_JUDGED_DOCUMENT_CHARACTERS = 8_000
+_JUDGED_DOCUMENT_PAGES = 50
 
 
 def _scrub_surrogates(text: str) -> str:
@@ -45,10 +53,19 @@ def _now_iso() -> str:
     return now.replace(microsecond=now.microsecond // 1000 * 1000).isoformat()
 
 
+def search_api(api_key: str | None, base_url: str):
+    """The API that Page Search asks, given the key for it."""
+    if api_key is None:
+        return None
+    from .cloud_api import CloudAPI
+    return CloudAPI(SimpleNamespace(api_key=api_key, BASE_URL=base_url))
+
+
 class LocalAPI:
     """Backs PageIndexClient's local mode. One instance per client. A folder's id is
     its path, and the documents are in ``store``, by default the one that
-    ``storage_path`` has."""
+    ``storage_path`` has. ``search_api``, a CloudAPI, is for Page Search; without one
+    it is Keyword Search."""
 
     def __init__(self, storage_path: str, model: str | None = None,
                  summary_model: str | None = None,
@@ -58,8 +75,9 @@ class LocalAPI:
                  use_embedded_toc: bool = True,
                  optimize: str = "full",
                  summary_reasoning_effort: str | None = None,
-                 store=None):
+                 store=None, search_api=None):
         self._store = store or open_store(storage_path)
+        self._search_api = search_api
         self._model = model
         self._summary_model = summary_model
         self._index_backend = index_backend
@@ -312,7 +330,7 @@ class LocalAPI:
         from .flash.api import flash_rejection_reason
         from .utils import (create_clean_structure_for_description,
                             generate_doc_description, write_node_id)
-        result = page_index_flash(file_path, summary=True,
+        result = page_index_flash(file_path, summary=self._summary_model is not None,
                                   summary_model=self._summary_model,
                                   optimize=False if self._optimize == "off" else self._optimize,
                                   optimize_model=self._summary_model,
@@ -325,6 +343,8 @@ class LocalAPI:
         if reason:
             raise PageIndexAPIError(f"Failed to submit document: {reason}")
         write_node_id(structure)
+        if self._summary_model is None:
+            return structure, None
         description = generate_doc_description(
             create_clean_structure_for_description(structure, top_level_only=True),
             model=self._summary_model,
@@ -481,6 +501,45 @@ class LocalAPI:
         """Per question, those of these documents whose file names have its words,
         as {doc_id: score}."""
         return self._store.search_names(questions, doc_ids)
+
+    @property
+    def page_search(self) -> bool:
+        """Whether a search is Page Search, which sends the API what it searches."""
+        return self._search_api is not None
+
+    def judge_pages(self, doc_id: str, questions: list[str],
+                    first: int, last: int) -> tuple[dict[int, list[float]], list[int]]:
+        """How likely each page from ``first`` to ``last`` is to help answer each
+        question, and the pages that could not be judged."""
+        from .local_page_search import scores
+        pictured = set(self.picture_pages(doc_id))
+        return scores(self._search_api, "page", "page", questions, (
+            {"page": page["page_index"],
+             "text": (page.get("markdown") or "")[:_JUDGED_PAGE_CHARACTERS],
+             **self._picture(doc_id, page["page_index"], pictured)}
+            for page in self._require_pages(doc_id, "Failed to search pages")
+            if first <= page["page_index"] <= last))
+
+    def judge_documents(self, documents: list[dict], questions: list[str],
+                        ) -> tuple[dict[str, list[float]], list[str]]:
+        """How likely each of these listed documents is to have what answers each
+        question, by its name, metadata and first pages, and those that could not be
+        judged."""
+        from .local_page_search import scores
+
+        def sent(document: dict) -> dict[str, Any]:
+            pages = (self._store.get_pages(document["id"]) or [])[:_JUDGED_DOCUMENT_PAGES]
+            texts = ((page.get("markdown") or "").strip() for page in pages)
+            return {"id": document["id"], "name": document["name"],
+                    "metadata": document.get("metadata"),
+                    "text": "\n\n".join(filter(None, texts))[:_JUDGED_DOCUMENT_CHARACTERS],
+                    **self._picture(document["id"], 1, self.picture_pages(document["id"]))}
+        return scores(self._search_api, "document", "id", questions, map(sent, documents))
+
+    def _picture(self, doc_id: str, page: int, pictured) -> dict[str, str]:
+        """The page's picture to send, when it is one of ``pictured``."""
+        return ({"image": base64.b64encode(self.draw(doc_id, page)[0]).decode()}
+                if page in pictured else {})
 
     def beginning(self, doc_id: str) -> str:
         """The first page's text on one line, "" when it has none."""
@@ -744,9 +803,10 @@ def _in_folder(folder_id: str | None, folder: str, recursive: bool) -> bool:
     return (folder_id or "") == folder
 
 
-def _fields(documents: list[dict], count: str = "documents") -> dict[str, dict]:
+def _fields(documents: list[dict], most: int | None = 20,
+            count: str = "documents") -> dict[str, dict]:
     """The metadata fields of documents, each with its type, how many documents have it
-    (as ``count``) and its values: a number's least and greatest, a string's 20
+    (as ``count``) and its values: a number's least and greatest, a string's ``most``
     commonest, by the documents that have them. In a collection a field has one type;
     elsewhere this is the commonest, and may be a list."""
     values: dict[str, dict[tuple, list]] = {}
@@ -769,7 +829,7 @@ def _fields(documents: list[dict], count: str = "documents") -> dict[str, dict]:
         elif kind == "string":
             commonest = sorted(Counter(found).items(), key=lambda kv: (-kv[1], kv[0]))
             field["values"] = [{"value": value, count: having}
-                               for value, having in commonest[:20]]
+                               for value, having in commonest[:most]]
     return fields
 
 
