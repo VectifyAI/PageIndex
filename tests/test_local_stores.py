@@ -144,6 +144,22 @@ def test_a_submission_that_fails_leaves_nothing(kind, client, submit, tmp_path, 
     assert client.list_documents()["total"] == 1
 
 
+def test_a_pdf_that_lists_a_page_that_is_none_is_refused(client, tmp_path):
+    path = tmp_path / "report.pdf"
+    path.write_bytes(build_pdf([TEXT, CHART, TEXT]).replace(
+        b"/Type /Page /Parent", b"/Type /Nope /Parent", 1))
+    with pytest.raises(PageIndexAPIError, match="2 of the 3 pages"):
+        client.submit_document(str(path))
+    assert client.list_documents()["total"] == 0
+
+
+def test_a_pdf_that_counts_too_many_pages_has_its_picture_pages(client, tmp_path):
+    path = tmp_path / "report.pdf"
+    path.write_bytes(build_pdf([TEXT, CHART]).replace(b"/Count 2", b"/Count 5"))
+    doc_id = client.submit_document(str(path))["doc_id"]
+    assert client._api._store.picture_pages(doc_id) == [2]
+
+
 def test_a_pdf_that_counts_its_pages_wrong_is_kept(client, tmp_path):
     path = tmp_path / "report.pdf"
     path.write_bytes(build_pdf([TEXT, CHART]).replace(b"/Count 2", b"/Count 5"))
