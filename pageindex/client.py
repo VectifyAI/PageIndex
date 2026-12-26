@@ -3036,9 +3036,8 @@ class PageIndexClient:
                     from agents import ModelSettings
                     config["model_settings"] = ModelSettings(
                         extra_args=extra_args)
-            if not getattr(self, "api_key", None):
-                from .local_chat import _takes_pictures
-                pictures = _takes_pictures(model)
+            from .local_chat import _takes_pictures
+            pictures = _takes_pictures(model)
         from .integrations.openai_agents import build_openai_tools
         config["tools"] = build_openai_tools(
             self, include_management, pictures=pictures)
@@ -3238,9 +3237,9 @@ class PageIndexClient:
         (``agent_instructions``) and the server entry (``as_claude_mcp``,
         itself the tool gate) with its ``allowed_tools`` pre-approval,
         one ``include_management`` and ``server_name`` applied
-        everywhere; a chosen model adds ``model`` (and its route's
-        ``env`` switch), and local mode ``max_buffer_size``, room for
-        page pictures — those keys are then taken, so pop them from
+        everywhere, and ``max_buffer_size``, room for page pictures;
+        a chosen model adds ``model`` (and its route's ``env``
+        switch) — those keys are then taken, so pop them from
         the result before passing your own ``model=``, ``env=`` or
         ``max_buffer_size=`` alongside the unpack. To target a folder, a collection or
         documents, prepend ``folder_context(folder_id)`` /
@@ -3290,8 +3289,7 @@ class PageIndexClient:
             # Pre-approval only — the server itself is already gated (the
             # read-only endpoint on cloud, the registered set locally).
             "allowed_tools": [f"mcp__{server_name}"],
-            **({} if getattr(self, "api_key", None)
-               else {"max_buffer_size": MAX_BUFFER_SIZE}),
+            "max_buffer_size": MAX_BUFFER_SIZE,
             **({"model": model} if model else {}),
             # Claude Code picks its transport from env switches; a route
             # prefix rides along as that one switch (the SDK merges env
