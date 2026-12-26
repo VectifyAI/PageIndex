@@ -814,12 +814,10 @@ def test_local_resolve_citations(local_client, indexed_doc):
 
 
 def test_local_paths_and_images(local_client, indexed_doc):
-    """Local documents have no folders and no stored images: a document's
-    path is its name, and the folder and image lookups refuse."""
+    """A local document's path is its name at the library root; the images
+    inside documents, and links to pictures, are the cloud's."""
     assert local_client.get_document_path(indexed_doc) == "sample.pdf"
-    for call in (lambda: local_client.get_folder_path("f-1"),
-                 lambda: local_client.get_folder_id("Research"),
-                 lambda: local_client.page_image_url(indexed_doc, 1),
+    for call in (lambda: local_client.page_image_url(indexed_doc, 1),
                  lambda: local_client.get_document_image(indexed_doc, "img-0.jpeg")):
         with pytest.raises(PageIndexAPIError, match="is cloud-only"):
             call()
@@ -1009,7 +1007,7 @@ def test_submit_rejections(local_client, sample_pdf, tmp_path):
         local_client.submit_document(str(tmp_path / "notes.txt"))
     with pytest.raises(PageIndexAPIError, match="unknown local processing mode"):
         local_client.submit_document(sample_pdf, mode="mcp")
-    with pytest.raises(PageIndexAPIError, match="folders"):
+    with pytest.raises(PageIndexAPIError, match="Folder not found"):
         local_client.submit_document(sample_pdf, folder_id="f1")
     with pytest.raises(PageIndexAPIError, match="beta_headers"):
         local_client.submit_document(sample_pdf, beta_headers=["block_reference"])
@@ -1151,7 +1149,7 @@ def test_document_management(local_client, indexed_doc):
     assert listing["total"] == 1
     assert listing["limit"] == 50 and listing["offset"] == 0
     assert listing["documents"][0]["id"] == indexed_doc
-    assert listing["documents"][0]["path"] is None
+    assert listing["documents"][0]["path"] == "sample.pdf"
 
     assert local_client.is_retrieval_ready(indexed_doc) is True
 
@@ -1197,6 +1195,21 @@ def test_manifest_invalid_entry_self_heals(
     assert listing["documents"][0]["id"] == indexed_doc
     healed = json.loads(manifest_path.read_text())
     assert healed["docs"][indexed_doc]["name"] == "sample.pdf"
+
+
+def test_a_stale_manifest_does_not_take_a_document_back(local_client, indexed_doc, tmp_path):
+    """Another process may write back the manifest it read before the document moved."""
+    for name in ("old", "new"):
+        local_client.create_folder(name)
+    local_client.update_document(indexed_doc, folder_id="old")
+    manifest_path = tmp_path / "store" / "manifest.json"
+    before = manifest_path.read_text()
+    local_client.update_document(indexed_doc, folder_id="new")
+    manifest_path.write_text(before)
+
+    assert local_client.list_documents()["documents"][0]["path"] == "new/sample.pdf"
+    local_client.delete_folder("old")
+    assert local_client.get_document(indexed_doc)["name"] == "sample.pdf"
 
 
 def test_manifest_updated_on_delete(local_client, indexed_doc, tmp_path):
@@ -1841,7 +1854,7 @@ def test_list_documents_validation(local_client):
         local_client.list_documents(limit=0)
     with pytest.raises(ValueError):
         local_client.list_documents(offset=-1)
-    with pytest.raises(PageIndexAPIError, match="folders"):
+    with pytest.raises(PageIndexAPIError, match="Folder not found"):
         local_client.list_documents(folder_id="f1")
     assert local_client.list_documents(recursive=True)["total"] == 0
     assert local_client.list_documents(folder_id="root")["total"] == 0
@@ -1920,25 +1933,13 @@ def test_traversal_ids_are_contained(local_client, indexed_doc, tmp_path):
     assert (store_root / "docs").exists()
 
 
-def test_folders_are_cloud_only(local_client):
-    with pytest.raises(PageIndexAPIError, match="cloud-only"):
-        local_client.create_folder("team")
-    with pytest.raises(PageIndexAPIError, match="cloud-only"):
-        local_client.list_folders()
-    with pytest.raises(PageIndexAPIError, match="cloud-only"):
-        local_client.delete_folder("f")
+def test_metadata_schemas_are_cloud_only(local_client):
     with pytest.raises(PageIndexAPIError, match="cloud-only"):
         local_client.create_metadata_schema("f", {"year": {"type": "number"}})
     with pytest.raises(PageIndexAPIError, match="cloud-only"):
         local_client.get_metadata_schema("f")
     with pytest.raises(PageIndexAPIError, match="cloud-only"):
         local_client.delete_metadata_schema("f")
-    with pytest.raises(PageIndexAPIError, match="folder_context is cloud-only"):
-        local_client.folder_context("f")
-    assert local_client.folder_context("root") == ""  # the library itself
-    from pageindex.agent_tools import targeting_block
-    with pytest.raises(PageIndexAPIError, match="folder_id is cloud-only"):
-        targeting_block(local_client, None, folder_id="f")  # chat(folder_id=)
 
 
 def test_collections_are_cloud_only(local_client, sample_pdf):
@@ -3671,9 +3672,8 @@ def test_get_collection(served):
     assert raised.value.status_code == 404
 
 
-def test_page_image_url_and_metadata_are_cloud_only(local_client):
+def test_page_image_url_and_collections_are_cloud_only(local_client):
     for call in (lambda: local_client.page_image_url("d", 1),
-                 lambda: local_client.update_document("d", metadata={"year": 2025}),
                  lambda: local_client.get_collection("c"),
                  lambda: local_client.get_collection_id("c")):
         with pytest.raises(PageIndexAPIError, match="cloud-only"):

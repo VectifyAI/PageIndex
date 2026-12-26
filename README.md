@@ -153,10 +153,11 @@ AMD’s total net revenue was **$34.639 billion in fiscal 2025**, up **$8.854 bi
 | Indexing | On your machine | Managed by PageIndex |
 | Storage | Local directory | Cloud storage |
 | Citations | Page-level | Page, with a box around the evidence |
-| Multimodal understanding | Charts, tables and figures, with `pageindex[pagedb]` | ✓ |
+| Search | By words | By meaning |
+| Multimodal understanding | Charts, tables and figures | ✓ |
 | [Collections & metadata](https://pageindex.ai/docs/documents/collections) | — | ✓ |
-| [Folders](https://pageindex.ai/docs/documents/folders) | — | ✓ |
-| [MCP server](https://pageindex.ai/docs/sdk/agents#connect-over-mcp) | On your machine, with `pageindex[pagedb]` | ✓ |
+| [Folders](https://pageindex.ai/docs/documents/folders) | ✓ | ✓ |
+| [MCP server](https://pageindex.ai/docs/sdk/agents#connect-over-mcp) | On your machine | ✓ |
 
 ### Also on PageIndex Cloud
 
@@ -236,7 +237,9 @@ doc_id = client.submit_document("report.pdf")["doc_id"]
 
 Local mode works with text-based PDFs. For scanned files, use [PageIndex Cloud](#pageindex-cloud).
 
-**Charts, tables and figures:** install `pip install -U "pageindex[pagedb]"` before you index, and the chat model can look at the pages themselves, not only their text, and reads tables with their rows and columns. A copy of each PDF is kept with its index, along with pictures of its chart pages, all on your machine. The chat model must accept images.
+**Charts, tables and figures:** a chat model that accepts images can look at the pages themselves, not only their text. For this a copy of each PDF is kept with its index, all on your machine.
+
+**Many documents, or many tables:** install `pip install -U "pageindex[pagedb]"` before you index your first document, and your library is kept in [PageDB](https://pypi.org/project/pagedb/), whose search stays fast however large the library grows and whose page text keeps a table's rows and columns. Without it, a library is a folder of JSON files. Both do the same things, and a library stays in the one it began in.
 
 <details>
 <summary>Read and manage your documents:</summary>
@@ -247,19 +250,28 @@ Read what you indexed:
 ```python
 tree = client.get_document_structure(doc_id)    # titles, page ranges, summaries; no text
 pages = client.get_page_content(doc_id, "5-7")  # the text of pages 5 to 7
-image = client.page_image(doc_id, 5)            # page 5 as a JPEG; needs pageindex[pagedb]
+image = client.page_image(doc_id, 5)            # page 5 as a JPEG
 docs = client.list_documents()                  # every indexed document
 ```
 
 To remove a document, call `client.delete_document(doc_id)`.
 
-**Use them from an MCP client.** With `pageindex[pagedb]` installed, `pageindex mcp` lets Claude Code, Codex and other MCP clients read your indexed documents. It runs on your machine over stdio and needs no API key:
+Keep them in folders. A local folder's ID is its path:
+
+```python
+folder = client.create_folder("Research")["folder"]["id"]     # "Research"
+client.submit_document("paper.pdf", folder_id=folder)         # index into it
+client.update_document(doc_id, folder_id=folder)              # or move a document there
+client.chat("What do these papers agree on?", folder_id=folder)
+```
+
+**Use them from an MCP client.** `pageindex mcp` lets Claude Code, Codex and other MCP clients read your indexed documents. It runs on your machine over stdio and needs no API key:
 
 ```bash
 claude mcp add pageindex-local -- pageindex mcp --storage-path "$PWD/.pageindex"
 ```
 
-An MCP client may start the server in another folder, so give the full path. The tools list and search the documents, and read their outlines, page text and page pictures. Search is by words, not meaning. A document submitted without `pageindex[pagedb]` is not included until you submit it again.
+An MCP client may start the server in another folder, so give the full path. The tools list and search the documents, and read their outlines, page text and page pictures. Search is by the words of file names and pages, not meaning. A document indexed before its PDF was kept has no page pictures until you submit it again.
 
 A PageIndex tree looks like a table of contents optimized for LLMs and agents:
 
@@ -455,6 +467,7 @@ options = ClaudeAgentOptions(
     system_prompt=instructions,
     mcp_servers={"pageindex": client.as_claude_mcp()},
     allowed_tools=["mcp__pageindex"],
+    max_buffer_size=16 * 2**20,  # room for page pictures
 )
 
 async def input_messages():

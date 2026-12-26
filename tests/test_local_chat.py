@@ -31,6 +31,9 @@ from pageindex.agent_tools import AGENT_INSTRUCTIONS, tool_names
 from pageindex.local_chat import CHAT_HEADER
 from pageindex.local_store import DocStore
 
+# seed_doc writes JSON documents.
+pytestmark = pytest.mark.usefixtures("without_pagedb")
+
 
 def seed_doc(storage_path, doc_id, name):
     pages = [{"page_index": 1, "markdown": "Page one text about apples"}]
@@ -3148,7 +3151,7 @@ def test_responses_items_reads_messages_with_a_warning(client, store_path,
         with pytest.warns(DeprecationWarning):
             assert "items" in result
         assert "items" not in list(result)
-        assert '"items"' not in json.dumps(result)
+        assert "items" not in json.loads(json.dumps(result))
 
 
 @needs_agents
@@ -6261,11 +6264,76 @@ def test_bridge_folder_id_reaches_the_messages_lane(bridge_client,
 
 
 @needs_agents
-def test_folder_id_is_cloud_only(client):
-    """A local library has no folders: folder_id refuses before any model
-    call, like the folder methods."""
-    with pytest.raises(PageIndexAPIError, match="cloud-only"):
+def test_folder_id_steers_a_local_chat(client, fake_model):
+    """A local folder's targeting text names it as the local tools take it,
+    by its path; a folder that is not there refuses before any model call."""
+    fake = fake_model([[_msg_item("Hi")]])
+    client.create_folder("Research")
+    client.create_folder("2024", parent_folder_id="Research")
+    client.chat_completions("q", folder_id="Research/2024")
+    assert fake.inputs[0][0]["content"] == (
+        "The user has specified folder: Research/2024\n"
+        'Discover its documents with browse_documents(path="Research/2024", '
+        'recursive=true) or search_documents(questions, path="Research/2024").')
+    with pytest.raises(PageIndexAPIError, match="Folder not found"):
         client.chat_completions("q", folder_id="f-1")
+
+
+@needs_agents
+@pytest.mark.parametrize("protocol, model, seen", [
+    ("chat_completions", "deepseek/deepseek-chat", False), ("chat_completions", "gpt-5.6", True),
+    ("chat_completions", "a-model-of-tomorrow", True), ("responses", "o3-mini", False),
+    ("responses", "gpt-5.6", True)])
+def test_a_model_that_takes_no_pictures_is_sent_none(client, tmp_path, fake_model,
+                                                     monkeypatch, protocol, model, seen):
+    """A picture in the tool result would make it refuse the request: it is told
+    of the picture instead."""
+    from conftest import build_pdf
+    monkeypatch.setattr("pageindex.local_api.LocalAPI._index_flash",
+                        lambda self, path: ([{"title": "Doc", "start_index": 1,
+                                              "end_index": 1}], "d"))
+    path = tmp_path / "report.pdf"
+    path.write_bytes(build_pdf(["A chart"]))
+    client.submit_document(str(path))
+    fake = fake_model([
+        [_call_item("view_pages", {"path": "report.pdf", "pages": "1"})],
+        [_msg_item("The answer")]])
+    client.chat("q", protocol=protocol, model=model)
+    sent = json.dumps(fake.inputs[1], default=str)
+    assert ("Picture left out" in sent) is not seen
+    assert ("base64" in sent) is seen
+
+    from agents.tool_context import ToolContext
+    config = client.openai_agent_config(model=model)
+    view_pages = next(tool for tool in config["tools"] if tool.name == "view_pages")
+    arguments = json.dumps({"path": "report.pdf", "pages": "1"})
+    given = asyncio.run(view_pages.on_invoke_tool(ToolContext(
+        None, tool_name="view_pages", tool_call_id="1", tool_arguments=arguments), arguments))
+    assert ("image" in [block["type"] for block in given]) is seen
+
+
+def test_which_models_take_pictures(monkeypatch):
+    import litellm
+    from pageindex.local_chat import _takes_pictures
+    monkeypatch.setattr(litellm, "model_cost", {
+        "maker/blind": {}, "seer": {"supports_vision": True},
+        "host/seer": {"supports_vision": False}, "other/seer": {}})
+    for model, takes in (("maker/blind", False), ("seer", True), ("host/seer", False),
+                         ("other/seer", True), ("third/seer", True), ("new", True)):
+        assert _takes_pictures(model) is _takes_pictures(f"litellm/{model}") is takes, model
+
+
+@needs_agents
+def test_a_cloud_chat_gets_the_pictures_whatever_the_model(bridge_client, fake_model,
+                                                           monkeypatch):
+    """LiteLLM's map leaves many models that see unmarked."""
+    client, bridge = bridge_client
+    monkeypatch.setattr(bridge, "call_tool", lambda name, arguments: (
+        [{"type": "image", "mimeType": "image/png", "data": "AAAA"}], False))
+    fake = fake_model([[_call_item("get_document", {"doc_name": "r.pdf"})],
+                       [_msg_item("The answer")]])
+    client.chat("q", model="azure/gpt-5.1-chat")
+    assert "AAAA" in json.dumps(fake.inputs[1], default=str)
 
 
 def test_targeting_block_scopes_one_collection(bridge_client, monkeypatch):
@@ -7233,11 +7301,10 @@ def test_chat_citations_managed(monkeypatch):
 
 
 def test_chat_citations_local_documents_use_the_frozen_copy(client, monkeypatch):
-    """Local documents with pagedb installed: the frozen copy joins the
-    system prompt the same way (pages are all local content has), by
-    format name too; a format the copy lacks raises."""
+    """Local documents: the frozen copy joins the system prompt the same
+    way (pages are all local content has), by format name too; a format
+    the copy lacks raises."""
     from pageindex.agent_tools import LOCAL_CITATION_PROMPTS
-    monkeypatch.setattr("pageindex.local_pages.installed", lambda: True)
     seen = []
     monkeypatch.setattr(
         local_chat, "run_chat_completions",

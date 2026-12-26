@@ -337,6 +337,18 @@ def test_workers_that_cannot_start_fall_back_sequential(monkeypatch):
         mod.build_pages(str(PDF), workers=2, min_pages=1)
 
 
+def test_a_stream_can_be_indexed_again():
+    """One page is always read without workers, which used to leave the stream at its end."""
+    from io import BytesIO
+
+    from conftest import build_pdf
+    from pageindex.flash import page_index_flash
+
+    stream = BytesIO(build_pdf(["Hello"]))
+    first = page_index_flash(stream, summary=False, optimize=False)
+    assert page_index_flash(stream, summary=False, optimize=False) == first
+
+
 def test_unusable_fork_server_falls_back_to_spawned_workers(monkeypatch):
     """A fork server started by a parent process fails in its forked child."""
     import multiprocessing

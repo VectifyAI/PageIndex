@@ -38,7 +38,7 @@ jobs:
       # "without" is the default install; "with" adds the optional extras
       - run: pip install -r requirements.txt pytest
       - if: matrix.agent-frameworks == 'with'
-        run: pip install claude-agent-sdk anthropic "pagedb>=0.1.0a3"
+        run: pip install claude-agent-sdk anthropic "pagedb>=0.1.0a4"
       - if: matrix.pdfium == '4'
         run: pip install "pypdfium2<5"
       - run: python -m pytest -q
