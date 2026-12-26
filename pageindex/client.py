@@ -2615,6 +2615,8 @@ class PageIndexClient:
                 whose metadata meets it, e.g. ``{"year": {"$gte": 2023}}``.
                 A key alone is equality; the operators are $eq, $ne, $in,
                 $gt, $gte, $lt, $lte, and $and / $or over a list of filters.
+                In local mode a key may have several at once, and a list
+                meets a condition when one of its items does.
 
         Returns:
             dict: {'documents': [...], 'total', 'limit', 'offset'}.
@@ -3311,6 +3313,18 @@ class PageIndexClient:
             "citations": [{"anchor": f"pageindex-citation-{i:02d}", "index": i,
                            **entry} for i, entry in enumerate(entries, 1)],
         }
+
+    def library_context(self) -> str:
+        """
+        Local-only: what the library holds, as text for your agent's prompt, so
+        that it need not call a tool to find out: the folders, the collections,
+        and the metadata fields with their values. It changes as documents are
+        added, so place it as ``document_context`` is.
+        """
+        if getattr(self, "api_key", None):
+            raise PageIndexAPIError("library_context() is local-only.")
+        from .agent_tools import library_block
+        return library_block(self)
 
     def folder_context(self, folder_id: str) -> str:
         """
