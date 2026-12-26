@@ -23,6 +23,7 @@ from pageindex import (PageClassifyClient, PageExtractClient, PageIndexAPIError,
                        PageSplitClient)
 
 page_index_module = importlib.import_module("pageindex.page_index_classic")
+pytestmark = pytest.mark.usefixtures("without_pagedb")
 
 
 STRUCTURE = [
@@ -67,9 +68,22 @@ def test_empty_api_key_raises():
         PageIndexClient(api_key="")
 
 
+@pytest.mark.parametrize("arguments", [
+    lambda key: {"api_key": key}, lambda key: {"index": {"api_key": key}},
+    lambda key: {"api_key": key, "storage": "local"}])
+def test_a_key_that_no_request_can_send_is_refused_unquoted(arguments):
+    for wrong in ("pi-SECRET\n123", "pi-SECRET 123", "“pi-SECRET”", " \n"):
+        with pytest.raises(PageIndexAPIError, match="not a PageIndex API key") as raised:
+            PageIndexClient(**arguments(wrong))
+        assert "SECRET" not in str(raised.value)
+    client = PageIndexClient(**arguments(" pi-SECRET-123\n"))
+    api = getattr(client._api, "_search_api", client._api)
+    assert api._headers() == {"api_key": "pi-SECRET-123"}
+
+
 def test_cloud_rejects_local_args():
-    with pytest.raises(PageIndexAPIError, match="model, storage_path"):
-        PageIndexClient(api_key="k", model="m", storage_path="/tmp/x")
+    with pytest.raises(PageIndexAPIError, match="model, summary_model"):
+        PageIndexClient(api_key="k", model="m", summary_model="s")
 
 
 def test_local_client_does_not_touch_disk(tmp_path):
@@ -101,7 +115,8 @@ def test_model_resolution_covers_every_generation(tmp_path):
     umbrella and mixed forms."""
     from pageindex.utils import DEFAULT_CHAT_MODEL, DEFAULT_INDEX_MODEL
     cases = [
-        ({}, DEFAULT_INDEX_MODEL, DEFAULT_INDEX_MODEL, DEFAULT_CHAT_MODEL),
+        ({}, DEFAULT_INDEX_MODEL, None, DEFAULT_CHAT_MODEL),
+        ({"chat_model": "c"}, DEFAULT_INDEX_MODEL, None, "c"),
         ({"model": "m"}, "m", "m", "m"),
         ({"model": "m", "retrieve_model": "r"}, "m", "m", "r"),
         ({"model": "m", "summary_model": "s", "retrieve_model": "r"},
@@ -207,7 +222,7 @@ def test_cloud_pinned_class_takes_index_slot(monkeypatch):
 
 
 def test_pinned_class_errors_name_a_reachable_exit():
-    """The pinned classes have no mode= (and Local no api_key=): their
+    """The pinned classes have no mode=: their
     refusals name the class and an exit that class can take, never a
     remedy that only PageIndexClient accepts. An explicit mode="local"
     is named the same way — the exit has to drop it."""
@@ -304,6 +319,142 @@ def test_index_slot_spellings(tmp_path, monkeypatch):
     monkeypatch.delenv("PAGEINDEX_API_KEY")
     with pytest.raises(PageIndexAPIError, match="PAGEINDEX_API_KEY"):
         PageIndexClient(index="pageindex-cloud")
+
+
+def test_storage_says_where_documents_live(tmp_path, monkeypatch):
+    from pageindex import PageIndexLocalClient
+    monkeypatch.setenv("PAGEINDEX_API_KEY", "pi-env")
+    for cloud in ("cloud", " Cloud ", "pageindex-cloud"):
+        assert PageIndexClient(storage=cloud).api_key == "pi-env"
+    client = PageIndexClient(storage="cloud", api_key="pi-k", chat="openai/m")
+    assert (client.api_key, client.chat_model) == ("pi-k", "openai/m")
+    # It agrees with the other spellings of cloud.
+    assert PageIndexClient(storage="cloud", index={"api_key": "pi-x"}).api_key == "pi-x"
+    assert PageIndexClient(storage="cloud", mode="cloud").api_key == "pi-env"
+
+    folder = tmp_path / "s"
+    for client in (PageIndexClient(storage=str(folder), index="i", chat="openai/m"),
+                   PageIndexClient(storage=folder, index={"model": "i"}),
+                   PageIndexClient(storage=str(folder), index_model="i"),
+                   PageIndexLocalClient(storage=str(folder), index="i")):
+        assert str(client.storage_path) == str(folder)
+        assert client.index_model == "i" and not hasattr(client, "api_key")
+    monkeypatch.chdir(tmp_path)
+    assert PageIndexClient(storage="local").storage_path == PageIndexClient().storage_path
+    # A folder that is itself named cloud stays reachable.
+    for named in ("./cloud", Path("cloud")):
+        assert not hasattr(PageIndexClient(storage=named), "api_key")
+
+
+def test_storage_refuses_what_disagrees_with_it(monkeypatch):
+    from pageindex import PageIndexLocalClient
+    monkeypatch.setattr("pageindex.client._env_cloud_key", lambda *a: (
+        pytest.fail("environment read before the cross-check")))
+    for kwargs, msg in (
+            ({"storage": "cloud", "mode": "local"}, 'mode="local" disagrees with storage="cloud"'),
+            ({"storage": "./x", "mode": "cloud"}, 'mode="cloud" disagrees with storage="./x"'),
+            ({"storage": "./x", "index": "cloud"}, 'storage="./x" disagrees with index='),
+            ({"storage": "cloud", "index": "i"}, 'storage="cloud" disagrees with index='),
+            ({"storage": "cloud", "api_key": "k", "index_model": "i"}, "nothing to configure"),
+            ({"storage": "./x", "storage_path": "./y"}, "use storage="),
+            ({"storage": "./x", "index": {"storage_path": "./y"}}, "use storage="),
+            ({"storage": "./x", "chat": "cloud"}, 'and drop storage="./x"'),
+            ({"storage": " "}, "names no place"), ({"storage": "Hosted"}, "names no place"),
+            ({"storage": "s3://bucket/index"}, "names no place"),
+            ({"storage": "https://api.pageindex.ai"}, "names no place"),
+            ({"storage": 5}, "got int")):
+        with pytest.raises(PageIndexAPIError, match=re.escape(msg)):
+            PageIndexClient(**kwargs)
+    with pytest.raises(PageIndexAPIError, match="PageIndexLocalClient pins local documents"):
+        PageIndexLocalClient(storage="cloud")
+
+
+def _search_key(client):
+    """The key a local client's Page Search has; None is Keyword Search."""
+    api = client._api._search_api
+    return api and api.api_key
+
+
+@pytest.mark.parametrize("local", [
+    {"storage": "local"}, {"storage": "./x"}, {"storage": "./x", "index": "i"},
+    {"storage_path": "./x"}, {"storage_path": "./x", "index_model": "i"},
+    {"mode": "local"}, {"mode": " Local ", "index_model": "i"}, {"index": "local"},
+    {"index": {"mode": "local"}}, {"index": {"storage_path": "./x", "model": "i"}}])
+def test_a_key_beside_any_word_of_local_is_only_for_page_search(local):
+    client = PageIndexClient("k", **local)
+    assert _search_key(client) == "k" and not hasattr(client, "api_key")
+    without = PageIndexClient(**local)
+    assert _search_key(without) is None
+    assert (client.storage_path, client.index_model) == (
+        without.storage_path, without.index_model)
+
+
+def test_which_search_a_local_library_gets(monkeypatch):
+    from pageindex import PageIndexLocalClient
+    monkeypatch.setenv("PAGEINDEX_SEARCH_API_KEY", "pis-env")  # only for the cloud
+    for new in (PageIndexClient, PageIndexLocalClient):
+        monkeypatch.setenv("PAGEINDEX_API_KEY", "")
+        assert _search_key(new()) is _search_key(new(search="keyword")) is None
+        with pytest.raises(PageIndexAPIError, match=(
+                '^search="page" needs a PageIndex API key: pass api_key=..., or set')):
+            new(search="page")
+        monkeypatch.setenv("PAGEINDEX_API_KEY", " pi-env\n")
+        assert _search_key(new()) == _search_key(new(search="page")) == "pi-env"
+        given = {"api_key": "pi-given", "storage": "local"}
+        assert _search_key(new(**given)) == "pi-given"
+        assert _search_key(new(search="keyword")) is None
+        assert _search_key(new(**given, search="keyword")) is None
+        with pytest.raises(PageIndexAPIError, match='"keyword" or "page", got "bm25"'):
+            new(search="bm25")
+
+
+def test_base_url_goes_with_a_key_from_the_environment(monkeypatch):
+    with pytest.raises(PageIndexAPIError, match="no key for it"):
+        PageIndexClient(base_url="https://api.example")
+    monkeypatch.setenv("PAGEINDEX_API_KEY", "pi-env")
+    client = PageIndexClient(base_url="https://api.example/")
+    assert client._api._search_api.BASE_URL == "https://api.example"
+
+
+def test_cloud_documents_have_page_search_only():
+    cloud = PageIndexClient(api_key="k", search="page")
+    assert cloud.api_key == "k" and cloud._searching_with("page") is cloud
+    for refused in (lambda: PageIndexClient(api_key="k", search="keyword"),
+                    lambda: cloud.chat("q", search="keyword")):
+        with pytest.raises(PageIndexAPIError, match="Keyword Search is for a local library"):
+            refused()
+
+
+@pytest.mark.parametrize("lane, how", [
+    ("run_chat_completions", {}), ("run_chat_stream", {"stream": True}),
+    ("run_chat_completions", {"protocol": "chat_completions"}),
+    ("run_responses", {"protocol": "responses"}),
+    ("run_messages", {"protocol": "messages"})])
+def test_chat_changes_the_search_for_one_call(lane, how, monkeypatch):
+    seen = []
+
+    def run(client, *args, **kwargs):
+        seen.append(client)
+        return {"choices": [{"message": {"content": "answer"}}]}
+    monkeypatch.setattr(f"pageindex.local_chat.{lane}", run)
+    client = PageIndexClient("k", storage="local", chat_model="anthropic/m")
+    keyword = PageIndexClient("k", storage="local", chat_model="anthropic/m",
+                              search="keyword")
+    for asked in (client, keyword):
+        before = _search_key(asked)
+        for search, key in (("keyword", None), ("page", "k"), (None, before)):
+            asked.chat("q", search=search, **how)
+            assert _search_key(seen[-1]) == key and _search_key(asked) == before
+            assert seen[-1]._api._store is asked._api._store
+    with pytest.raises(PageIndexAPIError, match='needs a PageIndex API key'):
+        PageIndexClient().chat("q", search="page", **how)
+
+
+def test_storage_cloud_without_a_key_names_a_way_out(monkeypatch):
+    monkeypatch.delenv("PAGEINDEX_API_KEY", raising=False)
+    monkeypatch.setattr("pageindex.client._env_key", lambda *a: None)
+    with pytest.raises(PageIndexAPIError, match='storage="cloud" reads.*api_key=...'):
+        PageIndexClient(storage="cloud")
 
 
 def test_chat_slot_spellings():
@@ -448,6 +599,29 @@ def test_env_key_found_from_cwd(tmp_path):
                          capture_output=True, text=True)
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "ok"
+
+
+def test_a_local_library_reads_the_key_from_dotenv(tmp_path):
+    """The client and `pageindex mcp` alike."""
+    (tmp_path / ".env").write_text("PAGEINDEX_API_KEY=pi-dotenv-cwd\n")
+    (tmp_path / "store").mkdir()
+    (tmp_path / "app.py").write_text(
+        "import sys\n"
+        "from types import SimpleNamespace\n"
+        "from pageindex import cli, library_mcp, local_store\n"
+        "if sys.argv[1] == 'client':\n"
+        "    from pageindex import PageIndexClient\n"
+        "    print(PageIndexClient()._api._search_api.api_key)\n"
+        "else:\n"
+        "    local_store.open_store = lambda _: SimpleNamespace(exists=lambda: True)\n"
+        "    library_mcp.serve = lambda store, manage, key: print(key)\n"
+        "    cli.main(['mcp'])\n")
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).parent.parent)}
+    env.pop("PAGEINDEX_API_KEY", None)
+    for how in ("client", "mcp"):
+        out = subprocess.run([sys.executable, "app.py", how], cwd=tmp_path, env=env,
+                             capture_output=True, text=True)
+        assert out.stdout.strip() == "pi-dotenv-cwd", out.stderr
 
 
 def test_env_not_loaded_from_install_dir(tmp_path, tmp_path_factory):
@@ -656,10 +830,11 @@ def test_get_tree_keeps_each_index_self_consistent(local_client, tmp_path,
     assert "Alpha body" in root["text"] and "Beta body" not in root["text"]
 
 
-def test_flash_description_reads_only_the_top_level(local_client, tmp_path, monkeypatch):
+def test_flash_description_reads_only_the_top_level(tmp_path, monkeypatch):
     """A parent's summary already covers its subtree, so the description
     prompt carries the top level alone."""
     from conftest import build_pdf
+    local_client = PageIndexClient(storage_path=str(tmp_path / "store"), index_model="m")
     pdf = tmp_path / "report.pdf"
     pdf.write_bytes(build_pdf(["Alpha body", "Beta body"]))
     structure = [{"title": "Report", "start_index": 1, "end_index": 2,
@@ -676,12 +851,43 @@ def test_flash_description_reads_only_the_top_level(local_client, tmp_path, monk
     assert "report summary" in prompts[0] and "alpha summary" not in prompts[0]
 
 
-def test_local_submit_reports_the_indexing_token_usage(local_client, tmp_path, monkeypatch):
+@pytest.mark.parametrize("settings, uses_model", [
+    ({}, False), ({"chat_model": "c"}, False), ({"use_embedded_toc": False}, False),
+    ({"optimize": "merge"}, False),
+    ({"index_model": "m"}, True), ({"model": "m"}, True), ({"summary_model": "m"}, True),
+    ({"optimize": "full"}, True), ({"summary_max_words": 80}, True),
+    ({"summary_concurrency": 4}, True), ({"summary_reasoning_effort": "low"}, True),
+    ({"index_backend": {"api_key": "k"}}, True)])
+def test_flash_indexing_calls_a_model_only_when_one_is_named_or_set_up(
+        tmp_path, monkeypatch, settings, uses_model):
+    from conftest import build_pdf
+    pdf = tmp_path / "long.pdf"
+    pdf.write_bytes(build_pdf([[(72, 740 - 14 * i, 10, f"{fruit} line {i} " * 6) for i in range(45)]
+                               for fruit in ("apples", "bananas")]))
+    called = []
+
+    async def summarize(model, prompt, **kw):
+        called.append(model)
+        return '{"summary": "s", "subsections": []}'
+    monkeypatch.setattr(pageindex.utils, "llm_acompletion", summarize)
+    monkeypatch.setattr(pageindex.utils, "llm_completion",
+                        lambda model, prompt, **kw: called.append(model) or "d")
+    client = PageIndexClient(storage_path=str(tmp_path / "store"), **settings)
+    doc_id = client.submit_document(str(pdf))["doc_id"]
+    tree = client.get_document_structure(doc_id)
+    assert tree and bool(called) == uses_model
+    assert all(("summary" in node) == uses_model for node in tree)
+    assert client.get_document(doc_id)["description"] == ("d" if uses_model else None)
+
+
+def test_local_submit_reports_the_indexing_token_usage(tmp_path, monkeypatch):
     """Every model call of one submit, async summaries and the sync
     description alike, is summed into its own result's usage."""
     import litellm
     from types import SimpleNamespace
     from conftest import build_pdf
+    local_client = PageIndexClient(storage_path=str(tmp_path / "store"),
+                                   index_model="gpt-6-luna")
     pdf = tmp_path / "long.pdf"
     pdf.write_bytes(build_pdf([[(72, 740 - 14 * i, 10, f"{fruit} line {i} " * 6) for i in range(45)]
                                for fruit in ("apples", "bananas")]))
@@ -813,12 +1019,10 @@ def test_local_resolve_citations(local_client, indexed_doc):
 
 
 def test_local_paths_and_images(local_client, indexed_doc):
-    """Local documents have no folders and no stored images: a document's
-    path is its name, and the folder and image lookups refuse."""
+    """A local document's path is its name at the library root; the images
+    inside documents, and links to pictures, are the cloud's."""
     assert local_client.get_document_path(indexed_doc) == "sample.pdf"
-    for call in (lambda: local_client.get_folder_path("f-1"),
-                 lambda: local_client.get_folder_id("Research"),
-                 lambda: local_client.page_image_url(indexed_doc, 1),
+    for call in (lambda: local_client.page_image_url(indexed_doc, 1),
                  lambda: local_client.get_document_image(indexed_doc, "img-0.jpeg")):
         with pytest.raises(PageIndexAPIError, match="is cloud-only"):
             call()
@@ -878,7 +1082,8 @@ def test_submit_name_exhaustion_rejects_before_indexing(
         local_client.submit_document(sample_pdf, mode="standard")
 
 
-def test_submit_flash(local_client, sample_pdf, monkeypatch):
+def test_submit_flash(tmp_path, sample_pdf, monkeypatch):
+    local_client = PageIndexClient(storage_path=str(tmp_path / "store"), index_model="m")
     calls = {}
     def fake_flash(pdf, summary=True, summary_model=None, **kwargs):
         calls["summary"] = summary
@@ -1008,7 +1213,7 @@ def test_submit_rejections(local_client, sample_pdf, tmp_path):
         local_client.submit_document(str(tmp_path / "notes.txt"))
     with pytest.raises(PageIndexAPIError, match="unknown local processing mode"):
         local_client.submit_document(sample_pdf, mode="mcp")
-    with pytest.raises(PageIndexAPIError, match="folders"):
+    with pytest.raises(PageIndexAPIError, match="Folder not found"):
         local_client.submit_document(sample_pdf, folder_id="f1")
     with pytest.raises(PageIndexAPIError, match="beta_headers"):
         local_client.submit_document(sample_pdf, beta_headers=["block_reference"])
@@ -1110,7 +1315,7 @@ def test_blank_pdf_rejected(local_client, tmp_path):
     from conftest import build_pdf
     blank = tmp_path / "blank.pdf"
     blank.write_bytes(build_pdf(["", ""]))
-    with pytest.raises(PageIndexAPIError, match="All pages are blank"):
+    with pytest.raises(PageIndexAPIError, match="blank or scans"):
         local_client.submit_document(str(blank))
 
 
@@ -1150,7 +1355,7 @@ def test_document_management(local_client, indexed_doc):
     assert listing["total"] == 1
     assert listing["limit"] == 50 and listing["offset"] == 0
     assert listing["documents"][0]["id"] == indexed_doc
-    assert listing["documents"][0]["path"] is None
+    assert listing["documents"][0]["path"] == "sample.pdf"
 
     assert local_client.is_retrieval_ready(indexed_doc) is True
 
@@ -1196,6 +1401,21 @@ def test_manifest_invalid_entry_self_heals(
     assert listing["documents"][0]["id"] == indexed_doc
     healed = json.loads(manifest_path.read_text())
     assert healed["docs"][indexed_doc]["name"] == "sample.pdf"
+
+
+def test_a_stale_manifest_does_not_take_a_document_back(local_client, indexed_doc, tmp_path):
+    """Another process may write back the manifest it read before the document moved."""
+    for name in ("old", "new"):
+        local_client.create_folder(name)
+    local_client.update_document(indexed_doc, folder_id="old")
+    manifest_path = tmp_path / "store" / "manifest.json"
+    before = manifest_path.read_text()
+    local_client.update_document(indexed_doc, folder_id="new")
+    manifest_path.write_text(before)
+
+    assert local_client.list_documents()["documents"][0]["path"] == "new/sample.pdf"
+    local_client.delete_folder("old")
+    assert local_client.get_document(indexed_doc)["name"] == "sample.pdf"
 
 
 def test_manifest_updated_on_delete(local_client, indexed_doc, tmp_path):
@@ -1840,7 +2060,7 @@ def test_list_documents_validation(local_client):
         local_client.list_documents(limit=0)
     with pytest.raises(ValueError):
         local_client.list_documents(offset=-1)
-    with pytest.raises(PageIndexAPIError, match="folders"):
+    with pytest.raises(PageIndexAPIError, match="Folder not found"):
         local_client.list_documents(folder_id="f1")
     assert local_client.list_documents(recursive=True)["total"] == 0
     assert local_client.list_documents(folder_id="root")["total"] == 0
@@ -1919,43 +2139,13 @@ def test_traversal_ids_are_contained(local_client, indexed_doc, tmp_path):
     assert (store_root / "docs").exists()
 
 
-def test_folders_are_cloud_only(local_client):
-    with pytest.raises(PageIndexAPIError, match="cloud-only"):
-        local_client.create_folder("team")
-    with pytest.raises(PageIndexAPIError, match="cloud-only"):
-        local_client.list_folders()
-    with pytest.raises(PageIndexAPIError, match="cloud-only"):
-        local_client.delete_folder("f")
+def test_declared_and_folder_metadata_fields_are_cloud_only(local_client):
     with pytest.raises(PageIndexAPIError, match="cloud-only"):
         local_client.create_metadata_schema("f", {"year": {"type": "number"}})
     with pytest.raises(PageIndexAPIError, match="cloud-only"):
         local_client.get_metadata_schema("f")
     with pytest.raises(PageIndexAPIError, match="cloud-only"):
         local_client.delete_metadata_schema("f")
-    with pytest.raises(PageIndexAPIError, match="folder_context is cloud-only"):
-        local_client.folder_context("f")
-    assert local_client.folder_context("root") == ""  # the library itself
-    from pageindex.agent_tools import targeting_block
-    with pytest.raises(PageIndexAPIError, match="folder_id is cloud-only"):
-        targeting_block(local_client, None, folder_id="f")  # chat(folder_id=)
-
-
-def test_collections_are_cloud_only(local_client, sample_pdf):
-    for call in (lambda: local_client.create_collection("papers"),
-                 local_client.list_collections,
-                 lambda: local_client.delete_collection("c"),
-                 lambda: local_client.get_metadata_schema(collection_id="c")):
-        with pytest.raises(PageIndexAPIError, match="cloud-only"):
-            call()
-    with pytest.raises(PageIndexAPIError, match="collection_context is cloud-only"):
-        local_client.collection_context("c")
-    from pageindex.agent_tools import targeting_block
-    with pytest.raises(PageIndexAPIError, match="collection_id is cloud-only"):
-        targeting_block(local_client, None, collection_id="c")  # chat(collection_id=)
-    for call in (lambda: local_client.submit_document(sample_pdf, collection_id="c"),
-                 lambda: local_client.list_documents(collection_id="c")):
-        with pytest.raises(PageIndexAPIError, match="collections are not supported"):
-            call()
 
 
 # ── local: retrieval endpoints are cloud-only ──
@@ -3567,15 +3757,34 @@ def test_update_document_changes_only_the_keys_named(served):
     assert calls[-1]["json"] == {"year": 2025}
 
 
-def test_list_documents_by_metadata(served, local_client):
+def test_a_path_in_a_collection_goes_to_the_cloud(searching, sample_pdf):
+    client, calls, answers = searching
+    answers.to = lambda method, path, kw: (
+        {"doc_id": "pi-1", "name": "sample.pdf"} if path == "/doc/"
+        else {"documents": [], "total": 0} if path == "/docs/"
+        else _documents_found([], []))
+
+    client.documents.submit_document(
+        sample_pdf, collection_id="c-1", path="2024/Q3/report.pdf")
+    assert calls[-1]["data"]["path"] == "2024/Q3/report.pdf"
+    client.upload(sample_pdf, collection_id="c-1", path="2024/b.pdf", wait=False)
+    assert calls[-1]["data"]["path"] == "2024/b.pdf"
+
+    client.documents.list_documents(collection_id="c-1", path="2024")
+    assert (calls[-1]["path"], calls[-1]["params"]["path"]) == ("/docs/", "2024")
+    for ask in (client.search_documents, client.search):
+        ask(["q1", "q2"], collection_id="c-1", path="2024/Q3")
+        assert (calls[-1]["path"], calls[-1]["json"]["path"]) == (
+            "/docs/search/", "2024/Q3")
+
+
+def test_list_documents_by_metadata(served):
     client, calls, answers = served
     answers.to = lambda method, path, kw: {"documents": [], "total": 0}
     wanted = {"year": {"$gte": 2023}}
     client.list_documents(collection_id="c-1", filter=wanted)
     assert calls[-1]["params"] == {"limit": 50, "offset": 0, "collection_id": "c-1",
                                    "metadata_filter": json.dumps(wanted)}
-    with pytest.raises(PageIndexAPIError, match="cloud-only"):
-        local_client.list_documents(filter=wanted)
 
 
 def test_wait_document(served, monkeypatch):
@@ -3670,13 +3879,14 @@ def test_get_collection(served):
     assert raised.value.status_code == 404
 
 
-def test_page_image_and_metadata_are_cloud_only(local_client):
-    for call in (lambda: local_client.page_image("d", 1),
-                 lambda: local_client.update_document("d", metadata={"year": 2025}),
-                 lambda: local_client.get_collection("c"),
-                 lambda: local_client.get_collection_id("c")):
-        with pytest.raises(PageIndexAPIError, match="cloud-only"):
-            call()
+def test_library_context_is_local_only(served):
+    with pytest.raises(PageIndexAPIError, match="local-only"):
+        served[0].library_context()
+
+
+def test_page_image_url_is_cloud_only(local_client):
+    with pytest.raises(PageIndexAPIError, match="cloud-only"):
+        local_client.page_image_url("d", 1)
 
 
 def test_cloud_collection_metadata_schema(cloud):
@@ -4148,6 +4358,29 @@ def test_image_url_request_wiring(cloud):
         client.get_document_image("pi/1", "img-7.jpeg")
 
 
+def test_a_document_is_looked_up_by_its_whole_path(monkeypatch, cloud):
+    client, calls, fake = cloud
+    newest_first = [
+        {"id": "pi-old", "name": "report.pdf", "path": "Old/report.pdf", "collectionId": None},
+        {"id": "pi-q3", "name": "report.pdf", "path": "2024/Q3/report.pdf",
+         "collectionId": "c-1"}]
+
+    def handler(method, url, kw):
+        named = kw["params"]["name"] == "report.pdf"
+        return FakeResponse({"documents": newest_first[:kw["params"]["limit"]] if named else []})
+    _patch_requests(monkeypatch, handler)
+
+    assert client.get_document_id("Old/report.pdf") == "pi-old"
+    # However submit_document(path=) was given it.
+    for path in "2024/Q3/report.pdf", "/2024//Q3/report.pdf", "2024\\Q3\\report.pdf":
+        assert client.get_document_id(path) == "pi-q3"
+    # Deleted from its collection, say: the other one is not it.
+    with pytest.raises(PageIndexAPIError, match="No document named '2023/report.pdf'"):
+        client.get_document_id("2023/report.pdf")
+    with pytest.raises(PageIndexAPIError, match="names 2 documents"):
+        client.get_document_id("report.pdf")
+
+
 def test_folder_and_document_paths(cloud, monkeypatch):
     """Paths are folder names root first; get_folder_id reads one back, a
     document outside the API's folders is just its name, a path two
@@ -4168,7 +4401,8 @@ def test_folder_and_document_paths(cloud, monkeypatch):
                                  "folderId": doc_folders[doc_id]})
         if url.endswith("/docs/"):
             name = kw.get("params", {}).get("name", "")
-            docs = [{"id": did, "name": f"{did}.pdf"}
+            paths = {"pi-nested": "Research/Papers/pi-nested.pdf", "pi-library": None}
+            docs = [{"id": did, "name": f"{did}.pdf", "path": paths.get(did, f"{did}.pdf")}
                     for did in doc_folders if f"{did}.pdf" == name]
             return FakeResponse({"documents": docs})
         return FakeResponse({})
@@ -4414,7 +4648,7 @@ def test_folder_context(cloud):
     assert text.startswith("The user has specified folder: Q3\n")
     assert ('Folder metadata: {"id": "f-2", "name": "Q3", '
             '"description": "quarterly"}\n') in text
-    assert 'browse_documents(folder_id="f-2", recursive=true)' in text
+    assert 'with folder_id="f-2", recursive=true.' in text
     assert ('Folder metadata: {"id": "f-1", "name": "Research"}\n'
             in client.folder_context("f-1"))
     with pytest.raises(PageIndexAPIError, match="not found"):
@@ -5670,8 +5904,6 @@ def test_mode_declaration_top_level(monkeypatch):
     monkeypatch.delenv("PAGEINDEX_API_KEY")
     with pytest.raises(PageIndexAPIError, match="PAGEINDEX_API_KEY"):
         PageIndexClient(mode="cloud")
-    with pytest.raises(PageIndexAPIError, match="conflicts with api_key"):
-        PageIndexClient(api_key="k", mode="local")
     with pytest.raises(PageIndexAPIError, match='"cloud" or "local"'):
         PageIndexClient(mode="banana")
 
@@ -6651,7 +6883,8 @@ def test_flash_knobs_reach_the_local_indexer(tmp_path, sample_pdf, monkeypatch):
     assert run(index={"summary_concurrency": 8, "summary_max_words": 80,
                       "use_embedded_toc": False, "optimize": "off",
                       "summary_reasoning_effort": "low"}) == (8, 80, False, False, "low")
-    assert run() == (None, None, True, "full", None)
+    assert run(index="m") == (None, None, True, "full", None)
+    assert run() == (None, None, True, False, None)
     for kwargs, msg in (({"index": {"use_embedded_toc": "no"}},
                          r'index\["use_embedded_toc"\] must be a bool'),
                         ({"optimize": "sometimes"},

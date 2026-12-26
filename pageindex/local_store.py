@@ -1,4 +1,7 @@
-"""On-disk document store behind PageIndexClient's local mode."""
+"""Where local mode keeps its documents: JSON files here, or PageDB (pagedb_store).
+
+The two stores have the same methods, so that everything above them works on
+either. ``open_store`` picks the one a storage path has."""
 from __future__ import annotations
 
 import json
@@ -9,7 +12,52 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from .errors import PageIndexAPIError
+from .local_search import search
+from .pdf_pages import draw, picture_pages
+
 logger = logging.getLogger(__name__)
+
+#: The longest side of a page's picture, the size the cloud's chat sees one at.
+PAGE_SIDE = 1320
+#: The file, beside a store's documents, of its collections: {id: {name, ...}}.
+COLLECTIONS = "collections.json"
+
+
+def open_store(storage_path):
+    """The store at ``storage_path``: a JSON one stays one; a new one is PageDB's
+    when pagedb is installed."""
+    from . import pagedb_store
+    plain = DocStore(storage_path)
+    folder = pagedb_store.library_path(storage_path)
+    if plain.exists():
+        return plain
+    if pagedb_store.installed():
+        return pagedb_store.PageDBStore(folder)
+    if folder.exists():
+        raise PageIndexAPIError(
+            f"The documents in {folder} are kept in PageDB, which is not installed: "
+            'pip install "pageindex[pagedb]"')
+    return plain
+
+
+@contextmanager
+def locked(folder: Path):
+    """Cross-process mutex for check-then-write sequences (name
+    uniquing before save). fcntl is absent on Windows, where the
+    pre-existing best-effort behavior stays."""
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    folder.mkdir(parents=True, exist_ok=True)
+    with open(folder / ".lock", "w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 def _write_json_atomic(path: Path, data) -> None:
@@ -40,6 +88,17 @@ def _read_json(path: Path):
         return None
 
 
+def _read_list(path: Path):
+    """What the library lists in this file, None when there is no file. One that cannot
+    be read is an error: taken for empty, the next change would write over it."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        raise PageIndexAPIError(f"Cannot read {path}: {e}") from e
+
+
 def _is_safe_id(value: str) -> bool:
     return (
         isinstance(value, str)
@@ -64,6 +123,7 @@ def _is_valid_meta(meta, doc_id: str) -> bool:
         and page_num >= 0
         and (meta.get("folderId") is None
              or isinstance(meta.get("folderId"), str))
+        and (meta.get("path") is None or isinstance(meta.get("path"), str))
         and (meta.get("metadata") is None
              or isinstance(meta.get("metadata"), dict))
         and (meta.get("mode") is None or isinstance(meta.get("mode"), str))
@@ -71,17 +131,27 @@ def _is_valid_meta(meta, doc_id: str) -> bool:
 
 
 class DocStore:
+    """A folder of JSON files, one folder in it a document."""
+
     def __init__(self, storage_dir: str):
         self._root = Path(storage_dir).expanduser()
         self._docs = self._root / "docs"
         self._manifest = self._root / "manifest.json"
+        self._folders = self._root / "folders.json"
+        self._collections = self._root / COLLECTIONS
+
+    def exists(self) -> bool:
+        """Whether a document, folder or collection is kept here: a "docs" folder may
+        be any."""
+        return (self._folders.is_file() or self._collections.is_file()
+                or any(self._docs.glob("*/doc.json")))
 
     def _doc_dir(self, doc_id: str) -> Path | None:
         if not _is_safe_id(doc_id):
             return None
         return self._docs / doc_id
 
-    # ── manifest cache ──
+    # ── manifest: a second copy of each doc.json, for one that cannot be read ──
     def _read_manifest(self) -> dict:
         data = _read_json(self._manifest)
         docs = data.get("docs") if isinstance(data, dict) else None
@@ -93,25 +163,26 @@ class DocStore:
         except OSError:
             pass
 
-    @contextmanager
     def lock(self):
-        """Cross-process mutex for check-then-write sequences (name
-        uniquing before save). fcntl is absent on Windows, where the
-        pre-existing best-effort behavior stays."""
-        try:
-            import fcntl
-        except ImportError:
-            yield
-            return
-        self._root.mkdir(parents=True, exist_ok=True)
-        with open(self._root / ".lock", "w") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(handle, fcntl.LOCK_UN)
+        return locked(self._root)
 
     # ── documents ──
+    def add_pdf(self, doc_id: str, pdf: str) -> "list[str] | None":
+        """Keeps the PDF under an id ``save_document`` then makes a document of. Returns
+        its pages' texts, when the store reads them itself."""
+        from pypdfium2 import PdfiumError
+        doc_dir = self._docs / doc_id
+        doc_dir.mkdir(parents=True)
+        shutil.copyfile(pdf, doc_dir / "document.pdf")
+        try:
+            pictures = picture_pages(
+                doc_dir / "document.pdf", doc_dir / "pictures", PAGE_SIDE)
+        except PdfiumError as e:  # a damaged PDF, whose text PyPDF2 has read all the same
+            logger.warning("No page pictures for %s: %s", pdf, e)
+            pictures = []
+        _write_json_atomic(doc_dir / "pictures.json", pictures)
+        return None
+
     def save_document(self, doc_id: str, meta: dict, tree: list, pages: list) -> None:
         doc_dir = self._doc_dir(doc_id)
         if doc_dir is None:
@@ -119,10 +190,17 @@ class DocStore:
         doc_dir.mkdir(parents=True, exist_ok=True)
         _write_json_atomic(doc_dir / "tree.json", tree)
         _write_json_atomic(doc_dir / "pages.json", pages)
-        _write_json_atomic(doc_dir / "doc.json", meta)
+        self._write_meta(doc_id, meta)
+
+    def _write_meta(self, doc_id: str, meta: dict) -> None:
+        _write_json_atomic(self._docs / doc_id / "doc.json", meta)
         manifest = self._read_manifest()
         manifest[doc_id] = meta
         self._write_manifest(manifest)
+
+    def update_meta(self, doc_id: str, **changes) -> None:
+        """Changes a document's ``folderId`` or ``metadata``."""
+        self._write_meta(doc_id, {**self.get_meta(doc_id), **changes})
 
     def _read_doc_file(self, doc_id: str, name: str):
         doc_dir = self._doc_dir(doc_id)
@@ -142,6 +220,9 @@ class DocStore:
     def get_tree(self, doc_id: str) -> list | None:
         return self._read_doc_file(doc_id, "tree.json")
 
+    def outline_building(self, doc_id: str) -> bool:
+        return False  # a document is saved with its tree
+
     def get_pages(self, doc_id: str) -> list | None:
         return self._read_doc_file(doc_id, "pages.json")
 
@@ -156,14 +237,16 @@ class DocStore:
         for name in dir_names:
             if not (self._docs / name / "doc.json").is_file():
                 continue
-            meta = cached.get(name)
+            # Not the manifest's first: another process may have written back one it
+            # read before the document was moved.
+            meta = _read_json(self._docs / name / "doc.json")
             if not _is_valid_meta(meta, name):
-                meta = _read_json(self._docs / name / "doc.json")
+                meta = cached.get(name)
             if _is_valid_meta(meta, name):
                 fresh[name] = meta
         if fresh != cached:
             self._write_manifest(fresh)
-        return list(fresh.values())
+        return [fresh[doc_id] for doc_id in sorted(fresh)]
 
     def delete_document(self, doc_id: str) -> bool:
         doc_dir = self._doc_dir(doc_id)
@@ -184,3 +267,73 @@ class DocStore:
         if manifest.pop(doc_id, None) is not None:
             self._write_manifest(manifest)
         return existed
+
+    # ── folders: a document's is its meta's folderId, the folder's path ──
+    def folders(self) -> list[str]:
+        """Every folder's path."""
+        return _read_list(self._folders) or []
+
+    def create_folder(self, path: str) -> None:
+        self._root.mkdir(parents=True, exist_ok=True)
+        _write_json_atomic(self._folders, sorted([*self.folders(), path]))
+
+    def delete_folder(self, path: str) -> None:
+        """With every folder and document in it."""
+        def inside(folder: str | None) -> bool:
+            return f"{folder or ''}/".startswith(f"{path}/")
+        for meta in self.list_metas():
+            if inside(meta.get("folderId")):
+                self.delete_document(meta["id"])
+        _write_json_atomic(self._folders, [f for f in self.folders() if not inside(f)])
+
+    # ── collections: a document's is its meta's collectionId ──
+    def collections(self) -> "dict[str, dict]":
+        """What is kept of each collection, by its id, oldest first."""
+        return _read_list(self._collections) or {}
+
+    def create_collection(self, collection_id: str, row: dict) -> None:
+        self._root.mkdir(parents=True, exist_ok=True)
+        _write_json_atomic(self._collections, {**self.collections(), collection_id: row})
+
+    def delete_collection(self, collection_id: str) -> None:
+        """With every document in it."""
+        for meta in self.list_metas():
+            if meta.get("collectionId") == collection_id:
+                self.delete_document(meta["id"])
+        _write_json_atomic(self._collections, {
+            key: row for key, row in self.collections().items() if key != collection_id})
+
+    # ── search and pictures ──
+    def search(self, questions: list[str], doc_ids: list[str]) -> list:
+        """Each question's hits in these documents (see local_search). Every call
+        reads all their pages: a large library is for PageDB, which has an index."""
+        return search(questions, (
+            (doc_id, page["page_index"], page.get("markdown") or "")
+            for doc_id in doc_ids for page in self.get_pages(doc_id) or []))
+
+    def search_names(self, questions: list[str], doc_ids: list[str]) -> list:
+        """Each question's {document id: score}, of those with its words in their names or
+        descriptions."""
+        wanted = set(doc_ids)
+        names = [(meta["id"], 1, f"{Path(meta['name']).stem} {meta.get('description') or ''}")
+                 for meta in self.list_metas() if meta["id"] in wanted]
+        return [{doc_id: score for doc_id, _, score in hits}
+                for hits in search(questions, names)]
+
+    def picture_pages(self, doc_id: str) -> list[int]:
+        """The pages that are pictures: scans and charts."""
+        return self._read_doc_file(doc_id, "pictures.json") or []
+
+    def draw(self, doc_id: str, page: int, box=None, max_side: int = PAGE_SIDE,
+             dpi: int | None = None) -> tuple[bytes, str]:
+        """A page, or its part ``box``, as (image, media type)."""
+        kept = self._docs / doc_id / "pictures" / f"{page}.jpeg"
+        if box is None and dpi is None and kept.is_file():
+            return kept.read_bytes(), "image/jpeg"  # drawn when the document was added
+        pdf = self._docs / doc_id / "document.pdf"
+        if not pdf.is_file():
+            raise PageIndexAPIError(
+                "this document has no page pictures, as it was submitted before its "
+                "PDF was kept with it. Only the user can change that, by deleting it and "
+                "then submitting its PDF again.")
+        return draw(pdf, page, max_side, box, dpi), "image/jpeg"

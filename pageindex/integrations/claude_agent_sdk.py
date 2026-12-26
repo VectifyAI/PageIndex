@@ -36,6 +36,9 @@ from ..errors import PageIndexAPIError
 # 50,000 chars; PageIndex results run to about TOOL_RESPONSE_CHAR_LIMIT,
 # so twice it keeps them whole.
 MAX_RESULT_CHARS = TOOL_RESPONSE_CHAR_LIMIT * 2
+# A tool result comes back as one stdout line: room for page pictures past
+# the SDK's 1 MiB default.
+MAX_BUFFER_SIZE = 16 * 2**20
 
 
 def build_claude_mcp(client, include_management: bool = False, *,
@@ -242,9 +245,7 @@ def claude_code_options(model: str, reasoning_effort=None, **options):
         model=wire, tools=[], setting_sources=[], strict_mcp_config=True,
         verbatim_prompts=True, cwd=cwd,
         extra_args={"no-session-persistence": None},
-        # a tool result comes back as one stdout line: room for page images
-        # past the SDK's 1 MiB default
-        max_buffer_size=16 * 2**20,
+        max_buffer_size=MAX_BUFFER_SIZE,
         env={**SUBSCRIPTION_ENV,
              # no session-title model call per run
              "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",

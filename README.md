@@ -92,10 +92,7 @@ from pageindex import PageIndexClient
 
 os.environ["OPENAI_API_KEY"] = "your-openai-key"
 
-client = PageIndexClient(
-    index="gpt-6-luna",                 # model to build the tree index
-    chat="gpt-6.2-sol",                 # model to search the tree
-)
+client = PageIndexClient(chat="gpt-6.2-sol")  # model to search the tree
 doc_id = client.submit_document("report.pdf")["doc_id"]
 
 answer = client.chat("What was the 2023 operating margin?", doc_id=doc_id)
@@ -104,10 +101,10 @@ print(answer)
 
 ### Model Recommendations
 
-- **`index=`: a basic model is sufficient.** The tree structure itself is extracted from the document layout without an LLM; the index model only summarizes and refines it, which a basic model does well.
 - **`chat=`: use the best model you can afford.** The chat model searches the tree to retrieve information. See [Query cost and accuracy](#query-cost-and-accuracy).
+- **`index=` is optional.** The tree structure is extracted from the document layout without an LLM. Name a model, e.g., `index="gpt-6-luna"`, and it also summarizes and refines the tree, which a basic model does well.
 
-**Have a Claude subscription?** PageIndex can use your subscription to call Claude models through Claude Code: usage is covered by your plan, no API key needed. Install with `pip install -U "pageindex[claude]"`, then prefix model names with `claude-code/`, e.g., `index="claude-code/haiku"`, `chat="claude-code/opus"`.
+**Have a Claude subscription?** PageIndex can use your subscription to call Claude models through Claude Code: usage is covered by your plan, no API key needed. Install with `pip install -U "pageindex[claude]"`, then prefix the model name with `claude-code/`, e.g., `chat="claude-code/opus"`.
 
 # PageIndex Cloud
 
@@ -123,7 +120,7 @@ os.environ["PAGEINDEX_API_KEY"] = "your-pageindex-key"
 os.environ["OPENAI_API_KEY"] = "your-openai-key"
 
 client = PageIndexClient(
-    index="cloud",                       # build and store the index in PageIndex Cloud
+    storage="cloud",                     # build and store the index in PageIndex Cloud
     chat="gpt-6.2-sol",                  # use your preferred compatible model for chat
 )
 doc_id = client.submit_document("report.pdf", wait=True)["doc_id"]
@@ -153,10 +150,11 @@ AMD’s total net revenue was **$34.639 billion in fiscal 2025**, up **$8.854 bi
 | Indexing | On your machine | Managed by PageIndex |
 | Storage | Local directory | Cloud storage |
 | Citations | Page-level | Page, with a box around the evidence |
-| Multimodal understanding | — | ✓ |
-| [Collections & metadata](https://pageindex.ai/docs/documents/collections) | — | ✓ |
-| [Folders](https://pageindex.ai/docs/documents/folders) | — | ✓ |
-| [MCP server](https://pageindex.ai/docs/sdk/agents#connect-over-mcp) | — | ✓ |
+| Search | [Keyword Search or Page Search](#local-search) | Page Search |
+| Multimodal understanding | Charts, tables and figures | ✓ |
+| [Collections & metadata](https://pageindex.ai/docs/documents/collections) | ✓ | ✓ |
+| [Folders](https://pageindex.ai/docs/documents/folders) | ✓ | ✓ |
+| [MCP server](https://pageindex.ai/docs/sdk/agents#connect-over-mcp) | On your machine | ✓ |
 
 ### Also on PageIndex Cloud
 
@@ -196,10 +194,7 @@ from pageindex import PageIndexClient
 
 os.environ["OPENAI_API_KEY"] = "your-openai-key"
 
-client = PageIndexClient(
-    index="gpt-6-luna",                 # model to build the tree index
-    chat="gpt-6.2-sol",                 # model to search the tree
-)
+client = PageIndexClient(chat="gpt-6.2-sol")  # model to search the tree
 ```
 
 </details>
@@ -208,21 +203,21 @@ client = PageIndexClient(
 <summary>Models and API keys:</summary>
 <br>
 
-- **`index=`: a basic model is sufficient.** The tree structure itself is extracted from the document layout without an LLM; the index model only summarizes and refines it, which a basic model does well.
 - **`chat=`: use the best model you can afford.** The chat model searches the tree to retrieve information. See [Query cost and accuracy](#query-cost-and-accuracy).
+- **`index=` is optional.** The tree structure is extracted from the document layout without an LLM. Name a model, e.g., `index="gpt-6-luna"`, and it also summarizes and refines the tree, which a basic model does well.
 
 Model names follow [LiteLLM's naming](https://docs.litellm.ai/docs/providers). The two models can come from different providers; set the API key of each provider you use:
 
-| Provider | `index=` | `chat=` | API key |
+| Provider | `chat=` | `index=` (optional) | API key |
 |---|---|---|---|
-| OpenAI | `gpt-6-luna` | `gpt-6.2-sol` | `OPENAI_API_KEY` |
-| Anthropic | `anthropic/claude-haiku-5-5` | `anthropic/claude-opus-5-5` | `ANTHROPIC_API_KEY` |
-| OpenRouter | `openrouter/anthropic/claude-haiku-5-5` | `openrouter/anthropic/claude-opus-5-5` | `OPENROUTER_API_KEY` |
-| Claude subscription | `claude-code/haiku` | `claude-code/opus` | none; install `pageindex[claude]` |
+| OpenAI | `gpt-6.2-sol` | `gpt-6-luna` | `OPENAI_API_KEY` |
+| Anthropic | `anthropic/claude-opus-5-5` | `anthropic/claude-haiku-5-5` | `ANTHROPIC_API_KEY` |
+| OpenRouter | `openrouter/anthropic/claude-opus-5-5` | `openrouter/anthropic/claude-haiku-5-5` | `OPENROUTER_API_KEY` |
+| Claude subscription | `claude-code/opus` | `claude-code/haiku` | none; install `pageindex[claude]` |
 
-Leave out `index=`, and indexing uses `gpt-6-luna`, which needs `OPENAI_API_KEY`. For other providers, see the [LiteLLM provider list](https://docs.litellm.ai/docs/providers).
+For other providers, see the [LiteLLM provider list](https://docs.litellm.ai/docs/providers).
 
-Indexed documents are kept in `./.pageindex`. To keep them elsewhere, pass the index side as a dict: `index={"model": "gpt-6-luna", "storage_path": "my-index"}`.
+Indexed documents are kept in `./.pageindex`. To keep them elsewhere, name a folder: `storage="./my-library"`.
 
 </details>
 
@@ -232,9 +227,13 @@ Indexed documents are kept in `./.pageindex`. To keep them elsewhere, pass the i
 doc_id = client.submit_document("report.pdf")["doc_id"]
 ```
 
-`submit_document` builds the tree on your machine: the structure comes from the PDF's own layout, without an LLM, and the index model only writes node summaries and refines the tree.
+`submit_document` builds the tree on your machine: the structure comes from the PDF's own layout, without an LLM. If you named an index model, it then writes node summaries and refines the tree.
 
-Local mode works with text-based PDFs. For scanned files and image understanding, use [PageIndex Cloud](#pageindex-cloud).
+Local mode works with text-based PDFs. For scanned files, use [PageIndex Cloud](#pageindex-cloud).
+
+**Charts, tables and figures:** a chat model that accepts images can look at the pages themselves, not only their text. For this a copy of each PDF is kept with its index, all on your machine.
+
+**Many documents, or many tables:** install `pip install -U "pageindex[pagedb]"` before you index your first document, and your library is kept in [PageDB](https://pypi.org/project/pagedb/), whose search stays fast however large the library grows and whose page text keeps a table's rows and columns. Without it, a library is a folder of JSON files. Both do the same things, and a library stays in the one it began in.
 
 <details>
 <summary>Read and manage your documents:</summary>
@@ -245,12 +244,71 @@ Read what you indexed:
 ```python
 tree = client.get_document_structure(doc_id)    # titles, page ranges, summaries; no text
 pages = client.get_page_content(doc_id, "5-7")  # the text of pages 5 to 7
+image = client.page_image(doc_id, 5)            # page 5 as a JPEG
 docs = client.list_documents()                  # every indexed document
 ```
 
 To remove a document, call `client.delete_document(doc_id)`.
 
-A PageIndex tree looks like a table of contents optimized for LLMs and agents:
+Keep them in folders. A local folder's ID is its path:
+
+```python
+folder = client.create_folder("Research")["folder"]["id"]     # "Research"
+client.submit_document("paper.pdf", folder_id=folder)         # index into it
+client.update_document(doc_id, folder_id=folder)              # or move a document there
+client.chat("What do these papers agree on?", folder_id=folder)
+```
+
+Or keep them in a collection, a set of documents beside the folders that you filter by metadata:
+
+```python
+papers = client.create_collection("Papers")["collection"]["id"]
+client.submit_document("paper.pdf", collection_id=papers, metadata={"year": 2024})
+client.list_documents(collection_id=papers, filter={"year": {"$gte": 2023}})
+client.chat("What do these papers agree on?", collection_id=papers)
+```
+
+A document can have a path in its collection, which gives the collection folders:
+
+```python
+client.submit_document("q3.pdf", collection_id=papers, path="2024/Q3/report.pdf")
+client.list_documents(collection_id=papers, path="2024")      # those in 2024 and below it
+```
+
+**Use them from an MCP client.** `pageindex mcp` lets Claude Code, Codex and other MCP clients read your indexed documents. It runs on your machine over stdio and needs no API key. `pageindex add` indexes PDFs from the command line:
+
+```bash
+pageindex add report.pdf paper.pdf
+claude mcp add pageindex-local -- pageindex mcp --storage-path "$PWD/.pageindex"
+```
+
+An MCP client may start the server in another folder, so give the full path. Add `--manage` to let the client delete documents too. The tools list and search the documents, and read their outlines, page text and page pictures. With `PAGEINDEX_API_KEY` set, they search with [Page Search](#local-search), which is charged. A document indexed before its PDF was kept has no page pictures until you delete it and submit its PDF again.
+
+<a id="local-search"></a>
+**Choose how your library is searched.** The agent finds documents and pages in one of two ways:
+
+- **Keyword Search** matches words. It runs on your machine and is free.
+- **Page Search** scores how likely each page is to answer the question, and also reads scans and charts. It needs a [PageIndex API key](https://developer.pageindex.ai/api-keys) and is charged.
+
+With a key, in `api_key=`, `PAGEINDEX_API_KEY` or `.env`, the default is Page Search. Without one, it is Keyword Search. `search=` changes it, for the client or for one question:
+
+```python
+client = PageIndexClient(storage="local", api_key="YOUR_API_KEY")                    # Page Search
+client = PageIndexClient(storage="local", api_key="YOUR_API_KEY", search="keyword")  # Keyword Search
+client.chat("What changed in 2025?", search="page")                                  # this question only
+```
+
+`storage="local"` keeps your library on your machine; with `api_key=` and no `storage=`, documents live in PageIndex Cloud.
+
+Page Search sends the PageIndex API the text of the pages it looks at, and pictures of those that are scans or charts. A search across documents also sends the name and metadata of each one. The API scores what it is sent and does not store it. One question costs $0.10 per 1,000 pages inside a document, and $0.30 per 1,000 documents across a library. See [Pricing](https://pageindex.ai/pricing).
+
+For an MCP client, set the key in the server's environment, and choose with `pageindex mcp --search keyword` or `--search page`:
+
+```bash
+claude mcp add pageindex-local -e PAGEINDEX_API_KEY=YOUR_API_KEY -- pageindex mcp --storage-path "$PWD/.pageindex"
+```
+
+A PageIndex tree looks like a table of contents optimized for LLMs and agents. With an index model, each node has a summary too:
 
 ```jsonc
 {
@@ -444,6 +502,7 @@ options = ClaudeAgentOptions(
     system_prompt=instructions,
     mcp_servers={"pageindex": client.as_claude_mcp()},
     allowed_tools=["mcp__pageindex"],
+    max_buffer_size=16 * 2**20,  # room for page pictures
 )
 
 async def input_messages():

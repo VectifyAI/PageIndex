@@ -1,0 +1,289 @@
+"""`pageindex mcp`: a local library's tools over stdio, of either store, and of a
+PageDB library that another program keeps."""
+import json
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from conftest import build_pdf
+from pageindex import PageIndexAPIError, PageIndexClient, cli, pagedb_store
+from pageindex.agent_tools import AGENT_INSTRUCTIONS, call_tool, tool_names
+from pageindex.library_mcp import _Reader
+from pageindex.local_api import LocalAPI
+
+TREE = [{"title": "Fruit", "node_id": "0000", "start_index": 1, "end_index": 2,
+         "summary": "About fruit.",
+         "nodes": [{"title": "Pears", "node_id": "0001", "start_index": 2,
+                    "end_index": 2}]}]
+LINES = [(40, 740 - 14 * line, 10, f"Line {line}: the harvest costs of apples.")
+         for line in range(40)]
+
+
+@pytest.fixture
+def collection(tmp_path):
+    """A library that another program keeps, with a document in each state."""
+    pagedb = pytest.importorskip("pagedb")
+    library = pagedb.PageDB(tmp_path / "lib").create_collection("library")
+
+    def add(path, **options):
+        # A comment makes each a file of its own.
+        data = build_pdf([LINES, "A chart of pears"]) + b"\n% " + path.encode()
+        return library.add_document(data, path=path, **options)
+    add("Research/2024/outlined.pdf", outline=TREE, metadata={"year": 2024})
+    add("Research/building.pdf").set_stage("outline", "pending")
+    add("Research/plain.pdf").set_stage("outline", "skipped")
+    failed = add("failed.pdf", process=False)
+    failed.file_path.unlink()
+    with pytest.raises(Exception):
+        failed.process()
+    add("queued.pdf", process=False)
+    library.create_folder("Empty")
+    return library
+
+
+@pytest.fixture
+def call(collection):
+    reader = _Reader(pagedb_store.open_library(collection.path))
+
+    def _call(name, **arguments):
+        text, is_error = call_tool(reader, name, arguments)
+        assert is_error == ("errorCode" in json.loads(text))
+        return json.loads(text)
+    return _call
+
+
+def _paths(answer):
+    return [document["path"] for document in answer["documents"]]
+
+
+def test_another_programs_library(call):
+    top = call("list_documents")
+    assert [folder["path"] for folder in top["folders"]] == ["Empty", "Research"]
+    assert [(d["path"], d["status"]) for d in top["documents"]] == [
+        ("queued.pdf", "queued"), ("failed.pdf", "failed")]  # newest first
+    assert not any("preview" in document for document in top["documents"])
+    assert call("get_document", path="failed.pdf")["error"]
+    for path, status in (("Research/2024/outlined.pdf", "ready"),
+                         ("Research/building.pdf", "building"),
+                         ("Research/plain.pdf", "none")):
+        document = call("get_document", path=path)
+        assert (document["status"], document["outline_status"]) == ("completed", status)
+        answer = call("get_outline", path=path)
+        assert answer.get("outline_status", "ready") == status
+        assert ("Pears" in answer["structure"]) == (status == "ready")
+    found = call("search_documents", questions=["cost"])
+    assert set(_paths(found["results"][0])) == {
+        "Research/2024/outlined.pdf", "Research/building.pdf", "Research/plain.pdf"}
+    assert found["documents_still_processing"] == 1
+    assert call("get_document", path="Research/2024/outlined.pdf")["metadata"] == {
+        "year": 2024}
+    for path in ("queued.pdf", "failed.pdf"):
+        for name, more in (("search_pages", {"questions": ["cost"]}),
+                           ("read_pages", {"pages": "1", "mode": "text"}),
+                           ("read_pages", {"pages": "1"}),
+                           ("zoom_in", {"page_number": 1, "bbox": [0, 0, 1, 0.5]}),
+                           ("get_outline", {})):
+            assert "Current status" in call(name, path=path, **more)["error"]
+
+
+def test_an_outline_may_leave_out_where_a_section_starts(collection, call):
+    """As another program's may."""
+    collection.add_document(build_pdf([LINES] * 9), path="book.pdf", outline=[
+        {"title": "One", "page": 1, "nodes": [{"title": "Part", "page": 2},
+                                              {"title": "Unplaced"}]},
+        {"title": "Two", "page": 5}])
+    assert call("get_outline", path="book.pdf")["structure"] == (
+        "One  (p.1)\n\tPart  (p.2)\n\tUnplaced\nTwo  (p.5)")
+
+
+def test_an_outline_page_that_the_document_does_not_have_is_no_page(collection):
+    """As when another program's outline gives the numbers printed on the pages."""
+    document = collection.add_document(build_pdf([LINES] * 3), path="book.pdf", outline=[
+        {"title": "Cover", "page": 0}, {"title": "One", "page": 1},
+        {"title": "Index", "page": 12}])
+    tree = LocalAPI("", store=pagedb_store.open_library(collection.path)).get_tree(
+        document.id)["result"]
+    assert [(node["title"], node.get("start_index"), node.get("end_index"))
+            for node in tree] == [("Cover", None, None), ("One", 1, 3), ("Index", None, None)]
+    assert "apples" in tree[1]["text"]
+
+
+def test_an_outline_is_waited_for(collection, call, monkeypatch):
+    building = collection.get_document_at("Research/building.pdf")
+
+    def built(seconds):
+        building.set_outline(TREE)
+        building.set_stage("outline", "done")
+    monkeypatch.setattr("pageindex.agent_tools.time.sleep", built)
+    answer = call("get_outline", path="Research/building.pdf", wait_for_completion=True)
+    assert "Pears" in answer["structure"]
+
+
+def test_a_document_and_its_outline_are_waited_for_3_minutes_in_all(collection, call,
+                                                                    monkeypatch):
+    queued, waited = collection.get_document_at("queued.pdf"), [0.0]
+
+    def sleep(seconds):
+        waited[0] += seconds
+        if waited[0] == 100:
+            queued.process()
+            queued.set_stage("outline", "pending")
+    monkeypatch.setattr("pageindex.agent_tools.time", SimpleNamespace(
+        monotonic=lambda: waited[0], sleep=sleep))
+    answer = call("get_outline", path="queued.pdf", wait_for_completion=True)
+    assert answer["outline_status"] == "building"
+    assert waited[0] == 180
+
+
+def test_a_library_that_is_not_there_is_not_made(tmp_path, capsys):
+    assert cli.main(["mcp", "--library", str(tmp_path / "lib" / "library")]) == 1
+    assert "No library at" in capsys.readouterr().err
+    assert cli.main(["mcp", "--storage-path", str(tmp_path / "store")]) == 1
+    assert "Submit one first" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
+
+
+def test_a_folder_that_is_no_library(tmp_path):
+    pytest.importorskip("pagedb")
+    (tmp_path / "collection.db").write_text("not a database")
+    with pytest.raises(PageIndexAPIError, match="Cannot open the library"):
+        pagedb_store.open_library(tmp_path)
+
+
+def test_page_search_needs_a_key(tmp_path, capsys):
+    assert cli.main(["mcp", "--search", "page", "--storage-path", str(tmp_path)]) == 1
+    assert "--search page needs a PageIndex API key: set PAGEINDEX_API_KEY." in (
+        capsys.readouterr().err)
+
+
+def test_which_search_the_command_gets(monkeypatch):
+    keys = []
+    monkeypatch.setattr("pageindex.local_store.open_store",
+                        lambda path: SimpleNamespace(exists=lambda: True))
+    monkeypatch.setattr("pageindex.library_mcp.serve", lambda store, _manage, key: keys.append(key))
+    assert cli.main(["mcp"]) == cli.main(["mcp", "--search", "keyword"]) == 0
+    assert keys == [None, None]
+    # Without its newline: requests refuses a header with one, and its error quotes it.
+    monkeypatch.setenv("PAGEINDEX_API_KEY", " search-key\n")
+    for options in ([], ["--search", "page"], ["--search", "keyword"]):
+        assert cli.main(["mcp", *options]) == 0
+    assert keys[2:] == ["search-key", "search-key", None]
+
+
+def test_a_refused_page_search_names_the_command_s_way_out(monkeypatch, tmp_path):
+    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (TREE, None))
+    client = PageIndexClient(storage_path=str(tmp_path / "store"))
+    (tmp_path / "report.pdf").write_bytes(build_pdf([LINES, "A chart of pears"]))
+    client.submit_document(str(tmp_path / "report.pdf"))
+    reader = _Reader(client._api._store, "not a key")
+    answer = json.loads(call_tool(reader, "search_documents", {"questions": ["pears"]})[0])
+    assert "PAGEINDEX_API_KEY is not a PageIndex API key" in answer["error"]
+    assert "set --search keyword." in answer["next_steps"]["options"][1]
+
+
+async def _talk(*options):
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    command = StdioServerParameters(
+        command=sys.executable, args=["-m", "pageindex", "mcp", *options])
+    async with stdio_client(command) as (read, write):
+        async with ClientSession(read, write) as session:
+            def plain(answer):
+                return answer.model_dump(by_alias=True)
+            about = plain(await session.initialize())
+            tools = plain(await session.list_tools())["tools"]
+            path = json.loads(plain(await session.call_tool("list_documents", {
+                "recursive": True}))["content"][0]["text"])["documents"][0]["path"]
+            seen = plain(await session.call_tool("read_pages", {"path": path, "pages": "1"}))
+            wrong = [plain(await session.call_tool(name, arguments)) for name, arguments in (
+                ("get_document", {"path": 5}), ("remove_document", {"paths": [path]}))]
+            return about, tools, seen, wrong
+
+
+@pytest.mark.parametrize("kind", ["json", "pagedb"])
+def test_pageindex_mcp_over_stdio(kind, tmp_path, monkeypatch):
+    import anyio
+    if kind == "pagedb":
+        pytest.importorskip("pagedb")
+    monkeypatch.setattr(pagedb_store, "installed", lambda: kind == "pagedb")
+    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (TREE, None))
+    client = PageIndexClient(storage_path=str(tmp_path / "store"))
+    client.create_folder("Research")
+    (tmp_path / "report.pdf").write_bytes(build_pdf([LINES, "A chart of pears"]))
+    client.submit_document(str(tmp_path / "report.pdf"), folder_id="Research")
+
+    about, tools, seen, wrong = anyio.run(
+        _talk, "--storage-path", str(tmp_path / "store"))
+    assert about["serverInfo"]["name"] == "pageindex"
+    assert about["instructions"] == AGENT_INSTRUCTIONS
+    assert [tool["name"] for tool in tools] == list(tool_names())
+    assert all(tool["annotations"]["readOnlyHint"] for tool in tools)
+    # Or Claude Code shows the model 2KB of a result over 50,000 characters.
+    assert {tool["_meta"]["anthropic/maxResultSizeChars"] for tool in tools} == {200_000}
+    assert [block["type"] for block in seen["content"]] == ["text", "text", "image"]
+    assert all(answer["isError"] for answer in wrong)
+    assert client.list_documents()["total"] == 1
+
+
+def test_an_mcp_client_deletes_documents_only_with_manage(tmp_path, monkeypatch):
+    import anyio
+    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (TREE, None))
+    client = PageIndexClient(storage_path=str(tmp_path / "store"))
+    (tmp_path / "report.pdf").write_bytes(build_pdf([LINES, "A chart of pears"]))
+    client.submit_document(str(tmp_path / "report.pdf"))
+    _, tools, _, (_, removed) = anyio.run(
+        _talk, "--manage", "--storage-path", str(tmp_path / "store"))
+    assert [tool["name"] for tool in tools] == list(tool_names(include_management=True))
+    assert [tool["name"] for tool in tools if tool["annotations"]["destructiveHint"]] == [
+        "remove_document"]
+    assert json.loads(removed["content"][0]["text"])["results"][0]["status"] == "deleted"
+    assert client.list_documents()["total"] == 0
+
+
+@pytest.mark.parametrize("library", [None, ""])  # "" as from a variable that is not set
+def test_manage_is_not_for_another_programs_library(library, collection, capsys):
+    if library is None:
+        library = str(collection.path)
+    assert cli.main(["mcp", "--manage", "--library", library]) == 1
+    assert "deleted by the program that keeps it" in capsys.readouterr().err
+
+
+def test_pageindex_add(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (TREE, None))
+    good, bad = tmp_path / "report.pdf", tmp_path / "notes.txt"
+    good.write_bytes(build_pdf([LINES, "A chart of pears"]))
+    bad.write_text("notes")
+    store = str(tmp_path / "store")
+    assert cli.main(["add", str(good), "--storage-path", store]) == 0
+    assert capsys.readouterr().out == "report.pdf\n"
+    # One that fails is told, and does not keep the others out.
+    assert cli.main(["add", str(tmp_path / "gone.pdf"), str(bad), str(good),
+                     "--storage-path", store]) == 1
+    out, err = capsys.readouterr()
+    assert out == "report_1.pdf\n"
+    assert "gone.pdf" in err and "only PDF files" in err
+    names = [d["name"] for d in PageIndexClient(storage_path=store).list_documents()["documents"]]
+    assert sorted(names) == ["report.pdf", "report_1.pdf"]
+
+
+def test_pageindex_mcp_of_another_programs_library(collection):
+    import anyio
+    for path in ("queued.pdf", "failed.pdf"):
+        collection.delete_document(collection.get_document_at(path).id)
+    _, _, seen, _ = anyio.run(_talk, "--library", str(collection.path))
+    assert [block["type"] for block in seen["content"]] == ["text", "text", "image"]
+
+
+def test_serving_a_library_loads_no_llm_client(tmp_path):
+    probe = ("import sys, pageindex.cli, pageindex.library_mcp as m; "
+             "from pageindex.local_store import DocStore; "
+             "from pageindex.agent_tools import call_tool; "
+             "store = DocStore(sys.argv[1]); m.server(store); "
+             "call_tool(m._Reader(store), 'list_documents', {}); "
+             "print([n for n in ('openai', 'litellm', 'agents', 'anthropic', 'PyPDF2', "
+             "'pageindex.utils') if n in sys.modules])")
+    out = subprocess.run([sys.executable, "-c", probe, str(tmp_path)], capture_output=True,
+                         text=True, check=True)
+    assert out.stdout.strip() == "[]"

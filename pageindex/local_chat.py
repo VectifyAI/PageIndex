@@ -13,6 +13,7 @@ import json
 import os
 import queue
 import re
+import sys
 import threading
 import time
 import uuid
@@ -445,7 +446,10 @@ def _register_fill() -> None:
     a "none" effort off where a Claude thinking switch stands in for it,
     in litellm.callbacks: added before each request, again if a caller
     replaced the list. The first call also wraps LiteLLM's Converse
-    thinking converter (_keep_redacted)."""
+    thinking converter (_keep_redacted) and, before Python 3.12, takes the
+    finalizer off its streams: it sets context variables, and there a garbage
+    collection can run it inside another ContextVar.set(), which crashes the
+    process. All it does is put back the ids that LiteLLM's logs carry."""
     global _fill_hook
     import litellm
     from litellm.integrations.custom_logger import CustomLogger
@@ -462,6 +466,8 @@ def _register_fill() -> None:
             else:
                 setattr(converse, name,
                         staticmethod(_keep_redacted(translate)))
+            if sys.version_info < (3, 12):
+                setattr(litellm.CustomStreamWrapper, "__del__", lambda self: None)
             class _Fill(CustomLogger):
                 async def async_pre_call_deployment_hook(self, kwargs,
                                                          call_type):
@@ -880,6 +886,21 @@ def _refuse_skeleton(extra_body) -> None:
             f"{' / '.join(use)} instead.")
 
 
+def _takes_pictures(model_name: str) -> bool:
+    """False for a model LiteLLM's map holds and does not mark as taking
+    pictures: sent one, it would refuse the whole request. One the map lacks
+    is taken to be new, and new models see. The map also leaves some models that
+    see unmarked."""
+    import litellm
+    name = model_name.removeprefix("litellm/")
+    entries = [entry for entry in map(litellm.model_cost.get, (
+        name, name.rsplit("/", 1)[-1])) if entry is not None]
+    # The provider's own mark comes before that of the model's bare name.
+    marks = [entry["supports_vision"] for entry in entries
+             if entry.get("supports_vision") is not None]
+    return bool(marks[0]) if marks else not entries
+
+
 def _openai_agent(client, protocol: str, model_name: str, instructions: str,
                   temperature, top_p, doc_ids=None, cache_key=None,
                   reasoning=None, reasoning_effort=None, extra_body=None,
@@ -972,7 +993,8 @@ def _openai_agent(client, protocol: str, model_name: str, instructions: str,
         name="PageIndex",
         instructions=instructions,
         tools=build_openai_tools(client, doc_ids=doc_ids,
-                                 collection=collection, seen=seen),
+                                 collection=collection, seen=seen,
+                                 pictures=_takes_pictures(model_name)),
         model=model,
         model_settings=settings,
     )

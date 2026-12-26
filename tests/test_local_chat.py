@@ -2,8 +2,10 @@
 no LLM keys. Tool execution runs for real against a seeded local store."""
 import asyncio
 import contextlib
+import contextvars
 import copy
 import dataclasses
+import gc
 import inspect
 import json
 import pickle
@@ -27,8 +29,12 @@ import pageindex.local_chat as local_chat
 from pageindex import (PageIndexAPIError, PageIndexClient,
                        PageIndexCloudClient, PageIndexLocalClient,
                        ChatObject)
+from pageindex.agent_tools import AGENT_INSTRUCTIONS, tool_names
 from pageindex.local_chat import CHAT_HEADER
 from pageindex.local_store import DocStore
+
+# seed_doc writes JSON documents.
+pytestmark = pytest.mark.usefixtures("without_pagedb")
 
 
 def seed_doc(storage_path, doc_id, name):
@@ -224,7 +230,7 @@ def fake_model(monkeypatch):
 def test_chat_completions_end_to_end(client, store_path, fake_model):
     seed_doc(store_path, "pi-a", "report.pdf")
     fake = fake_model([
-        [_call_item("get_document", {"doc_name": "report.pdf"})],
+        [_call_item("get_document", {"path": "report.pdf"})],
         [_msg_item("The answer")],
     ])
     result = client.chat_completions(
@@ -253,7 +259,7 @@ def test_chat_completions_end_to_end(client, store_path, fake_model):
     assert "report.pdf" in turn2 and "completed" in turn2
     # Managed instructions: header + the local agent guidance.
     assert fake.instructions[0].startswith(CHAT_HEADER)
-    assert "PERSISTENCE" in fake.instructions[0]
+    assert AGENT_INSTRUCTIONS in fake.instructions[0]
 
 
 @needs_agents
@@ -470,7 +476,7 @@ def test_chat_completions_messages_on_both_paths(client, store_path,
     doc_id = seed_doc(store_path, "pi-a", "report.pdf")
 
     def run():
-        return [[_call_item("get_document", {"doc_name": "report.pdf"})],
+        return [[_call_item("get_document", {"path": "report.pdf"})],
                 [_msg_item("The answer")]]
 
     fake_model(run())
@@ -508,7 +514,7 @@ def _litellm_chunks(*deltas, finish="tool_calls"):
 
 _TWO_CALLS = [{"id": f"call_{n}", "type": "function",
                "function": {"name": "get_document",
-                            "arguments": '{"doc_name": "report.pdf"}'}}
+                            "arguments": '{"path": "report.pdf"}'}}
               for n in (1, 2)]
 
 
@@ -1586,6 +1592,36 @@ def test_unset_effort_sends_none(client, monkeypatch):
 
 
 @needs_agents
+@pytest.mark.skipif(sys.version_info >= (3, 12),
+                    reason="no collection starts inside ContextVar.set() there")
+def test_collecting_a_stream_sets_no_context_variable(client, store_path,
+                                                      monkeypatch):
+    """A collection that starts inside ContextVar.set() and sets another
+    context variable crashes the process."""
+    pytest.importorskip("litellm")
+    changed = []
+
+    def watch(frame, event, arg):
+        variable = getattr(arg, "__self__", None)
+        if (event == "c_call" and arg.__name__ == "set"
+                and isinstance(variable, contextvars.ContextVar)):
+            changed.append(variable.name)
+
+    gc.collect()
+    gc.disable()
+    try:
+        _two_turns(store_path, monkeypatch, client, "anthropic/claude-sonnet-5-5",
+                   _litellm_chunks({"content": "A"}), stream=True,
+                   stream_metadata=True)
+        sys.setprofile(watch)
+        gc.collect()
+    finally:
+        sys.setprofile(None)
+        gc.enable()
+    assert changed == []
+
+
+@needs_agents
 @pytest.mark.parametrize("effort", [{"reasoning_effort": "high"}, {}])
 def test_streamed_claude_thinking_goes_back_once(client, store_path,
                                                  monkeypatch, effort):
@@ -1800,7 +1836,7 @@ def test_claude_thinking_reaches_the_anthropic_wire_once(client, store_path,
     thinking = {"type": "thinking", "thinking": "plan step",
                 "signature": "SIG1"}
     call = {"type": "tool_use", "id": "toolu_1", "name": "get_document",
-            "input": {"doc_name": "report.pdf"}}
+            "input": {"path": "report.pdf"}}
     answer = {"type": "text", "text": "done"}
     replies = [_anthropic_message([thinking, call], "tool_use"),
                _anthropic_message([answer], "end_turn")]
@@ -2265,7 +2301,7 @@ def test_a_stream_error_retries_by_its_status():
 def test_chat_returns_answer_string(client, store_path, fake_model):
     doc_id = seed_doc(store_path, "pi-a", "report.pdf")
     fake = fake_model([
-        [_call_item("get_document", {"doc_name": "report.pdf"})],
+        [_call_item("get_document", {"path": "report.pdf"})],
         [_msg_item("The answer")],
     ])
     assert client.chat("What status?", doc_id=doc_id) == "The answer"
@@ -2345,13 +2381,13 @@ def test_chat_process_weaves_thinking_and_tools(client, store_path,
     line per call with its clipped result, and the answer unlabeled."""
     seed_doc(store_path, "pi-a", "report.pdf")
     fake = fake_model([
-        [_call_item("get_document", {"doc_name": "report.pdf"})],
+        [_call_item("get_document", {"path": "report.pdf"})],
         [_msg_item("The answer")],
     ])
     fake.thinking_pieces = ("Need the ", "report")
     text = "".join(client.chat("What status?", stream=True, show_process=True))
     assert text.startswith("[thinking] Need the report")
-    assert '\n\n[tool_call] get_document {"doc_name": "report.pdf"}' in text
+    assert '\n\n[tool_call] get_document {"path": "report.pdf"}' in text
     assert '"report.pdf"}\n[tool_result] get_document: ' in text
     assert text.endswith("\n\nThe answer")
     assert "[answer]" not in text
@@ -2517,7 +2553,7 @@ def test_chat_process_dict_selects_parts(client, store_path, fake_model):
     def run(process):
         seed_doc(store_path, "pi-a", "report.pdf")
         fake = fake_model([
-            [_call_item("get_document", {"doc_name": "report.pdf"})],
+            [_call_item("get_document", {"path": "report.pdf"})],
             [_msg_item("The answer")],
         ])
         fake.thinking_pieces = ("Need the report",)
@@ -2532,7 +2568,7 @@ def test_chat_process_dict_selects_parts(client, store_path, fake_model):
     no_calls = run({"tool_call": False})
     assert "[tool_call]" not in no_calls
     # results stand alone, each echoing its call's arguments
-    assert '\n\n[tool_result] get_document {"doc_name": "report.pdf"}: ' in no_calls
+    assert '\n\n[tool_result] get_document {"path": "report.pdf"}: ' in no_calls
     assert "[thinking] Need the report" in no_calls
 
     calls_only = run({"tool_result": False})
@@ -2546,7 +2582,7 @@ def test_chat_process_dict_selects_parts(client, store_path, fake_model):
 def test_chat_process_max_chars_caps_lines(client, store_path, fake_model):
     seed_doc(store_path, "pi-a", "report.pdf")
     fake_model([
-        [_call_item("get_document", {"doc_name": "report.pdf"})],
+        [_call_item("get_document", {"path": "report.pdf"})],
         [_msg_item("The answer")],
     ])
     text = "".join(client.chat("What status?", stream=True,
@@ -2562,7 +2598,7 @@ def test_chat_stream_events_typed_sequence(client, store_path, fake_model):
     """.events is the typed view: full data, parsed arguments, no clip."""
     seed_doc(store_path, "pi-a", "report.pdf")
     fake = fake_model([
-        [_call_item("get_document", {"doc_name": "report.pdf"})],
+        [_call_item("get_document", {"path": "report.pdf"})],
         [_msg_item("The answer")],
     ])
     fake.thinking_pieces = ("Need the report",)
@@ -2572,7 +2608,7 @@ def test_chat_stream_events_typed_sequence(client, store_path, fake_model):
                      "thinking", "answer", "answer"]
     call = events[1]
     assert call["name"] == "get_document"
-    assert call["arguments"] == {"doc_name": "report.pdf"}  # parsed
+    assert call["arguments"] == {"path": "report.pdf"}  # parsed
     assert call["call_id"] == "call_1"
     result = events[2]
     assert result["name"] == "get_document"
@@ -2617,7 +2653,7 @@ def test_chat_stream_events_survive_partial_reads(client, store_path,
     must not close the run underneath."""
     seed_doc(store_path, "pi-a", "report.pdf")
     fake_model([
-        [_call_item("get_document", {"doc_name": "report.pdf"})],
+        [_call_item("get_document", {"path": "report.pdf"})],
         [_msg_item("The answer")],
     ])
     stream = client.chat("What status?", stream=True)
@@ -2648,7 +2684,7 @@ def test_chat_stream_shows_process_by_default(client, store_path,
     """The text view weaves the process unless show_process=False."""
     seed_doc(store_path, "pi-a", "report.pdf")
     fake = fake_model([
-        [_call_item("get_document", {"doc_name": "report.pdf"})],
+        [_call_item("get_document", {"path": "report.pdf"})],
         [_msg_item("The answer")],
     ])
     fake.thinking_pieces = ("Need the report",)
@@ -2656,7 +2692,7 @@ def test_chat_stream_shows_process_by_default(client, store_path,
     assert "[thinking] Need the report" in text
     assert "[tool_call] get_document" in text
     fake = fake_model([
-        [_call_item("get_document", {"doc_name": "report.pdf"})],
+        [_call_item("get_document", {"path": "report.pdf"})],
         [_msg_item("The answer")],
     ])
     fake.thinking_pieces = ("Need the report",)
@@ -2754,8 +2790,8 @@ def test_chat_process_parallel_calls_pair_results(client, store_path,
     seed_doc(store_path, "pi-a", "report.pdf")
     seed_doc(store_path, "pi-b", "other.pdf")
     fake_model([
-        [_call_item("get_document", {"doc_name": "report.pdf"}),
-         _call_item("get_document", {"doc_name": "other.pdf"},
+        [_call_item("get_document", {"path": "report.pdf"}),
+         _call_item("get_document", {"path": "other.pdf"},
                     call_id="call_2")],
         [_msg_item("The answer")],
     ])
@@ -2764,12 +2800,12 @@ def test_chat_process_parallel_calls_pair_results(client, store_path,
     # no result rides directly under a call that is not its own — the
     # bare paired form is absent, every result echoes its arguments
     assert "\n[tool_result] get_document: " not in text
-    assert '\n\n[tool_result] get_document {"doc_name": "report.pdf"}: ' in text
-    assert '\n[tool_result] get_document {"doc_name": "other.pdf"}: ' in text
-    assert '\n\n[tool_result] get_document {"doc_name": "other.pdf"}' not in text
+    assert '\n\n[tool_result] get_document {"path": "report.pdf"}: ' in text
+    assert '\n[tool_result] get_document {"path": "other.pdf"}: ' in text
+    assert '\n\n[tool_result] get_document {"path": "other.pdf"}' not in text
     for doc in ("report.pdf", "other.pdf"):
         line = next(ln for ln in text.splitlines()
-                    if ln.startswith(f'[tool_result] get_document {{"doc_name": '
+                    if ln.startswith(f'[tool_result] get_document {{"path": '
                                      f'"{doc}"}}: '))
         assert f'"{doc}"' in line.split("}: ", 1)[1]
 
@@ -2807,7 +2843,7 @@ def test_chat_process_managed_validates_before_request(monkeypatch):
 def test_responses_end_to_end(client, store_path, fake_model):
     seed_doc(store_path, "pi-a", "report.pdf")
     fake_model([
-        [_call_item("get_document", {"doc_name": "report.pdf"})],
+        [_call_item("get_document", {"path": "report.pdf"})],
         [_msg_item("The answer")],
     ])
     result = client._responses("What status?")
@@ -2842,7 +2878,7 @@ def test_responses_round_trip_extends_prefix(client, store_path, fake_model):
     extend the previous call's final model input item-for-item."""
     seed_doc(store_path, "pi-a", "report.pdf")
     first = fake_model([
-        [_call_item("get_document", {"doc_name": "report.pdf"})],
+        [_call_item("get_document", {"path": "report.pdf"})],
         [_msg_item("The answer")],
     ])
     result = client._responses("What status?")
@@ -2862,7 +2898,7 @@ def test_responses_round_trip_prefix_with_doc_id(client, store_path, fake_model)
     an identical leading block, so the prefix still extends item-for-item."""
     seed_doc(store_path, "pi-a", "report.pdf")
     first = fake_model([
-        [_call_item("get_document", {"doc_name": "report.pdf"})],
+        [_call_item("get_document", {"path": "report.pdf"})],
         [_msg_item("The answer")],
     ])
     result = client._responses("What status?", doc_id="pi-a")
@@ -2936,7 +2972,7 @@ def test_folder_less_cache_key_is_the_pre_folder_key():
 def test_responses_stream_passthrough(client, store_path, fake_model):
     seed_doc(store_path, "pi-a", "report.pdf")
     fake_model([
-        [_call_item("get_document", {"doc_name": "report.pdf"})],
+        [_call_item("get_document", {"path": "report.pdf"})],
         [_msg_item("The answer")],
     ])
     events = list(client._responses("q", stream=True))
@@ -2992,7 +3028,7 @@ def test_responses_stream_counts_a_call_cut_short(client, store_path,
     half-written tool call, which has no output to pair with."""
     from openai.types.responses import ResponseIncompleteEvent
     seed_doc(store_path, "pi-a", "report.pdf")
-    fake = fake_model([[_call_item("get_document", {"doc_name": "report.pdf"})],
+    fake = fake_model([[_call_item("get_document", {"path": "report.pdf"})],
                        [_msg_item("cut")]])
     first_turn = fake.stream_response
 
@@ -3024,7 +3060,7 @@ def test_responses_counts_a_call_cut_short(client, store_path, fake_model):
     envelope keeps it, as above."""
     seed_doc(store_path, "pi-a", "report.pdf")
     fake = fake_model([
-        [_call_item("get_document", {"doc_name": "report.pdf"})],
+        [_call_item("get_document", {"path": "report.pdf"})],
         [_msg_item("never reached")]])
     replies = [types.SimpleNamespace(status="completed",
                                      incomplete_details=None, error=None),
@@ -3090,7 +3126,7 @@ def test_responses_stream_opens_with_created(client, store_path, fake_model):
     backend's tool-param echo, not assumed values."""
     seed_doc(store_path, "pi-a", "report.pdf")
     fake = fake_model([
-        [_call_item("get_document", {"doc_name": "report.pdf"})],
+        [_call_item("get_document", {"path": "report.pdf"})],
         [_msg_item("The answer")],
     ])
     fake.emit_created = True  # two turns emit two; one must pass through
@@ -3120,7 +3156,7 @@ def test_responses_envelope_validates_as_official_response(client, store_path,
     from openai.types.responses import Response
     seed_doc(store_path, "pi-a", "report.pdf")
     fake_model([
-        [_call_item("get_document", {"doc_name": "report.pdf"})],
+        [_call_item("get_document", {"path": "report.pdf"})],
         [_msg_item("The answer")],
     ])
     result = client._responses("What status?")
@@ -3147,7 +3183,7 @@ def test_responses_items_reads_messages_with_a_warning(client, store_path,
         with pytest.warns(DeprecationWarning):
             assert "items" in result
         assert "items" not in list(result)
-        assert '"items"' not in json.dumps(result)
+        assert "items" not in json.loads(json.dumps(result))
 
 
 @needs_agents
@@ -3212,7 +3248,7 @@ def test_responses_stream_events_validate_as_official_events(
     from openai.types.responses import ResponseStreamEvent
     seed_doc(store_path, "pi-a", "report.pdf")
     fake_model([
-        [_call_item("get_document", {"doc_name": "report.pdf"})],
+        [_call_item("get_document", {"path": "report.pdf"})],
         [_msg_item("The answer")],
     ])
     adapter = TypeAdapter(ResponseStreamEvent)
@@ -3339,7 +3375,7 @@ def test_responses_conforms_to_the_official_sdk(client, store_path):
     doc_id = seed_doc(store_path, "pi-a", "report.pdf")
     call_item = {"type": "function_call", "id": "fc_1", "call_id": "call_1",
                  "name": "get_document",
-                 "arguments": '{"doc_name": "report.pdf"}',
+                 "arguments": '{"path": "report.pdf"}',
                  "status": "completed"}
     message_item = {"type": "message", "id": "msg_1", "role": "assistant",
                     "status": "completed",
@@ -3557,7 +3593,7 @@ def test_messages_end_to_end(client, store_path, fake_anthropic):
     calls = fake_anthropic([
         _anthropic_message(
             [{"type": "tool_use", "id": "tu_1", "name": "get_document",
-              "input": {"doc_name": "report.pdf"}}], "tool_use"),
+              "input": {"path": "report.pdf"}}], "tool_use"),
         _anthropic_message([{"type": "text", "text": "The answer"}],
                            "end_turn"),
     ])
@@ -3585,7 +3621,7 @@ def test_messages_end_to_end(client, store_path, fake_anthropic):
     assert request["system"][0]["text"].startswith(CHAT_HEADER)
     assert request["system"][0]["cache_control"] == {"type": "ephemeral"}
     browse = next(t for t in request["tools"]
-                  if t["name"] == "browse_documents")
+                  if t["name"] == "list_documents")
     assert "folder_id" not in browse["input_schema"]["properties"]
     # Native prefix continuation: request 2 extends request 1's messages.
     assert calls[1]["messages"][:len(calls[0]["messages"])] \
@@ -3655,7 +3691,7 @@ def test_messages_stream_final_message_is_the_non_stream_result(
     seed_doc(store_path, "pi-a", "r.pdf")
     replies = [_anthropic_message([
         {"type": "tool_use", "id": tool_id, "name": "get_document",
-         "input": {"doc_name": "r.pdf"}}], "tool_use")
+         "input": {"path": "r.pdf"}}], "tool_use")
         for tool_id in ("tu_1", "tu_2")]
     replies.append(_anthropic_message([{"type": "text", "text": "Done"}],
                                       "end_turn"))
@@ -3721,7 +3757,7 @@ def test_messages_stream_cut_mid_message_raises(client, store_path,
     seed_doc(store_path, "pi-a", "r.pdf")
     tool_turn = _anthropic_message([
         {"type": "tool_use", "id": "tu_1", "name": "get_document",
-         "input": {"doc_name": "r.pdf"}}], "tool_use")
+         "input": {"path": "r.pdf"}}], "tool_use")
     answer = _anthropic_message([{"type": "text", "text": "Done"}], "end_turn")
     cut = _anthropic_sse(answer).rsplit("event: message_delta", 1)[0]
     fake_anthropic([_anthropic_sse(tool_turn), cut])
@@ -3759,7 +3795,7 @@ def test_failed_run_carries_the_usage_already_spent(client, store_path,
     it, yet turn 1 was billed and is reported."""
     import openai
     seed_doc(store_path, "pi-a", "report.pdf")
-    fake_model([[_call_item("get_document", {"doc_name": "report.pdf"})],
+    fake_model([[_call_item("get_document", {"path": "report.pdf"})],
                 openai.APIConnectionError(
                     request=httpx.Request("POST", "https://backend"))])
     with pytest.raises(PageIndexAPIError, match="model backend failed") as err:
@@ -3803,7 +3839,7 @@ def test_run_usage_maps_each_count_to_its_field():
 def test_max_turns_error_carries_the_usage_already_spent(client, store_path,
                                                          fake_model):
     seed_doc(store_path, "pi-a", "report.pdf")
-    fake_model([[_call_item("get_document", {"doc_name": "report.pdf"})],
+    fake_model([[_call_item("get_document", {"path": "report.pdf"})],
                 [_msg_item("too late")]])
     with pytest.raises(PageIndexAPIError, match="max_turns") as err:
         client.chat_completions("q", max_turns=1)
@@ -3820,7 +3856,7 @@ def test_messages_failed_run_carries_the_usage_already_spent(
     seed_doc(store_path, "pi-a", "report.pdf")
     tool_turn = _anthropic_message(
         [{"type": "tool_use", "id": "tu_1", "name": "get_document",
-          "input": {"doc_name": "report.pdf"}}], "tool_use")
+          "input": {"path": "report.pdf"}}], "tool_use")
     refused = anthropic_httpx.Response(400, json={
         "type": "error",
         "error": {"type": "invalid_request_error", "message": "no"}})
@@ -3851,7 +3887,7 @@ def test_messages_turn_without_usage_counts_nothing(client, store_path,
     fake_anthropic([
         _anthropic_message([{"type": "tool_use", "id": "tu_1",
                              "name": "get_document",
-                             "input": {"doc_name": "report.pdf"}}],
+                             "input": {"path": "report.pdf"}}],
                            "tool_use"),
         {**_anthropic_message([{"type": "text", "text": "ok"}], "end_turn"),
          "usage": None}])
@@ -3873,7 +3909,7 @@ def test_messages_doc_block_and_system(client, store_path, fake_anthropic):
     calls = fake_anthropic([
         _anthropic_message(
             [{"type": "tool_use", "id": "tu_1", "name": "get_document",
-              "input": {"doc_name": "report.pdf"}}], "tool_use"),
+              "input": {"path": "report.pdf"}}], "tool_use"),
         _anthropic_message([{"type": "text", "text": "ok"}], "end_turn"),
     ])
     result = client._messages([{"role": "user", "content": "hi"}],
@@ -3970,7 +4006,7 @@ def test_messages_conforms_to_the_official_sdk(client, store_path,
     seed_doc(store_path, "pi-a", "r.pdf")
     turns = [_anthropic_message([
         {"type": "tool_use", "id": "tu_1", "name": "get_document",
-         "input": {"doc_name": "r.pdf"}}], "tool_use"),
+         "input": {"path": "r.pdf"}}], "tool_use"),
         _anthropic_message([{"type": "text", "text": "Done"}], "end_turn")]
     fake_anthropic(turns)
     envelope = Message.model_validate(
@@ -4052,7 +4088,7 @@ def test_messages_missing_framework(client, monkeypatch):
 
 def _anthropic_tool_use(tool_use_id="tu_1"):
     return {"type": "tool_use", "id": tool_use_id, "name": "get_document",
-            "input": {"doc_name": "report.pdf"}}
+            "input": {"path": "report.pdf"}}
 
 
 @needs_agents
@@ -4064,8 +4100,8 @@ def test_max_turns_wrapped(client, store_path, fake_model, surface, streaming):
     surface and both the non-stream and stream paths."""
     seed_doc(store_path, "pi-a", "report.pdf")
     fake_model([
-        [_call_item("get_document", {"doc_name": "report.pdf"})],
-        [_call_item("get_document", {"doc_name": "report.pdf"}, "call_2")],
+        [_call_item("get_document", {"path": "report.pdf"})],
+        [_call_item("get_document", {"path": "report.pdf"}, "call_2")],
         [_msg_item("never reached")],
     ])
     with pytest.raises(PageIndexAPIError, match=r"max_turns \(1\)") as caught:
@@ -4121,7 +4157,7 @@ def test_responses_stream_single_completed_monotonic_sequence(
     collapsed and sequence numbers never go backwards."""
     seed_doc(store_path, "pi-a", "report.pdf")
     fake_model([
-        [_call_item("get_document", {"doc_name": "report.pdf"})],
+        [_call_item("get_document", {"path": "report.pdf"})],
         [_msg_item("The answer")],
     ])
     events = list(client._responses("q", stream=True))
@@ -4141,8 +4177,7 @@ def test_responses_envelope_fields_and_cache_group(client, store_path,
     fake_model([[_msg_item("ok")]])
     result = client._responses("q")
     names = {tool["name"] for tool in result["tools"]}
-    assert names == {"browse_documents", "get_document",
-                     "get_document_structure", "get_page_content"}
+    assert names == set(tool_names())
     assert all(tool["type"] == "function" for tool in result["tools"])
     assert result["instructions"].startswith(CHAT_HEADER)
     # No transport echo attached here, so these are the fallbacks.
@@ -4566,9 +4601,9 @@ def test_doc_id_scopes_tools_to_targeted_documents(client, store_path,
     seed_doc(store_path, "pi-a", "report.pdf")
     seed_doc(store_path, "pi-b", "payroll.pdf")
     fake = fake_model([
-        [_call_item("get_page_content",
-                    {"doc_name": "payroll.pdf", "pages": "1"})],
-        [_call_item("browse_documents", {}, "call_2")],
+        [_call_item("read_pages",
+                    {"path": "payroll.pdf", "pages": "1"})],
+        [_call_item("list_documents", {}, "call_2")],
         [_msg_item("done")],
     ])
     client.chat_completions("q", doc_id="pi-a")
@@ -4797,7 +4832,7 @@ def test_responses_cut_short_still_returns_the_envelope(store_path):
     replies = [
         {"id": "resp_1", "status": "completed",
          "output": [_call_item("get_document",
-                               {"doc_name": "report.pdf"}).model_dump()],
+                               {"path": "report.pdf"}).model_dump()],
          "usage": {**details, "input_tokens": 10, "output_tokens": 5,
                    "total_tokens": 15}},
         {"id": "resp_2", "status": "incomplete",
@@ -5053,7 +5088,7 @@ def test_stream_abandonment_cancels_pending_turn(client, store_path,
 
     monkeypatch.setattr(threading, "Thread", _Tracking)
     fake = fake_model([
-        [_call_item("get_document", {"doc_name": "report.pdf"})],
+        [_call_item("get_document", {"path": "report.pdf"})],
         [_msg_item("The answer")],
     ])
     fake.block_from = 2  # turn 2 hangs until cancelled
@@ -5088,7 +5123,7 @@ def test_chat_stream_abandonment_cancels_pending_turn(client, store_path,
 
     monkeypatch.setattr(threading, "Thread", _Tracking)
     fake = fake_model([
-        [_call_item("get_document", {"doc_name": "report.pdf"})],
+        [_call_item("get_document", {"path": "report.pdf"})],
         [_msg_item("The answer")],
     ])
     fake.block_from = 2  # turn 2 hangs until cancelled
@@ -5226,7 +5261,7 @@ def test_messages_tool_error_flagged_and_scoped(client, store_path,
     calls = fake_anthropic([
         _anthropic_message([{"type": "tool_use", "id": "tu_1",
                              "name": "get_document",
-                             "input": {"doc_name": "secret.pdf"}}],
+                             "input": {"path": "secret.pdf"}}],
                            "tool_use"),
         _anthropic_message([{"type": "text", "text": "ok"}], "end_turn"),
     ])
@@ -6261,11 +6296,97 @@ def test_bridge_folder_id_reaches_the_messages_lane(bridge_client,
 
 
 @needs_agents
-def test_folder_id_is_cloud_only(client):
-    """A local library has no folders: folder_id refuses before any model
-    call, like the folder methods."""
-    with pytest.raises(PageIndexAPIError, match="cloud-only"):
+def test_folder_id_steers_a_local_chat(client, fake_model):
+    """A local folder's targeting text names it as the local tools take it,
+    by its path; a folder that is not there refuses before any model call."""
+    fake = fake_model([[_msg_item("Hi")]])
+    client.create_folder("Research")
+    client.create_folder("2024", parent_folder_id="Research")
+    client.chat_completions("q", folder_id="Research/2024")
+    assert fake.inputs[0][0]["content"] == (
+        "The user has specified folder: Research/2024\n"
+        'Discover its documents with list_documents(path="Research/2024", '
+        'recursive=true) or search_documents(questions, path="Research/2024").')
+    with pytest.raises(PageIndexAPIError, match="Folder not found"):
         client.chat_completions("q", folder_id="f-1")
+
+
+@needs_agents
+@pytest.mark.parametrize("protocol, model, seen", [
+    ("chat_completions", "deepseek/deepseek-chat", False), ("chat_completions", "gpt-5.6", True),
+    ("chat_completions", "a-model-of-tomorrow", True), ("responses", "o3-mini", False),
+    ("responses", "gpt-5.6", True)])
+def test_a_model_that_takes_no_pictures_is_sent_none(client, tmp_path, fake_model,
+                                                     monkeypatch, protocol, model, seen):
+    """A picture in the tool result would make it refuse the request: it is told
+    of the picture instead."""
+    from conftest import build_pdf
+    monkeypatch.setattr("pageindex.local_api.LocalAPI._index_flash",
+                        lambda self, path: ([{"title": "Doc", "start_index": 1,
+                                              "end_index": 1}], "d"))
+    path = tmp_path / "report.pdf"
+    path.write_bytes(build_pdf(["A chart"]))
+    client.submit_document(str(path))
+    fake = fake_model([
+        [_call_item("read_pages", {"path": "report.pdf", "pages": "1"})],
+        [_msg_item("The answer")]])
+    client.chat("q", protocol=protocol, model=model)
+    sent = json.dumps(fake.inputs[1], default=str)
+    assert ("Picture left out" in sent) is not seen
+    assert ("base64" in sent) is seen
+
+    from agents.tool_context import ToolContext
+    config = client.openai_agent_config(model=model)
+    read_pages = next(tool for tool in config["tools"] if tool.name == "read_pages")
+    arguments = json.dumps({"path": "report.pdf", "pages": "1"})
+    given = asyncio.run(read_pages.on_invoke_tool(ToolContext(
+        None, tool_name="read_pages", tool_call_id="1", tool_arguments=arguments), arguments))
+    assert ("image" in [block["type"] for block in given]) is seen
+
+
+def test_which_models_take_pictures(monkeypatch):
+    import litellm
+    from pageindex.local_chat import _takes_pictures
+    monkeypatch.setattr(litellm, "model_cost", {
+        "maker/blind": {}, "seer": {"supports_vision": True},
+        "host/seer": {"supports_vision": False}, "other/seer": {}})
+    for model, takes in (("maker/blind", False), ("seer", True), ("host/seer", False),
+                         ("other/seer", True), ("third/seer", True), ("new", True)):
+        assert _takes_pictures(model) is _takes_pictures(f"litellm/{model}") is takes, model
+
+
+@needs_agents
+def test_a_cloud_chat_gets_the_pictures_whatever_the_model(bridge_client, fake_model,
+                                                           monkeypatch):
+    """LiteLLM's map leaves many models that see unmarked."""
+    client, bridge = bridge_client
+    monkeypatch.setattr(bridge, "call_tool", lambda name, arguments: (
+        [{"type": "image", "mimeType": "image/png", "data": "AAAA"}], False))
+    fake = fake_model([[_call_item("get_document", {"doc_name": "r.pdf"})],
+                       [_msg_item("The answer")]])
+    client.chat("q", model="azure/gpt-5.1-chat")
+    assert "AAAA" in json.dumps(fake.inputs[1], default=str)
+
+
+@needs_agents
+@pytest.mark.parametrize("model, asked, read", [
+    ("deepseek/deepseek-chat", {}, {"mode": "text"}),
+    ("deepseek/deepseek-chat", {"mode": "image"}, {"mode": "image"}),
+    ("gpt-4.1", {}, {})])
+def test_a_cloud_chat_reads_text_unless_the_model_is_known_to_take_pictures(
+        bridge_client, fake_model, monkeypatch, model, asked, read):
+    """read_pages() pictures every page by default, and a model that takes none refuses
+    the whole request."""
+    client, bridge = bridge_client
+    calls = []
+    monkeypatch.setattr(bridge, "list_tools", lambda: [
+        {"name": "read_pages", "inputSchema": {"type": "object", "properties": {}}}])
+    monkeypatch.setattr(bridge, "call_tool", lambda name, arguments: (
+        calls.append(arguments) or [{"type": "text", "text": "{}"}], False))
+    fake_model([[_call_item("read_pages", {"pages": "1", **asked})],
+                [_msg_item("The answer")]])
+    client.chat("q", model=model)
+    assert calls == [{"pages": "1", **read}]
 
 
 def test_targeting_block_scopes_one_collection(bridge_client, monkeypatch):
@@ -6326,6 +6447,23 @@ def test_bridge_collection_id_leads_the_openai_lanes(bridge_client, fake_model,
         assert question == {"role": "user", "content": "q"}
     assert bridge.calls == [("search_documents",
                              {"questions": ["q"], "collection": "Q3"})] * 3
+
+
+@needs_agents
+def test_a_local_chat_is_held_to_its_collection(client, store_path, fake_model):
+    papers = client.create_collection("Papers")["collection"]["id"]
+    DocStore(store_path).save_document(
+        "pi-in", {"id": "pi-in", "name": "inside.pdf", "description": None,
+                  "status": "completed", "createdAt": "2026-08-01T10:00:00",
+                  "pageNum": 1, "folderId": None, "collectionId": papers,
+                  "metadata": None, "mode": "flash"},
+        [], [{"page_index": 1, "markdown": "Apples"}])
+    fake = fake_model([[_call_item("list_documents", {})], [_msg_item("ok")]])
+    client.chat("q", collection_id=papers)
+    assert fake.inputs[0][0]["content"].startswith(
+        "The user has specified collection: Papers\n")
+    assert '\\"collection\\": \\"Papers\\"' in json.dumps(fake.inputs[1])
+    assert "inside.pdf" in json.dumps(fake.inputs[1])
 
 
 @needs_anthropic
@@ -6398,9 +6536,9 @@ def test_claude_code_lanes_carry_collection_id(monkeypatch):
 
 @needs_agents
 def test_collection_id_refusals(client, monkeypatch):
-    """collection_id is cloud own-model chat's: a local library, the
-    managed endpoint and extra_body each refuse it before any request."""
-    with pytest.raises(PageIndexAPIError, match="cloud-only"):
+    """collection_id is own-model chat's: one that is not there, the managed
+    endpoint and extra_body are each refused before any request."""
+    with pytest.raises(PageIndexAPIError, match="Collection not found"):
         client.chat_completions("q", collection_id="c-1")
     cloud = PageIndexCloudClient(api_key="pi-test-key")
     monkeypatch.setattr(cloud._api, "chat_completions",

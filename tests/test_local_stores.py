@@ -1,0 +1,1493 @@
+"""Local mode's two stores, JSON files and PageDB: what works on one works on the other."""
+import base64
+import json
+import sqlite3
+import sys
+import threading
+from io import BytesIO
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from PyPDF2 import PdfWriter
+
+from conftest import build_pdf, exit_code_in_forked_child
+from pageindex import PageIndexAPIError, PageIndexClient, agent_tools, pagedb_store
+from pageindex.agent_tools import _tool_specs, call_tool
+from pageindex.flash import page_index_flash
+from pageindex.local_api import LocalAPI
+from pageindex.local_page_search import listed
+from pageindex.local_search import passages, search
+from pageindex.local_store import DocStore
+from pageindex.pdf_pages import PDFIUM_LOCK, draw
+
+TEXT = [(40, 740 - 14 * line, 10, f"Line {line}: the harvest costs of apples.")
+        for line in range(40)]
+CHART = "A chart of pears"
+TREE = [{"title": "Fruit", "node_id": "0000", "start_index": 1, "end_index": 2,
+         "summary": "About fruit.",
+         "nodes": [{"title": "Pears", "node_id": "0001", "start_index": 2,
+                    "end_index": 2, "nodes": []}]}]
+
+
+@pytest.fixture(params=["json", "pagedb"])
+def kind(request, monkeypatch):
+    if request.param == "pagedb":
+        pytest.importorskip("pagedb")
+    monkeypatch.setattr(pagedb_store, "installed", lambda: request.param == "pagedb")
+    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (
+        json.loads(json.dumps(TREE)), "A test document."))
+    return request.param
+
+
+@pytest.fixture
+def client(kind, tmp_path):
+    return PageIndexClient(storage_path=str(tmp_path / "store"))
+
+
+@pytest.fixture
+def submit(client, tmp_path):
+    def _submit(name="report.pdf", pages=(TEXT, CHART), **options):
+        path = tmp_path / name
+        path.write_bytes(build_pdf(pages))
+        return client.submit_document(str(path), **options)["doc_id"]
+    return _submit
+
+
+def _run(client, name, **arguments):
+    text, is_error = call_tool(client, name, arguments)
+    assert is_error == ("errorCode" in json.loads(text))
+    return json.loads(text)
+
+
+def _pictures(client, name, **arguments):
+    invoke = {spec[0]: spec[3] for spec in _tool_specs(client)}[name]
+    blocks, _ = invoke(arguments)
+    return json.loads(blocks[0]["text"]), blocks[1:]
+
+
+def _paths(answer):
+    return [(document["collection"], document["path"]) if "collection" in document
+            else document["path"] for document in answer["documents"]]
+
+
+# ── which store a storage path has ──
+
+def test_a_library_stays_in_the_store_it_began_in(kind, client, submit, tmp_path, monkeypatch):
+    doc_id = submit()
+    assert (tmp_path / "store" / "docs").exists() == (kind == "json")
+    assert (tmp_path / "store" / "pagedb").exists() == (kind == "pagedb")
+    # A project's own docs folder, where storage_path is the project's, is no library.
+    (tmp_path / "store" / "docs" / "guide").mkdir(parents=True)
+    assert type(PageIndexClient(storage_path=str(tmp_path / "store"))._api._store) is type(
+        client._api._store)
+    monkeypatch.setattr(pagedb_store, "installed", lambda: kind == "json")
+    if kind == "json":
+        again = PageIndexClient(storage_path=str(tmp_path / "store"))
+        assert again.get_document(doc_id)["name"] == "report.pdf"
+    else:
+        # Not a new, empty library beside the one that is there.
+        with pytest.raises(PageIndexAPIError, match=r"pageindex\[pagedb\]"):
+            PageIndexClient(storage_path=str(tmp_path / "store"))
+
+
+def test_a_folder_named_pagedb_is_not_the_package(tmp_path, monkeypatch):
+    (tmp_path / "pagedb").mkdir()
+    monkeypatch.setattr("sys.path", [str(tmp_path)])
+    monkeypatch.delitem(sys.modules, "pagedb", raising=False)
+    assert not pagedb_store.installed()
+
+
+def test_a_library_from_before_pdfs_were_kept(kind, client, tmp_path, caplog):
+    """Its documents are searched and put in folders; only their pages' pictures
+    take another submission."""
+    if kind == "pagedb":
+        pytest.skip("such libraries are JSON")
+    DocStore(str(tmp_path / "store")).save_document("pi-old", {
+        "id": "pi-old", "name": "old.pdf", "description": None, "status": "completed",
+        "createdAt": "2026-08-01T10:00:00.123000", "pageNum": 8, "folderId": None,
+        "metadata": None, "mode": "flash"}, TREE,
+        [{"page_index": page, "markdown": "The harvest of apples"} for page in range(1, 9)])
+    client.create_folder("Archive")
+    client.update_document("pi-old", folder_id="Archive")
+    found = _run(client, "search_documents", questions=["apple"], path="Archive")
+    assert _paths(found["results"][0]) == ["Archive/old.pdf"]
+    text = _run(client, "read_pages", mode="text", path="Archive/old.pdf", pages="1-8")
+    assert text["content"][0]["text"] == "The harvest of apples"
+    result, pictures = _pictures(client, "read_pages", path="Archive/old.pdf", pages="1-8")
+    assert result["content"] == text["content"] and not pictures
+    assert result["returned_pages"] == "1-8" and "failed" not in caplog.text
+    # The user is to, not an agent that has remove_document().
+    way_out = "Only the user can change that, by deleting it"
+    assert way_out in result["next_steps"]["options"][0]
+    assert way_out in _run(client, "zoom_in", path="Archive/old.pdf",
+                           page_number=1, bbox=[0, 0, 1, 0.3])["error"]
+    with pytest.raises(PageIndexAPIError, match=way_out):
+        client.page_image("pi-old", 1)
+
+
+# ── submitting ──
+
+def test_a_submission_that_fails_leaves_nothing(kind, client, submit, tmp_path, monkeypatch):
+    def fail(*args):
+        raise OSError("disk full")
+    store = type(client._api._store)
+    for owner, method in ((store, "save_document"), (store, "add_pdf"),
+                          (LocalAPI, "_index_flash")):
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, method, fail)
+            with pytest.raises((OSError, PageIndexAPIError), match="disk full"):
+                submit()
+        assert client.list_documents()["total"] == 0
+        assert not list((tmp_path / "store").rglob("*.pdf"))
+    submit()
+    assert client.list_documents()["total"] == 1
+
+
+def test_a_pdf_that_lists_a_page_that_is_none_is_refused(client, tmp_path):
+    path = tmp_path / "report.pdf"
+    path.write_bytes(build_pdf([TEXT, CHART, TEXT]).replace(
+        b"/Type /Page /Parent", b"/Type /Nope /Parent", 1))
+    with pytest.raises(PageIndexAPIError, match="2 of the 3 pages"):
+        client.submit_document(str(path))
+    assert client.list_documents()["total"] == 0
+
+
+def test_a_pdf_that_counts_too_many_pages_has_its_picture_pages(client, tmp_path):
+    path = tmp_path / "report.pdf"
+    path.write_bytes(build_pdf([TEXT, CHART]).replace(b"/Count 2", b"/Count 5"))
+    doc_id = client.submit_document(str(path))["doc_id"]
+    assert client._api._store.picture_pages(doc_id) == [2]
+
+
+def test_a_pdf_that_counts_its_pages_wrong_is_kept(client, tmp_path):
+    path = tmp_path / "report.pdf"
+    path.write_bytes(build_pdf([TEXT, CHART]).replace(b"/Count 2", b"/Count 5"))
+    client.submit_document(str(path))
+    answer = _run(client, "read_pages", mode="text", path="report.pdf", pages="1-5")
+    assert answer["returned_pages"] == "1-2" and CHART in answer["content"][1]["text"]
+
+
+def test_a_document_is_not_listed_until_it_is_indexed(client, submit, monkeypatch):
+    seen = []
+
+    def index(self, path):
+        seen.append((client.list_documents()["total"],
+                     len(_run(client, "list_documents")["documents"])))
+        return json.loads(json.dumps(TREE)), None
+    monkeypatch.setattr(LocalAPI, "_index_flash", index)
+    submit()
+    assert seen == [(0, 0)] and client.list_documents()["total"] == 1
+
+
+def test_what_is_kept_of_a_document(client, submit):
+    doc_id = submit(metadata={"year": 2026, "bad": "a\udcffb"})
+    document = client.get_document(doc_id)
+    assert (document["name"], document["description"], document["status"],
+            document["pageNum"], document["metadata"]["year"]) == (
+        "report.pdf", "A test document.", "completed", 2, 2026)
+    root, = client.get_tree(doc_id, node_summary=True)["result"]
+    assert (root["title"], root["summary"], root["nodes"][0]["title"]) == (
+        "Fruit", "About fruit.", "Pears")
+    assert [page["page"] for page in client.get_page_content(doc_id, "1-2")] == [1, 2]
+    client.delete_document(doc_id)
+    with pytest.raises(PageIndexAPIError, match="not found"):
+        client.get_document(doc_id)
+
+
+# ── folders ──
+
+def test_folders(client, submit):
+    assert client.create_folder("Research")["folder"]["id"] == "Research"
+    inner = client.create_folder("2024", parent_folder_id="Research")["folder"]
+    assert (inner["id"], inner["name"], inner["parent_folder_id"]) == (
+        "Research/2024", "2024", "Research")
+    client.create_folder("Research 2")
+    for name, options, said in (("2024", {"parent_folder_id": "Research"}, "already exists"),
+                                ("x", {"parent_folder_id": "Nowhere"}, "Folder not found"),
+                                ("a/b", {}, "Failed to create folder"),
+                                ("root", {}, "library root"),
+                                ("x", {"description": "d"}, "not supported in local mode")):
+        with pytest.raises(PageIndexAPIError, match=said):
+            client.create_folder(name, **options)
+
+    top, deep = submit("top.pdf"), submit("deep.pdf", folder_id="Research/2024")
+    beside = submit("beside.pdf", folder_id="Research 2")
+    assert client.get_document(deep)["folderId"] == "Research/2024"
+    assert client.get_document_path(deep) == "Research/2024/deep.pdf"
+    assert client.get_folder_id("Research/2024") == "Research/2024"
+    assert client.get_folder_path("Research/2024") == "Research/2024"
+
+    def listed(**scope):
+        return {row["id"] for row in client.list_documents(**scope)["documents"]}
+    assert listed() == {top, deep, beside}
+    assert listed(folder_id="root") == {top}
+    assert listed(folder_id="Research") == set()
+    assert listed(folder_id="Research", recursive=True) == {deep}
+    assert {row["id"]: (row["file_count"], row["children_count"])
+            for row in client.list_folders()["folders"]} == {
+        "Research": (0, 1), "Research/2024": (1, 0), "Research 2": (1, 0)}
+    assert [row["id"] for row in client.list_folders("Research")["folders"]] == [
+        "Research/2024"]
+
+    client.update_document(top, folder_id="Research")
+    assert client.get_document_path(top) == "Research/top.pdf"
+    assert client.delete_folder("Research") == {
+        "folder_id": "Research", "deleted": True, "deleted_documents": 2,
+        "deleted_folders": 2, "surviving_folders": 0}
+    assert listed() == {beside}
+    with pytest.raises(PageIndexAPIError, match="Folder not found"):
+        client.delete_folder("Research")
+
+
+def test_collections(client, submit):
+    filings = client.create_collection(" 年报 2024 ", "Annual reports")["collection"]
+    assert (filings["name"], filings["description"]) == ("年报 2024", "Annual reports")
+    papers = client.create_collection("Papers")["collection"]["id"]
+    with pytest.raises(PageIndexAPIError, match="already exists") as raised:
+        client.create_collection("PAPERS")
+    assert raised.value.status_code == 409
+    client.create_folder("Research")
+    outside = submit("outside.pdf", folder_id="Research")
+    inside = submit("inside.pdf", collection_id=filings["id"], metadata={"year": 2024})
+
+    # Beside the folders: in neither the root nor a listing of every folder.
+    assert client.get_document(inside)["collectionId"] == filings["id"]
+    for scope in ({"folder_id": "root"}, {"folder_id": "root", "recursive": True}):
+        assert inside not in {d["id"] for d in client.list_documents(**scope)["documents"]}
+    listed, = client.list_documents(collection_id=filings["id"])["documents"]
+    assert (listed["id"], listed["path"], listed["folderId"]) == (inside, "inside.pdf", None)
+    assert client.list_documents()["total"] == 2
+    assert client.get_document_id("inside.pdf") == inside
+    assert client.get_tree(inside)["result"] and client.page_image(inside, 1)
+
+    assert [(c["name"], c["document_count"]) for c in client.list_collections()[
+        "collections"]] == [("Papers", 0), ("年报 2024", 1)]  # newest first
+    assert client.get_collection_id("papers") == papers
+    assert client.get_collection(filings["id"])["metadata_schema"] == {
+        "fields": {"year": {"type": "number"}}, "learned": True}
+
+    with pytest.raises(PageIndexAPIError, match="cannot be moved to a folder"):
+        client.update_document(inside, folder_id="Research")
+    for call in (lambda: submit(folder_id="Research", collection_id=papers),
+                 lambda: client.list_documents(folder_id="root", collection_id=papers)):
+        with pytest.raises(PageIndexAPIError, match="cannot be combined") as raised:
+            call()
+        assert raised.value.status_code == 400
+    for call in (lambda: submit(collection_id="col-none"),
+                 lambda: client.list_documents(collection_id="col-none"),
+                 lambda: client.get_metadata_schema(collection_id="col-none"),
+                 lambda: client.delete_collection("col-none")):
+        with pytest.raises(PageIndexAPIError, match="Collection not found") as raised:
+            call()
+        assert raised.value.status_code == 404
+
+    assert client.delete_collection(filings["id"]) == {
+        "collection_id": filings["id"], "deleted": True, "deleted_documents": 1}
+    assert [d["id"] for d in client.list_documents()["documents"]] == [outside]
+    assert [c["id"] for c in client.list_collections()["collections"]] == [papers]
+
+
+def test_a_path_that_ends_in_a_separator_is_a_folder_the_file_goes_in(client, submit):
+    filings = client.create_collection("Filings")["collection"]["id"]
+
+    def placed(name, path):
+        doc_id = submit(name, pages=(name, CHART), collection_id=filings, path=path)
+        assert client.get_document(doc_id)["name"] == name
+        return client.get_document_path(doc_id)
+
+    assert placed("report.pdf", "2025/Q1/") == "2025/Q1/report.pdf"
+    assert placed("other.pdf", " \\2025//Q1\\ ") == "2025/Q1/other.pdf"
+    assert placed("top.pdf", "/") == "top.pdf"
+    # Its path is then as one written out: another file is not put over it.
+    with pytest.raises(PageIndexAPIError, match="already another file") as raised:
+        submit("report.pdf", pages=("another", CHART), collection_id=filings, path="2025/Q1/")
+    assert raised.value.status_code == 409
+
+
+def test_a_document_has_a_path_in_its_collection(client, submit):
+    filings = client.create_collection("Filings")["collection"]["id"]
+    other = client.create_collection("Other")["collection"]["id"]
+
+    def add(text, name="a.pdf", collection_id=filings, **options):
+        return submit(name, pages=(text, CHART), collection_id=collection_id, **options)
+
+    def paths(**scope):
+        listing = client.list_documents(collection_id=filings, **scope)
+        return sorted(document["path"] for document in listing["documents"])
+
+    def refused(status, match, **options):
+        with pytest.raises(PageIndexAPIError, match=match) as raised:
+            add("another file", **options)
+        assert raised.value.status_code == status
+
+    # Its file name unless a path is given, which is kept in one form however written.
+    plain = add("plain", "plain.pdf")
+    q3 = add("q3", path=" \\2024//Q3/ report.pdf")
+    assert client.get_document(q3)["name"] == "report.pdf"
+    assert client.get_document(q3)["folderId"] is None
+    assert client.get_document_path(q3) == "2024/Q3/report.pdf"
+    assert client.get_document_path(plain) == "plain.pdf"
+    assert client.get_tree(q3)["result"] and client.page_image(q3, 1)
+    for path in ("2024/../x.pdf", "./x.pdf", "a\tb.pdf", "../", " ", ""):
+        refused(400, "path", path=path)
+
+    # The same file is the document it is already: at its path, or, without one,
+    # anywhere in the collection. At another path it is another document.
+    assert add("q3", path="2024/Q3/report.pdf") == add("q3", "b.pdf") == q3
+    q4 = add("q3", path="2024/Q4/report.pdf")
+    assert q4 != q3 and client.get_document(q4)["name"] == "report.pdf"
+    assert add("q3", collection_id=other, path="2024/Q3/report.pdf") not in (q3, q4)
+
+    # A path is one file's, and a folder or a document, not both.
+    refused(409, "already another file", path="2024/Q3/report.pdf")
+    refused(409, "is a folder", path="2024/Q3")
+    refused(409, "is a document", path="plain.pdf/inside.pdf")
+    # Without a path a file takes no name a folder has.
+    add("in a folder named as a file", path="bundle.pdf/part.pdf")
+    assert client.get_document_path(add("named as the folder", "bundle.pdf")) == "bundle_1.pdf"
+
+    old = add("old", path="2024-old/report.pdf")
+    assert paths() == ["2024-old/report.pdf", "2024/Q3/report.pdf", "2024/Q4/report.pdf",
+                       "bundle.pdf/part.pdf", "bundle_1.pdf", "plain.pdf"]
+    # A folder's documents and those below it, by whole parts as written, or one document.
+    assert paths(path="2024") == ["2024/Q3/report.pdf", "2024/Q4/report.pdf"]
+    assert paths(path="/2024/Q3/") == paths(path="2024/Q3/report.pdf") == [
+        "2024/Q3/report.pdf"]
+    assert paths(path="2024/q3") == paths(path="202") == []
+    assert paths(path="") == paths()
+    for call in (lambda: client.list_documents(path="2024"),
+                 lambda: add("in no collection", collection_id=None, path="2024/x.pdf")):
+        with pytest.raises(PageIndexAPIError, match="collection_id") as raised:
+            call()
+        assert raised.value.status_code == 400
+
+    # A folder is there while a document is in it: once empty, its path is free.
+    client.delete_document(old)
+    assert client.get_document_path(add("new", path="2024-old")) == "2024-old"
+    assert client.delete_collection(filings)["deleted_documents"] == 6
+    assert client.list_documents()["total"] == 1
+
+
+def test_a_library_may_begin_with_a_collection(client, tmp_path):
+    client.create_collection("Papers")
+    again = PageIndexClient(storage_path=str(tmp_path / "store"))
+    assert type(again._api._store) is type(client._api._store)
+    assert again.list_collections()["total"] == 1
+
+
+def test_a_list_of_collections_that_cannot_be_read_is_not_written_over(
+        kind, client, submit, tmp_path):
+    papers = client.create_collection("Papers")["collection"]["id"]
+    inside = submit(collection_id=papers)
+    collections = tmp_path / "store" / ("pagedb" if kind == "pagedb" else "") / "collections.json"
+    whole = collections.read_bytes()
+    collections.write_bytes(whole[:-3])
+    for change in (lambda: client.create_collection("New"), client.list_collections,
+                   lambda: client.delete_collection(papers),
+                   lambda: submit("in.pdf", collection_id=papers)):
+        with pytest.raises(PageIndexAPIError, match="collections.json"):
+            change()
+    assert "collections.json" in _run(client, "list_documents", recursive=True)["error"]
+    assert collections.read_bytes() == whole[:-3]
+    collections.write_bytes(whole)
+    listed, = client.list_documents(collection_id=papers)["documents"]
+    assert listed["id"] == inside
+
+
+def test_a_collections_document_is_found_by_its_path(client, submit):
+    collection, other = (client.create_collection(name)["collection"]["id"]
+                         for name in ("Filings", "Papers"))
+    top, q3, q4 = ids = [
+        submit(f"{number}.pdf", [f"quarter {number}", CHART], collection_id=collection,
+               path=path)
+        for number, path in enumerate(
+            ("report.pdf", "2024/Q3/report.pdf", "2024/Q4/report.pdf"))]
+    alone = submit("alone.pdf", ["alone", CHART], collection_id=collection,
+                   path="2024/alone.pdf")
+
+    def cited(path, **scope):
+        citation, = client.get_citations(f'It rose <cite doc="{path}" page="1"/>.', **scope)
+        return citation["doc_id"]
+    for doc_id, path in zip(ids, ("report.pdf", "2024/Q3/report.pdf", "2024/Q4/report.pdf")):
+        assert client.get_document_id(path) == doc_id
+        assert cited(path) == cited(path, doc_id=ids) == doc_id
+    assert client.get_document_id("alone.pdf") == cited("alone.pdf") == alone
+    for path in ("2023/alone.pdf", "2023/report.pdf"):
+        with pytest.raises(PageIndexAPIError, match="No document") as raised:
+            client.get_document_id(path)
+        assert raised.value.status_code == 404
+
+    client.delete_document(top)
+    with pytest.raises(PageIndexAPIError, match="names 2 documents"):
+        client.get_document_id("report.pdf")
+    again = submit("again.pdf", ["again", CHART], collection_id=other,
+                   path="2024/Q3/report.pdf")
+    with pytest.raises(PageIndexAPIError, match="names 2 documents"):
+        client.get_document_id("2024/Q3/report.pdf")
+    assert cited("2024/Q3/report.pdf", doc_id=[q4, again]) == again
+
+
+def test_a_collection_deleted_meanwhile_takes_no_document(client, submit, monkeypatch):
+    papers = client.create_collection("Papers")["collection"]["id"]
+
+    def index(self, path):
+        client.delete_collection(papers)
+        return json.loads(json.dumps(TREE)), None
+    monkeypatch.setattr(LocalAPI, "_index_flash", index)
+    with pytest.raises(PageIndexAPIError, match="Collection not found"):
+        submit(collection_id=papers)
+    assert client.list_documents()["total"] == 0
+
+
+def test_a_collection_keeps_a_metadata_key_to_one_type(client, submit):
+    papers = client.create_collection("Papers")["collection"]["id"]
+    assert client.get_metadata_schema(collection_id=papers) == {
+        "collection_id": papers, "documents": 0, "schema": None}
+    first = submit("1.pdf", collection_id=papers, metadata={"year": 2023, "by": "Li"})
+    submit("2.pdf", ("2", CHART), collection_id=papers,
+           metadata={"year": 2024.5, "by": "Li"})
+    submit("3.pdf", ("3", CHART), collection_id=papers,
+           metadata={"by": "Ada", "open": True})
+    schema = client.get_metadata_schema(collection_id=papers)
+    assert schema["documents"] == 3 and schema["schema"]["learned"] is True
+    assert schema["schema"]["fields"] == {
+        "year": {"type": "number", "documents": 2, "min": 2023, "max": 2024.5},
+        "by": {"type": "string", "documents": 3, "values": [
+            {"value": "Li", "documents": 2}, {"value": "Ada", "documents": 1}]},
+        "open": {"type": "boolean", "documents": 1}}
+    for refused in ({"year": "2023"}, {"year": True}, {"tags": ["a"]}):
+        for call in (lambda: submit("4.pdf", ("4", CHART), collection_id=papers,
+                                    metadata=refused),
+                     lambda: client.update_document(first, metadata=refused)):
+            with pytest.raises(PageIndexAPIError, match="expected") as raised:
+                call()
+            assert raised.value.status_code == 400
+    assert client.update_document(first, metadata={"year": None, "open": False})[
+        "metadata"] == {"by": "Li", "open": False}
+    # A key that only this document has.
+    client.update_document(first, metadata={"part": "7"})
+    with pytest.raises(PageIndexAPIError, match="expected string, got int"):
+        client.update_document(first, metadata={"part": 7})
+    client.update_document(first, metadata={"part": None})
+    assert client.update_document(first, metadata={"part": 7})["metadata"]["part"] == 7
+
+
+def test_documents_by_metadata(client, submit):
+    client.create_folder("Old")
+    submit("a.pdf", metadata={"year": 2024, "by": "Li", "open": True, "tags": ["x", "y"]})
+    submit("b.pdf", folder_id="Old", metadata={"year": 2019, "by": "Ada"})
+    submit("c.pdf")
+    papers = client.create_collection("Papers")["collection"]["id"]
+    submit("d.pdf", collection_id=papers, metadata={"year": 2024})
+
+    def found(filter, **scope):
+        listing = client.list_documents(filter=filter, **scope)
+        assert listing["total"] == len(listing["documents"])
+        return "".join(sorted(d["name"][0] for d in listing["documents"]))
+    for filter, names in (
+            ({}, "abcd"), ({"year": 2024}, "ad"), ({"year": 2024.0, "by": "Li"}, "a"),
+            ({"year": {"$gte": 2019}}, "abd"), ({"year": {"$gt": 2019}}, "ad"),
+            ({"year": {"$lt": 2024}}, "b"), ({"by": {"$lte": "Ada"}}, "b"),
+            ({"year": {"$gte": "2019"}}, ""),  # a text is no year
+            ({"by": {"$in": ["Li", "Ada"]}}, "ab"),
+            ({"year": {"$ne": 2024}}, "bc"),  # one without the key too
+            ({"open": True}, "a"), ({"open": 1}, ""),
+            ({"year": {"$gte": 2019, "$lt": 2024}}, "b"),
+            ({"year": {"$gte": 2019, "$ne": 2019}}, "ad"),
+            # A list meets a condition when one of its items does.
+            ({"tags": "x"}, "a"), ({"tags": "z"}, ""), ({"tags": {"$in": ["z", "y"]}}, "a"),
+            ({"tags": {"$ne": "x"}}, "bcd"), ({"tags": {"$gt": "x"}}, "a"),
+            ({"$or": [{"by": "Ada"}, {"open": True}]}, "ab"),
+            ({"$and": [{"year": {"$gte": 2019}}, {"year": {"$lt": 2024}}]}, "b")):
+        assert found(filter) == names, filter
+    assert found({"year": 2024}, collection_id=papers) == "d"
+    assert found({"year": {"$gte": 2000}}, folder_id="root", recursive=True) == "ab"
+    for wrong in ([], {"$or": []}, {"$gte": 3}, {"year": None}, {"year": {}},
+                  {"year": {"$gte": 1, "$near": 9}}, {"year": {"$in": []}},
+                  {"year": {"$gte": True}}, {"year": {"$near": 3}},
+                  {"$or": [{"year": 2024}, {"year": {"$near": 3}}]}):
+        with pytest.raises(PageIndexAPIError) as raised:
+            client.list_documents(filter=wrong)
+        assert raised.value.status_code == 400, wrong
+
+
+def test_the_tools_pick_documents_by_metadata(client, submit):
+    client.create_folder("Old")
+    submit("b.pdf", metadata={"company": "3M", "year": 2024, "tags": ["x", "y", "x"]})
+    submit("A.pdf", [TEXT, CHART, TEXT], metadata={"company": "3M", "year": "2021"})
+    submit("c.pdf", folder_id="Old", metadata={"company": "Apple", "year": 2019})
+    submit("d.pdf", metadata={"note": "n" * 200})
+    papers = client.create_collection("Papers")["collection"]["id"]
+    submit("e.pdf", collection_id=papers, metadata={"topic": "rice"})
+
+    schema = _run(client, "get_metadata_schema")
+    assert schema["document_count"] == 5
+    assert schema["fields"]["topic"]["values"] == [{"value": "rice", "document_count": 1}]
+    assert schema["fields"]["tags"] == {
+        "type": "array", "items": {"type": "string"}, "document_count": 1,
+        "values": [{"value": "x", "document_count": 1}, {"value": "y", "document_count": 1}]}
+    assert schema["fields"]["year"] == {"type": "number", "document_count": 2,
+                                        "min": 2019, "max": 2024}
+    assert schema["fields"]["company"]["values"][0] == {"value": "3M", "document_count": 2}
+    assert schema["fields"]["note"] == {"type": "string", "document_count": 1, "values": [],
+                                        "examples": ["n" * 100 + "…"]}
+    assert list(_run(client, "get_metadata_schema", collection="papers")["fields"]) == ["topic"]
+
+    def listed(**arguments):
+        return _paths(_run(client, "list_documents", **arguments))
+    assert listed(filter='{"company": "3M"}') == ["A.pdf", "b.pdf"]
+    page = _run(client, "list_documents", filter={"company": "3M"}, limit=1, offset=1)
+    assert (_paths(page), page["total"]) == (["b.pdf"], 2)
+    assert page["documents"][0]["metadata"]["tags"] == ["x", "y", "x"]
+    assert _run(client, "list_documents", recursive=True, order_by="year",
+                limit=1)["total"] == 5
+    assert listed(filter='{"year": {"$gte": 2000}}', recursive=True) == ["Old/c.pdf", "b.pdf"]
+    assert listed(filter='{"topic": "rice"}', recursive=True) == [("Papers", "e.pdf")]
+    assert _run(client, "list_documents", collection="Papers",
+                filter='{"topic": "rice"}')["documents"][0]["name"] == "e.pdf"
+    for wanted, path in (({"company": "Apple"}, "Old/c.pdf"),
+                         ({"topic": "rice"}, ("Papers", "e.pdf"))):
+        found, = _run(client, "search_documents", questions=["apples"],
+                      filter=json.dumps(wanted))["results"]
+        assert _paths(found) == [path]
+    for tool, more in (("list_documents", {}), ("list_documents", {"recursive": True}),
+                       ("search_documents", {"questions": ["apples"]})):
+        none = _run(client, tool, filter='{"company": "Sony"}', **more)
+        assert "get_metadata_schema()" in json.dumps(none["next_steps"]), (tool, more)
+
+    inside = ("Papers", "e.pdf")
+    assert listed(recursive=True, order_by="name") == [
+        "A.pdf", "b.pdf", "Old/c.pdf", "d.pdf", inside]
+    assert listed(recursive=True, order_by="-year") == [
+        "A.pdf", "b.pdf", "Old/c.pdf", inside, "d.pdf"]
+    assert listed(recursive=True, order_by="year") == [
+        "Old/c.pdf", "b.pdf", "A.pdf", inside, "d.pdf"]
+    assert listed(order_by="-page_count", limit=1) == ["A.pdf"]
+    # A field that only documents elsewhere have.
+    top = _run(client, "list_documents", order_by="topic")
+    assert _paths(top) == ["d.pdf", "A.pdf", "b.pdf"]
+    assert [folder["path"] for folder in top["folders"]] == ["Old"]
+    assert listed(recursive=True, order_by="created_at", limit=1, offset=1) == ["A.pdf"]
+    for wrong in ({"filter": "year > 2020"}, {"filter": '{"year": {"$near": 1}}'},
+                  {"order_by": "price"}, {"order_by": "tags"}):
+        refused = _run(client, "list_documents", **wrong)
+        assert refused["errorCode"] == "INVALID_INPUT", wrong
+    # A field no document has is a mistake too, and not a filter that all or none meet.
+    for tool, more in (("list_documents", {}), ("search_documents", {"questions": ["3M"]})):
+        for wrong in ({"fiscal_year": {"$ne": 2023}}, {"fiscal_year": 2024},
+                      {"$or": [{"company": "3M"}, {"$and": [{"fiscal_year": 2024}]}]}):
+            refused = _run(client, tool, filter=json.dumps(wrong), **more)
+            assert refused.get("errorCode") == "INVALID_INPUT", (tool, wrong)
+            assert '"fiscal_year"' in refused["error"], (tool, wrong)
+            assert '"company"' in refused["error"], (tool, wrong)
+        # In a collection, one its documents have.
+        refused = _run(client, tool, collection="Papers", filter='{"company": "3M"}', **more)
+        assert refused["error"].endswith('"topic"'), tool
+    # No filter lists every document; an empty one of another kind is a mistake.
+    for tool, more in (("list_documents", {}), ("search_documents", {"questions": ["3M"]})):
+        everything = _run(client, tool, **more)
+        for none in (None, "", "{}", {}):
+            assert _run(client, tool, filter=none, **more) == everything, (tool, none)
+        for wrong in ([], "[]", False, 0):
+            refused = _run(client, tool, filter=wrong, **more)
+            assert refused.get("errorCode") == "INVALID_INPUT", (tool, wrong)
+
+
+def test_library_context(client, submit):
+    assert client.library_context() == "The library holds 0 document(s)."
+    client.create_folder("Research")
+    client.create_folder("2024", parent_folder_id="Research")
+    submit("a.pdf", folder_id="Research/2024",
+           metadata={"company": "3M", "year": 2024})
+    submit("b.pdf", metadata={"company": "Apple", "year": 2019, "tags": ["x"],
+                              "draft": True})
+    papers = client.create_collection("Papers", "On rice")["collection"]["id"]
+    submit("c.pdf", collection_id=papers, metadata={"topic": "rice"})
+    assert client.library_context() == """\
+The library holds 3 document(s).
+Its folders, each with how many documents are in it and under it:
+- Research (1)
+- Research/2024 (1)
+Its collections, each with how many documents it has:
+- Papers (1): On rice
+The metadata of its documents, for `filter` and `order_by`:
+- "topic" (string, in 1): "rice"
+- "company" (string, in 2): "3M", "Apple"
+- "year" (number, in 2): 2019 to 2024
+- "tags" (list of string, in 1): "x"
+- "draft" (boolean, in 1)"""
+
+
+def test_the_tools_in_a_collection(client, submit):
+    submit("outside.pdf")
+    assert _run(client, "list_collections")["collections"] == []
+    filings = client.create_collection("年报 2024", "Annual reports")["collection"]["id"]
+    papers = client.create_collection("Papers")["collection"]["id"]
+    submit("harvest.pdf", collection_id=filings, metadata={"year": 2024})
+    submit("other.pdf", collection_id=papers)
+    assert _run(client, "list_collections")["collections"] == [
+        {"name": "Papers", "description": None, "document_count": 1},
+        {"name": "年报 2024", "description": "Annual reports", "document_count": 1}]
+
+    # The library's own level shows them beside its folders, with their documents
+    # when it lists every one; a folder has none.
+    root = _run(client, "list_documents")
+    assert _paths(root) == ["outside.pdf"]
+    assert root["collections"] == _run(client, "list_collections")["collections"]
+    assert "1 document(s)" in root["next_steps"]["summary"]
+    assert "2 collection(s)" in root["next_steps"]["summary"]
+    every = _run(client, "list_documents", recursive=True)
+    assert "collections" not in every and _paths(every) == [
+        ("Papers", "other.pdf"), ("年报 2024", "harvest.pdf"), "outside.pdf"]
+    client.create_folder("Empty")
+    for scope in ({"path": "Empty"}, {"path": "Empty", "recursive": True}):
+        nothing = _run(client, "list_documents", **scope)
+        assert "collections" not in nothing and nothing["documents"] == []
+    listing = _run(client, "list_documents", collection="年报 2024")
+    document, = listing["documents"]
+    assert listing["folders"] == [] and document["path"] == "harvest.pdf"
+    assert (document["name"], document["collection"]) == ("harvest.pdf", "年报 2024")
+    found, = _run(client, "search_documents", questions=["harvest costs"],
+                  collection="年报 2024")["results"]
+    assert [d["name"] for d in found["documents"]] == ["harvest.pdf"]
+    everywhere = _run(client, "search_documents", questions=["harvest costs", "apples"])
+    named, alike = map(_paths, everywhere["results"])
+    assert named == [("年报 2024", "harvest.pdf")]
+    assert set(alike) == {named[0], ("Papers", "other.pdf"), "outside.pdf"}
+    assert "`collection`" in everywhere["next_steps"]["options"][0]
+    for scope in ({"path": "Empty"}, {"recursive": False}):
+        found, = _run(client, "search_documents", questions=["harvest costs"],
+                      **scope)["results"]
+        assert _paths(found) == ([] if "path" in scope else ["outside.pdf"])
+
+    here = {"collection": "年报 2024", "path": "harvest.pdf"}
+    details = _run(client, "get_document", **here)
+    assert (details["collection"], details["path"]) == ("年报 2024", "harvest.pdf")
+    assert ('read_pages(collection: "年报 2024", path: "harvest.pdf"'
+            in details["next_steps"]["options"][0])
+    # By the `doc_name` the cloud's tools name it by, too.
+    assert _run(client, "get_document", collection="年报 2024",
+                doc_name="harvest.pdf")["path"] == "harvest.pdf"
+    assert "Pears" in _run(client, "get_outline", **here)["structure"]
+    read = _run(client, "read_pages", mode="text", pages="1", **here)
+    assert "apples" in read["content"][0]["text"]
+    assert _run(client, "search_pages", questions=["apples"], **here)["results"][0]["pages"]
+    result, pictures = _pictures(client, "read_pages", pages="1", **here)
+    assert result["collection"] == "年报 2024" and pictures
+    result, pictures = _pictures(client, "zoom_in", page_number=1, bbox=[0, 0, 1, 0.5], **here)
+    assert result["doc_name"] == "harvest.pdf" and pictures
+
+    # A collection's document has no path outside it, nor a collection one path for two.
+    for arguments, code in (({"path": "harvest.pdf"}, "NOT_FOUND"),
+                            ({"collection": "Papers", "path": "harvest.pdf"}, "NOT_FOUND"),
+                            ({"collection": "None", "path": "harvest.pdf"}, "NOT_FOUND"),
+                            ({"collection": "Papers"}, "INVALID_INPUT"),
+                            ({**here, "doc_name": "other.pdf"}, "INVALID_INPUT")):
+        assert _run(client, "get_document", **arguments)["errorCode"] == code, arguments
+
+    refused = _run(client, "remove_document", paths=["harvest.pdf"])["results"]
+    assert [row["status"] for row in refused] == ["not_found"]
+    removed = _run(client, "remove_document", collection="年报 2024",
+                   doc_names=["harvest.pdf", "outside.pdf"])["results"]
+    assert [row["status"] for row in removed] == ["deleted", "not_found"]
+    assert client.list_documents()["total"] == 2
+
+
+def test_the_tools_in_the_folders_of_a_collection(client, submit):
+    filings = client.create_collection("Filings")["collection"]["id"]
+    client.create_folder("2024")
+    submit("outside.pdf", ("apples outside", CHART), folder_id="2024")
+    for path in ("readme.pdf", "2023/summary.pdf", "2024/Q3/report.pdf",
+                 "2024/Q4/report.pdf"):
+        submit("a.pdf", (f"apples of {path}", CHART), collection_id=filings, path=path)
+
+    def listed(**scope):
+        answer = _run(client, "list_documents", collection="Filings", **scope)
+        return (sorted(document["path"] for document in answer["documents"]),
+                [(folder["path"], folder["document_count"])
+                 for folder in answer.get("folders", [])])
+
+    # A folder's own documents with its sub-folders, or every document below it.
+    assert listed() == (["readme.pdf"], [("2023", 1), ("2024", 2)])
+    assert listed(path="/2024/") == ([], [("2024/Q3", 1), ("2024/Q4", 1)])
+    assert listed(path="2024", recursive=True) == (
+        ["2024/Q3/report.pdf", "2024/Q4/report.pdf"], [])
+    assert listed(recursive=True)[0] == [
+        "2023/summary.pdf", "2024/Q3/report.pdf", "2024/Q4/report.pdf", "readme.pdf"]
+    mistyped = _run(client, "list_documents", collection="Filings", path="2024/q3")
+    assert mistyped["similar_folders"][0] == "2024/Q3"
+    assert _run(client, "list_documents", collection="Filings",
+                path="2025")["errorCode"] == "NOT_FOUND"
+
+    # The tree is of the collection's folders, not the library's.
+    answer = _run(client, "get_folder_structure", collection="Filings")
+    year = {"path": "2024", "document_count": 2, "folders": [
+        {"path": "2024/Q3", "document_count": 1}, {"path": "2024/Q4", "document_count": 1}]}
+    assert (answer["collection"], answer["path"], answer["document_count"]) == (
+        "Filings", "", 4)
+    assert answer["folders"] == [{"path": "2023", "document_count": 1}, year]
+    assert answer["next_steps"]["summary"] == "4 folder(s), 4 document(s)"
+    assert 'list_documents(collection="Filings", path=…)' in answer["next_steps"]["options"][0]
+    below = _run(client, "get_folder_structure", collection="Filings", path="2024")
+    assert {key: below[key] for key in year} == year
+    assert [folder["path"] for folder in _run(client, "get_folder_structure")["folders"]] == [
+        "2024"]
+
+    def found(**scope):
+        result, = _run(client, "search_documents", questions=["apples"],
+                       collection="Filings", **scope)["results"]
+        return sorted(_paths(result) + _paths({"documents": result.get("more_documents", [])}))
+    assert found(path="2024") == [("Filings", "2024/Q3/report.pdf"),
+                                  ("Filings", "2024/Q4/report.pdf")]
+    assert found(recursive=False) == [("Filings", "readme.pdf")]
+
+    # A document by its path in the collection, or by a file name that only it has.
+    here = {"collection": "Filings", "path": "2024/Q3/report.pdf"}
+    read = _run(client, "read_pages", mode="text", pages="1", **here)
+    assert "apples of 2024/Q3/report.pdf" in read["content"][0]["text"]
+    assert _run(client, "get_document", collection="Filings",
+                path="summary.pdf")["path"] == "2023/summary.pdf"
+    several = _run(client, "get_document", collection="Filings", path="report.pdf")
+    assert several["errorCode"] == "NOT_FOUND" and sorted(several["similar_files"]) == [
+        "2024/Q3/report.pdf", "2024/Q4/report.pdf"]
+    # A mistyped path, or a file in another folder than the one given: the nearest ones.
+    for wrong, meant in (("2023/sumary.pdf", "2023/summary.pdf"),
+                         ("2024/readme.pdf", "readme.pdf")):
+        missed = _run(client, "get_document", collection="Filings", path=wrong)
+        assert missed["errorCode"] == "NOT_FOUND"
+        assert missed["similar_files"][0] == meant and meant in missed["error"]
+    assert "similar_files" not in _run(client, "get_document", collection="Filings", path="zzz")
+    assert _run(client, "get_document", path="2024/Q3/report.pdf")["errorCode"] == "NOT_FOUND"
+
+    removed = _run(client, "remove_document", collection="Filings",
+                   paths=["2024/Q4/report.pdf", "2024/outside.pdf"])["results"]
+    assert [row["status"] for row in removed] == ["deleted", "not_found"]
+    assert listed(path="2024")[1] == [("2024/Q3", 1)]
+
+
+def test_a_chat_held_to_a_collection(client, submit):
+    submit("outside.pdf")
+    papers = client.create_collection("Papers")["collection"]["id"]
+    inside = submit("inside.pdf", collection_id=papers)
+    assert ('list_documents(collection="Papers")' in client.collection_context(papers))
+    tools = {spec[0]: spec[3] for spec in _tool_specs(client, collection="Papers")}
+    assert "list_collections" not in tools
+
+    def names(tool, **arguments):
+        return json.loads(tools[tool](arguments)[0][0]["text"])
+    assert [d["name"] for d in names("list_documents")["documents"]] == ["inside.pdf"]
+    assert [d["name"] for d in names("search_documents", questions=["apples"])[
+        "results"][0]["documents"]] == ["inside.pdf"]
+    assert names("get_document", path="inside.pdf")["status"] == "completed"
+    assert names("get_document", path="outside.pdf")["errorCode"] == "NOT_FOUND"
+    # Its folder tree is the collection's own.
+    assert names("get_folder_structure")["collection"] == "Papers"
+
+    # Held to a document that is in a collection.
+    text = client.document_context(inside)
+    assert 'inside.pdf (collection "Papers")' in text
+    assert "this document's collection and path" in text
+    tools = {spec[0]: spec[3] for spec in _tool_specs(client, doc_ids=[inside])}
+    document, = names("list_documents")["documents"]
+    assert document["collection"] == "Papers"
+    found, = names("search_documents", questions=["apples"])["results"]
+    assert [d["collection"] for d in found["documents"]] == ["Papers"]
+
+
+def test_get_folder_structure(client, submit, monkeypatch):
+    def tree(**arguments):
+        answer = _run(client, "get_folder_structure", **arguments)
+        return {key: value for key, value in answer.items()
+                if key not in ("success", "next_steps")}
+    assert tree() == {"path": "", "document_count": 0}
+    for name, parent in (("Research", None), ("2024", "Research"), ("Q1", "Research/2024"),
+                         ("Legal", None)):
+        client.create_folder(name, parent_folder_id=parent)
+    submit(folder_id="Research/2024")
+    year = {"path": "Research/2024", "document_count": 1,
+            "folders": [{"path": "Research/2024/Q1", "document_count": 0}]}
+    assert tree() == {"path": "", "document_count": 1, "folders": [
+        {"path": "Legal", "document_count": 0},
+        {"path": "Research", "document_count": 1, "folders": [year]}]}
+    told = _run(client, "get_folder_structure")["next_steps"]
+    assert told["summary"] == "4 folder(s), 1 document(s)" and len(told["options"]) == 1
+    assert tree(path="Research/2024") == year
+    assert _run(client, "get_folder_structure", path="None")["errorCode"] == "NOT_FOUND"
+
+    # As many levels as asked for: a folder counts and tells of what is below them.
+    assert tree(depth=1) == {"path": "", "document_count": 1, "folders": [
+        {"path": "Legal", "document_count": 0},
+        {"path": "Research", "document_count": 1, "truncated": True}]}
+    assert tree(path="Research", depth=1)["folders"] == [
+        {"path": "Research/2024", "document_count": 1, "truncated": True}]
+    assert tree(depth=3) == tree(depth=30) == tree()
+
+    # Past the most folders one answer shows, the folder that has more says so.
+    monkeypatch.setattr("pageindex.agent_tools._MAX_STRUCTURE_FOLDERS", 2)
+    assert tree()["folders"] == [
+        {"path": "Legal", "document_count": 0},
+        {"path": "Research", "document_count": 1, "truncated": True}]
+    assert "get_folder_structure(path=…)" in _run(
+        client, "get_folder_structure")["next_steps"]["options"][-1]
+
+
+def test_the_folder_tree_tells_of_the_documents_in_collections(client, submit):
+    def told(**arguments):
+        return [option for option in _run(client, "get_folder_structure", **arguments)[
+            "next_steps"]["options"] if "list_collections" in option]
+
+    client.create_folder("Research")
+    submit(folder_id="Research")
+    papers, filings, _ = (client.create_collection(name)["collection"]["id"]
+                          for name in ("Papers", "Filings", "Empty"))
+    assert told() == []
+    for name, collection in (("a.pdf", papers), ("b.pdf", papers), ("c.pdf", filings)):
+        submit(name, (name, CHART), collection_id=collection)
+    assert told() == ["The library holds 4 document(s): 1 in this tree, and 3 in 2 "
+                      "collection(s), which it does not show. See those with "
+                      "list_collections(), and a collection's own folders with "
+                      "get_folder_structure(collection=…)."]
+    assert told(path="Research") == told(collection="Papers") == []
+
+
+@pytest.mark.parametrize("damaged", ["", '["Resea', "\udcff"])
+def test_a_list_of_folders_that_cannot_be_read_is_not_written_over(
+        kind, client, submit, tmp_path, damaged):
+    if kind == "pagedb":
+        pytest.skip("PageDB keeps its folders itself")
+    client.create_folder("Research")
+    folders = tmp_path / "store" / "folders.json"
+    folders.write_bytes(damaged.encode("utf-8", "surrogateescape"))
+    before = folders.read_bytes()
+    for change in (lambda: client.create_folder("New"), client.list_folders,
+                   lambda: client.delete_folder("Research"),
+                   lambda: submit("in.pdf", folder_id="Research")):
+        with pytest.raises(PageIndexAPIError, match="folders.json"):
+            change()
+    assert folders.read_bytes() == before
+    # Told only once the document is indexed, it would have cost the model calls.
+    assert client.get_document(submit())["folderId"] is None
+
+
+def test_update_document(client, submit):
+    doc_id = submit(metadata={"year": 2025, "draft": True})
+    client.create_folder("Archive")
+    assert client.update_document(
+        doc_id, metadata={"draft": None, "team": "a"}, folder_id="Archive") == {
+        "doc_id": doc_id, "metadata": {"year": 2025, "team": "a"}, "folderId": "Archive"}
+    document = client.get_document(doc_id)
+    assert document["metadata"] == {"year": 2025, "team": "a"}
+    assert document["description"] == "A test document."
+    client.update_document(doc_id, folder_id="root")
+    assert client.get_document_path(doc_id) == "report.pdf"
+    for change in ({"folder_id": "Nowhere"}, {"metadata": "year"}):
+        with pytest.raises(PageIndexAPIError, match="Failed to update document"):
+            client.update_document(doc_id, **change)
+
+
+# ── the tools ──
+
+def test_list_documents(client, submit):
+    client.create_folder("Research")
+    client.create_folder("2024", parent_folder_id="Research")
+    submit("top.pdf")
+    submit("deep.pdf", folder_id="Research/2024")
+    top = _run(client, "list_documents")
+    assert _paths(top) == ["top.pdf"]
+    assert top["folders"] == [{"path": "Research", "document_count": 1}]
+    inner = _run(client, "list_documents", path="/Research/2024/")
+    assert _paths(inner) == ["Research/2024/deep.pdf"] and inner["folders"] == []
+    everything = _run(client, "list_documents", recursive=True)
+    assert set(_paths(everything)) == {"top.pdf", "Research/2024/deep.pdf"}
+    # Folders and collections come once, with the first page.
+    client.create_collection("Papers")
+    submit("newest.pdf")
+    first, second = (_run(client, "list_documents", limit=1, offset=n) for n in (0, 1))
+    assert first["folders"] and first["collections"]
+    assert _paths(second) == ["top.pdf"] and not {"folders", "collections"} & second.keys()
+
+
+def test_a_mistyped_folder_path_is_answered_with_the_nearest_folders(client, submit):
+    client.create_folder("Clients")
+    client.create_folder("Acme", parent_folder_id="Clients")
+    mine = submit("mine.pdf")
+    for name, more in (("list_documents", {}), ("get_folder_structure", {}),
+                       ("search_documents", {"questions": ["apple"]})):
+        for typed in ("Clinets/Acme", "clients/acme"):
+            missed = _run(client, name, path=typed, **more)
+            assert missed["errorCode"] == "NOT_FOUND"
+            assert missed["similar_folders"] == ["Clients/Acme"]
+            assert 'Did you mean "Clients/Acme"?' in missed["error"]
+            assert 'path="Clients/Acme"' in missed["next_steps"]["auto_retry"]
+    assert "similar_folders" not in _run(client, "list_documents", path="Marketing")
+    # A chat held to some documents is not told what other folders there are.
+    held = call_tool(client, "list_documents", {"path": "Clinets/Acme"}, doc_ids=[mine])[0]
+    assert "NOT_FOUND" in held and "Clients/Acme" not in held
+
+
+def test_a_document_without_a_description_is_listed_with_its_beginning(client, submit,
+                                                                       monkeypatch):
+    submit("described.pdf")
+    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (TREE, None))
+    submit("plain.pdf")
+    plain, described = _run(client, "list_documents")["documents"]
+    assert plain["preview"].startswith("Line 0: the harvest costs of apples. Line 1")
+    assert len(plain["preview"]) == 300 and "description" not in plain
+    assert described["description"] and "preview" not in described
+
+
+def test_a_chat_held_to_some_documents_sees_only_those(client, submit):
+    client.create_folder("Research")
+    mine = submit("mine.pdf", folder_id="Research")
+    submit("other.pdf")
+
+    def scoped(name, **arguments):
+        return json.loads(call_tool(client, name, arguments, doc_ids=[mine])[0])
+    assert _paths(scoped("list_documents")) == ["Research/mine.pdf"]
+    found = scoped("search_documents", questions=["apple"])["results"][0]
+    assert _paths(found) == ["Research/mine.pdf"]
+    for name, more in (("read_pages", {"pages": "1"}), ("search_pages", {"questions": ["a"]}),
+                       ("zoom_in", {"page_number": 1, "bbox": [0, 0, 1, 0.5]})):
+        assert scoped(name, path="other.pdf", **more)["errorCode"] == "NOT_FOUND"
+    assert "specified document: Research/mine.pdf" in client.document_context(mine)
+
+
+def test_search_documents(client, submit):
+    client.create_folder("Research")
+    submit("apples.pdf", [TEXT, CHART], folder_id="Research", metadata={"year": 2026})
+    submit("pears.pdf", [CHART, CHART])
+    found = _run(client, "search_documents", questions=["the cost of it", "pear", "zebra"])
+    costs, pears, zebra = found["results"]
+    assert costs["documents"] == [{"name": "apples.pdf", "path": "Research/apples.pdf",
+                                   "page_count": 2, "matching_pages": [1],
+                                   "created_at": _run(client, "get_document", path=
+                                                      "Research/apples.pdf")["created_at"],
+                                   "description": "A test document.",
+                                   "metadata": {"year": 2026}}]
+    assert _paths(pears) == ["pears.pdf", "Research/apples.pdf"]
+    assert zebra == {"question": "zebra", "documents": []}
+    narrowed = _run(client, "search_documents", questions=["pear"], path="Research", top_k=1)
+    assert _paths(narrowed["results"][0]) == ["Research/apples.pdf"]
+    for arguments, code in (({"questions": ["pear"], "path": "Nowhere"}, "NOT_FOUND"),
+                            ({"questions": [" "]}, "INVALID_INPUT"),
+                            ({"questions": list("abcdefghijklmnopqrstuvwxyz")}, "INVALID_INPUT"),
+                            ({}, "INVALID_INPUT")):
+        assert _run(client, "search_documents", **arguments)["errorCode"] == code
+
+
+def test_search_documents_by_their_names(client, submit):
+    submit("Tencent_2024 report.pdf")
+    submit("notes.pdf")
+    found = _run(client, "search_documents", questions=["Tencent 2024", "costs at Tencent"])
+    named, both = found["results"]
+    assert _paths(named) == ["Tencent_2024 report.pdf"]
+    assert named["documents"][0]["matching_pages"] == []
+    assert _paths(both) == ["Tencent_2024 report.pdf", "notes.pdf"]
+
+
+def test_search_documents_leaves_out_those_that_match_far_less(client, submit):
+    submit("orchard.pdf", ["Frost damage to the orchard cut the cider yield by half.", CHART])
+    submit("visitors.pdf", ["Visitors may walk in the orchard on Sunday.", CHART])
+    for name in ("x.pdf", "y.pdf"):
+        submit(name)
+    question = {"questions": ["frost damage cider yield orchard"]}
+    found = _run(client, "search_documents", **question)
+    assert _paths(found["results"][0]) == ["orchard.pdf"]
+    assert any("top_k" in option for option in found["next_steps"]["options"])
+    every = _run(client, "search_documents", top_k=5, **question)
+    assert _paths(every["results"][0]) == ["orchard.pdf", "visitors.pdf"]
+
+
+def test_a_small_collection_is_scored_as_the_rest_of_the_library(client, submit):
+    # How rare a word is, which its score is by, is counted over the whole library:
+    # in a small collection no word is rare.
+    submit("report.pdf", ["The lease of the warehouse is short.", *[TEXT] * 7])
+    contracts = client.create_collection("Contracts")["collection"]["id"]
+    submit("acme.pdf", ["The lease of the warehouse in Reno with Acme ends in May.",
+                        "Signed by both."], collection_id=contracts)
+    found, = _run(client, "search_documents", questions=[
+        "When does the lease of the warehouse in Reno with Acme end?"])["results"]
+    assert _paths(found)[0] == ("Contracts", "acme.pdf")
+
+
+def test_search_documents_by_their_descriptions(client, submit, monkeypatch):
+    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (
+        json.loads(json.dumps(TREE)), "A handbook of photosynthesis."))
+    submit("scan.pdf")
+    found, = _run(client, "search_documents", questions=["photosynthesis"])["results"]
+    document, = found["documents"]
+    assert (document["name"], document["matching_pages"]) == ("scan.pdf", [])
+
+
+def test_a_pdfs_own_title_does_not_name_it(client, tmp_path):
+    writer = PdfWriter()
+    writer.append(BytesIO(build_pdf([TEXT, CHART])))
+    writer.add_metadata({"/Title": "Zebra"})
+    writer.write(tmp_path / "report.pdf")
+    client.submit_document(str(tmp_path / "report.pdf"))
+    found = _run(client, "search_documents", questions=["zebra"])
+    assert found["results"][0]["documents"] == []
+
+
+def test_search_pages(client, submit):
+    submit(pages=[TEXT, CHART, TEXT])
+    found = _run(client, "search_pages", path="report.pdf", questions=["pear", "zebra"])
+    pears, zebra = found["results"]
+    page, = pears["pages"]
+    assert CHART in page.pop("passage") and page == {"page": 2, "read": "image"}
+    assert zebra == {"question": "zebra", "pages": []}
+    ranged = _run(client, "search_pages", path="report.pdf", questions=["cost"], start_page=2)
+    assert [page["page"] for page in ranged["results"][0]["pages"]] == [3]
+    assert _run(client, "search_pages", path="report.pdf", questions=["cost"],
+                start_page=3, end_page=2)["errorCode"] == "INVALID_INPUT"
+
+
+def test_a_name_in_capitals_is_no_common_word(client, submit):
+    submit("WHO.pdf", [CHART, "Guidelines of the WHO"])
+    submit("other.pdf", [CHART, TEXT])
+    questions = ["WHO", "World Health Organization (WHO)", "who is it"]
+    found = _run(client, "search_pages", path="WHO.pdf", questions=questions)
+    assert [[page["page"] for page in result["pages"]] for result in found["results"]] == [
+        [2], [2], []]
+    found = _run(client, "search_documents", questions=questions)
+    assert [_paths(result) for result in found["results"]] == [["WHO.pdf"], ["WHO.pdf"], []]
+
+
+def test_a_full_list_still_says_weaker_matches_are_left_out(client, submit):
+    for number in range(10):
+        submit(f"{number}.pdf", ["The force majeure clause of this contract.", CHART])
+
+    def says_so():
+        answer = _run(client, "search_documents", questions=["force majeure clause"])
+        found, = answer["results"]
+        assert len(found["documents"] + found["more_documents"]) == 10
+        return "match far less are left out" in str(answer["next_steps"])
+    assert not says_so()
+    submit("weak.pdf", ["A clause about parking.", CHART])
+    assert says_so()
+
+
+def test_a_list_that_is_cut_says_how_many_are_left_out(client, submit):
+    submit("long.pdf", [CHART] * 12)
+    for number in range(12):
+        submit(f"{number}.pdf", metadata={"company": f"Company {number}"})
+
+    def search(name, **arguments):
+        answer = _run(client, name, **arguments)
+        result, = answer["results"]
+        assert ("`not_listed_count` counts" in str(answer["next_steps"])) is (
+            "not_listed_count" in result)
+        return result
+    documents = search("search_documents", questions=["apples"])
+    assert len(documents["documents"] + documents["more_documents"]) == 10
+    assert documents["not_listed_count"] == 2
+    assert search("search_documents", questions=["apples"], top_k=3)["not_listed_count"] == 9
+    assert "not_listed_count" not in search("search_documents", questions=["apples"], top_k=12)
+    pages = search("search_pages", path="long.pdf", questions=["pears"])
+    assert len(pages["pages"] + pages["more_pages"]) == 10 and pages["not_listed_count"] == 2
+    assert "not_listed_count" not in search("search_pages", path="long.pdf", questions=["pears"],
+                                      start_page=3)
+
+    schema = _run(client, "get_metadata_schema")
+    assert "not_listed_count" not in schema["fields"]["company"]
+    for number in range(12, 23):
+        submit(f"{number}.pdf", metadata={"company": f"Company {number}"})
+    schema = _run(client, "get_metadata_schema")
+    assert len(schema["fields"]["company"]["values"]) == 20
+    assert schema["fields"]["company"]["not_listed_count"] == 3
+    assert "`not_listed_count` counts" in str(schema["next_steps"])
+
+
+@pytest.mark.parametrize("questions, pages, named", [
+    (["zebra"], {}, True), (["cost", "zebra"], {}, True), (["cost"], {}, False),
+    (["zebra"], {"start_page": 3}, False)])
+def test_a_search_that_finds_nothing_names_the_pages_that_are_pictures(
+        client, submit, questions, pages, named):
+    submit(pages=[TEXT, CHART, TEXT])
+    found = _run(client, "search_pages", path="report.pdf", questions=questions, **pages)
+    assert ("(a scan, a chart): 2." in str(found["next_steps"]["options"])) is named
+    found = _run(client, "search_documents", questions=questions)
+    assert ("search_pages() in a likely document names" in str(
+        found["next_steps"]["options"])) is ("zebra" in questions)
+
+
+@pytest.mark.parametrize("question, pages", [
+    ("去年的净利润是多少", [1, 2]), ("売上", [3]), ("Profit", [2]), ("汇率", [])])
+def test_search_finds_words_of_languages_without_spaces(question, pages):
+    texts = ["公司去年的净利润为三亿元", "本页没有数字，但提到了 profits 和利润",
+             "当期の売上高は増加した"]
+    hits, = search([question], [("d", n, text) for n, text in enumerate(texts, 1)])
+    assert [page for _, page, _ in hits] == pages
+    found = {page: texts[page - 1] for page in pages}
+    assert passages(question, found) == found
+
+
+@pytest.mark.parametrize("question", ["significant offices", "signiﬁcant oﬃces"])
+def test_search_reads_a_ligature_as_its_letters(question):
+    text = "A signiﬁcant lease of oﬃces, 3×10⁸ dollars"
+    hits, = search([question], [("d", 1, text), ("d", 2, "A lease")])
+    assert [page for _, page, _ in hits] == [1]
+    # Only ligatures are: 10⁸ is not to be read as 108.
+    assert passages(question, {1: text}) == {1: "A significant lease of offices, 3×10⁸ dollars"}
+
+
+def test_a_page_found_by_another_form_of_a_word_has_its_beginning_as_passage():
+    text = "本季度数据中心营收同比增长\n" + "其他内容" * 100
+    assert passages("營收", {7: text})[7].startswith("本季度数据中心营收同比增长 其他")
+    assert len(passages("營收", {7: text})[7]) == 200
+
+
+@pytest.mark.parametrize("question, best", [("A股", 1), ("5月", 1), ("ﾃﾞｰﾀ", 3)])
+def test_search_keeps_a_word_of_two_scripts_together(question, best):
+    texts = ["公司A股市场于5月上涨", "A 5% rise: 股东大会 股份 股权 本月 上月 每月",
+             "ﾃﾞｰﾀｾﾝﾀｰ料金"]
+    hits, = search([question], [("d", n, text) for n, text in enumerate(texts, 1)])
+    assert hits[0][1] == best
+
+
+def test_search_works_on_an_sqlite_before_3_27(monkeypatch):
+    class Old(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if "remove_diacritics 2" in sql:  # as SQLite 3.26 answers
+                raise sqlite3.OperationalError("error in tokenizer constructor")
+            return super().execute(sql, *args)
+    connect = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 26, 0))
+    monkeypatch.setattr(sqlite3, "connect", lambda path: connect(path, factory=Old))
+    hits, = search(["cafe"], [("d", 1, "The café opens"), ("d", 2, "A lease")])
+    assert [page for _, page, _ in hits] == [1]
+
+
+@pytest.mark.parametrize("name, question, page", [
+    ("ja_report.pdf", "リスク要因", 3), ("zh_body_en_headings.pdf", "风险 Outlook", 4)])
+def test_documents_in_languages_without_spaces_are_searched(client, name, question, page):
+    client.submit_document(str(Path(__file__).parent / "data" / "flash" / name))
+    found = _run(client, "search_pages", path=name, questions=[question])
+    assert found["results"][0]["pages"][0]["page"] == page
+    found = _run(client, "search_documents", questions=[question])
+    assert _paths(found["results"][0]) == [name]
+
+
+def test_a_document_is_named_by_its_file_name_when_no_other_has_it(client, submit):
+    client.create_folder("Research")
+    submit("mine.pdf", folder_id="Research")
+    for name, more in (("get_document", {}), ("get_outline", {}), ("read_pages", {"pages": "1"}),
+                       ("search_pages", {"questions": ["apples"]}),
+                       ("zoom_in", {"page_number": 1, "bbox": [0, 0, 1, 0.5]})):
+        assert _run(client, name, path="mine.pdf", **more)["path"] == "Research/mine.pdf", name
+    assert "Did you mean" in _run(client, "get_document", path="Papers/mine.pdf")["error"]
+    # Deleting takes the full path: the name alone may be of another, deleted before.
+    left, = _run(client, "remove_document", paths=["mine.pdf"])["results"]
+    assert left["status"] == "not_found"
+    gone, = _run(client, "remove_document", paths=["Research/mine.pdf"])["results"]
+    assert gone["status"] == "deleted"
+
+
+def test_get_document_and_its_outline(client, submit):
+    submit()
+    assert _run(client, "get_document", path="report.pdf")["outline_status"] == "ready"
+    outline = _run(client, "get_outline", path="report.pdf")["structure"]
+    assert "Fruit" in outline and "Pears" in outline
+
+
+# ── pictures ──
+
+def test_page_image(client, submit):
+    doc_id = submit()
+    whole, part = client.page_image(doc_id, 1), client.page_image(
+        doc_id, 1, box=(0, 0, 1, 0.25))
+    assert whole[:2] == part[:2] == b"\xff\xd8" and whole != part
+    for page, box in ((0, None), (3, None), ("1", None), (1, (0.5, 0, 0.1, 1)),
+                      (1, (0, 0, 1))):
+        with pytest.raises(PageIndexAPIError, match="Failed to get page image"):
+            client.page_image(doc_id, page, box=box)
+    with pytest.raises(PageIndexAPIError, match="not found"):
+        client.page_image("pi-none", 1)
+
+
+def test_a_picture_page_is_shown_as_drawn_when_its_document_was_added(
+        client, submit, tmp_path):
+    doc_id = submit()
+    for pdf in (tmp_path / "store").rglob("*.pdf"):
+        pdf.unlink()
+    assert client._api.draw(doc_id, 2)[0][:2] == b"\xff\xd8"
+
+
+@pytest.mark.parametrize("read", [
+    lambda pdf: draw(pdf, 1, 100),
+    lambda pdf: page_index_flash(pdf, summary=False, optimize=False)], ids=["draw", "index"])
+def test_a_process_forked_while_a_pdf_is_read_reads_pdfs(sample_pdf, read):
+    read(sample_pdf)  # macOS ends a child that is the first to load what PDFium uses
+    held, done = threading.Event(), threading.Event()
+
+    def reading():
+        with PDFIUM_LOCK:
+            held.set()
+            done.wait()
+    thread = threading.Thread(target=reading)
+    thread.start()
+    held.wait()
+    try:
+        assert exit_code_in_forked_child(lambda: read(sample_pdf)) == 0
+    finally:
+        done.set()
+        thread.join()
+
+
+def test_reading_text_attaches_picture_pages(client, submit, monkeypatch):
+    submit(pages=[TEXT] + [CHART] * 6)
+    result, pictures = _pictures(client, "read_pages", mode="text", path="report.pdf", pages="1-7")
+    assert result["picture_pages"] == "2-7"
+    assert result["attached_picture_pages"] == "2-6"
+    assert [block["text"] for block in pictures[::2]] == [
+        f"Page {page} of report.pdf:" for page in range(2, 7)]
+    assert {block["type"] for block in pictures[1::2]} == {"image"}
+    assert [item["page"] for item in result["content"] if "note" in item] == [7]
+    assert "See pages 7 with read_pages(" in result["next_steps"]["options"][0]
+
+    # the text does not depend on the pictures
+    def fail(*args):
+        raise RuntimeError("no picture")
+    monkeypatch.setattr(agent_tools, "_draw", fail)
+    result, pictures = _pictures(client, "read_pages", mode="text", path="report.pdf", pages="1-2")
+    assert not pictures
+    assert result["picture_pages"] == "2" and "attached_picture_pages" not in result
+    assert "could not be attached" in result["next_steps"]["options"][0]
+
+
+@pytest.mark.parametrize("turned, bottom", [(0, 0), (90, 0), (0, -792)])
+def test_a_chart_at_the_top_is_seen_however_the_page_lies(client, tmp_path, turned, bottom):
+    import pypdfium2 as pdfium
+    lines = b" ".join(b"BT /F1 10 Tf 40 %d Td (Line %d: the harvest costs of apples.) Tj ET"
+                      % (600 - 14 * line, line) for line in range(20))
+    pdf = pdfium.PdfDocument(build_pdf([
+        b"1 0 0 1 0 %d cm %s 50 650 m 550 750 l S" % (bottom, lines), TEXT]))
+    pdf[0].set_mediabox(0, bottom, 612, bottom + 792)
+    pdf[0].set_rotation(turned)
+    pdf.save(str(tmp_path / "chart.pdf"))
+    client.submit_document(str(tmp_path / "chart.pdf"))
+    result, _ = _pictures(client, "read_pages", mode="text", path="chart.pdf", pages="1")
+    assert result.get("picture_pages") == "1"
+
+
+def test_every_agent_tool_has_a_strict_schema(client):
+    """What openai-agents' function_tool() makes of a function, and OpenAI's strict mode takes."""
+    agents = pytest.importorskip("agents")
+    for tool in client.agent_tools():
+        agents.function_tool(tool)
+    cloud = agent_tools._make_tool_function(
+        "view_pages", "", agent_tools.TOOL_CONTRACT["view_pages"]["schema"], None)
+    assert '"x0"' in json.dumps(agents.function_tool(cloud).params_json_schema)
+
+
+def test_reading_pictures(client, submit):
+    submit()
+    result, pictures = _pictures(client, "read_pages", path="report.pdf", pages="1-2")
+    assert result["returned_pages"] == "1-2"
+    assert "apples" in result["content"][0]["text"]
+    assert [block["type"] for block in pictures] == ["text", "image"] * 2
+
+    # A plain function returns one JSON string.
+    read_pages, = (tool for tool in client.agent_tools() if tool.__name__ == "read_pages")
+    whole = json.loads(read_pages(path="report.pdf", pages="1-2"))
+    stubs = whole.pop("attachments")
+    assert whole == result
+    assert "Page 2 of report.pdf:\n[image/jpeg content omitted: ~" in stubs
+    assert "attachments" not in json.loads(read_pages(
+        path="report.pdf", pages="1", mode="text"))
+    assert "mode is" in _run(client, "read_pages", path="report.pdf", pages="1",
+                             mode="picture")["error"]
+
+
+def test_a_picture_that_cannot_be_drawn_leaves_the_text(client, submit, monkeypatch):
+    submit()
+    text = _run(client, "read_pages", mode="text", path="report.pdf", pages="1")
+
+    def draw(*args):
+        raise OSError("damaged")
+    monkeypatch.setattr(client._api, "draw", draw)
+    result, pictures = _pictures(client, "read_pages", path="report.pdf", pages="1")
+    assert result["content"] == text["content"] and not pictures
+    assert "could not be drawn" in result["next_steps"]["options"][0]
+    assert "damaged" in _run(client, "zoom_in", path="report.pdf",
+                             page_number=1, bbox=[0, 0, 1, 0.3])["error"]
+
+
+def test_reading_pictures_shows_five_and_names_the_rest(client, submit):
+    submit(pages=[TEXT] * 8)
+    result, pictures = _pictures(client, "read_pages", path="report.pdf", pages="2-9")
+    assert result["returned_pages"] == "2-6"
+    assert [item["page"] for item in result["content"]] == [2, 3, 4, 5, 6]
+    assert [block["text"] for block in pictures[::2]] == [
+        f"Page {page} of report.pdf:" for page in range(2, 7)]
+    assert "For remaining pages, request: 7-8" in result["next_steps"]["options"]
+
+
+def test_zoom_in(client, submit):
+    from PIL import Image
+    submit()
+
+    def zoom(*bbox):
+        result, (label, picture) = _pictures(
+            client, "zoom_in", path="report.pdf", page_number=1, bbox=list(bbox))
+        assert (result["path"], result["page_number"], result["bbox"]) == (
+            "report.pdf", 1, list(bbox))
+        return label["text"], Image.open(BytesIO(base64.b64decode(picture["data"])))
+    label, band = zoom(0, 0.25, 1, 0.5)
+    assert label == "Page 1 of report.pdf, [0, 0.25, 1, 0.5]:"
+    assert max(band.size) == 1568  # a page of 8.5 by 11 inches
+    _, corner = zoom(0, 0, 0.1, 0.1)
+    assert corner.size == pytest.approx((510, 660), abs=1)  # 600 dpi
+
+
+@pytest.mark.parametrize("page_number, bbox, error", [
+    (9, [0, 0, 1, 1], "out of range"),
+    ("1-2", [0, 0, 1, 1], "one page"),
+    (1, [0.5, 0, 0.1, 1], "bbox is"),
+    (1, [0, 0, 1], "bbox is"),
+    (1, "top", "bbox is"),
+    (1, {"x0": 0, "y0": 0, "x1": 1, "y1": 1}, "bbox is"),
+])
+def test_zoom_in_refuses(client, submit, page_number, bbox, error):
+    submit()
+    assert error in _run(client, "zoom_in", path="report.pdf",
+                         page_number=page_number, bbox=bbox)["error"]
+
+
+# ── Page Search ──
+
+@pytest.fixture
+def judge(monkeypatch, client):
+    """The library with Page Search, by an API that finds a page or document 0.9
+    likely when it was sent the question, 0.1 when not. ``sent``: each request's body."""
+    import requests
+    judge = SimpleNamespace(sent=[], status=200, fails=())
+
+    def post(self, url, headers, data, timeout):
+        assert headers["api_key"] == "search-key"
+        kind = url.removeprefix("https://api.example/").removesuffix("-search/")
+        body = json.loads(data)
+        judge.sent.append(body)
+        key = {"page": "page", "document": "id"}[kind]
+        items = [item for item in body[f"{kind}s"] if item[key] not in judge.fails]
+        answer = {
+            f"{kind}s": [{key: item[key], "scores": [
+                0.9 if question in item["text"] else 0.1 for question in body["questions"]]}
+                for item in items],
+            f"failed_{kind}s": list(judge.fails)}
+        return SimpleNamespace(status_code=judge.status, json=lambda: answer,
+                               text="Insufficient credits")
+    monkeypatch.setattr(requests.Session, "post", post)
+    client._api = PageIndexClient("search-key", storage=client.storage_path,
+                                  base_url="https://api.example/")._api
+    return judge
+
+
+def test_page_search_in_a_document(client, submit, judge):
+    submit(pages=[TEXT, CHART, TEXT])
+    here = {"path": "report.pdf"}
+    found = _run(client, "search_pages", questions=["pears", "zebra"], **here)
+    pears, zebra = found["results"]
+    assert pears["pages"] == [{"page": 2, "relevance": 0.9, "read": "image"}]
+    assert [page["page"] for page in pears["more_pages"]] == [1, 3]
+    assert zebra["pages"] == [] and len(zebra["more_pages"]) == 3
+    texts, chart = judge.sent[0]["pages"][::2], judge.sent[0]["pages"][1]
+    assert all("harvest costs" in page["text"] and "image" not in page for page in texts)
+    assert base64.b64decode(chart["image"]).startswith(b"\xff\xd8")  # a JPEG
+
+    ranged = _run(client, "search_pages", questions=["pears"], start_page=2, end_page=3,
+                  top_k=1, **here)
+    assert [page["page"] for page in judge.sent[-1]["pages"]] == [2, 3]  # it pays for these
+    assert ranged["results"] == [{"question": "pears", "pages": pears["pages"]}]
+    judge.fails = (3,)
+    partly = _run(client, "search_pages", questions=["pears"], **here)
+    assert partly["failed_pages"] == [3] and partly["results"][0]["pages"] == pears["pages"]
+
+
+def test_page_search_across_documents(client, submit, judge):
+    papers = client.create_collection("Papers")["collection"]["id"]
+    apples = submit("apples.pdf", metadata={"year": 2026}, collection_id=papers)
+    submit("pears.pdf", [CHART, TEXT])
+    found = _run(client, "search_documents", questions=["Line 3"], collection="Papers")
+    assert found["results"][0]["documents"] == [{
+        "name": "apples.pdf", "collection": "Papers", "path": "apples.pdf", "page_count": 2,
+        "metadata": {"year": 2026}, "relevance": 0.9}]
+    sent, = judge.sent[0]["documents"]
+    assert (sent["id"], sent["name"], sent["metadata"]) == (apples, "apples.pdf", {"year": 2026})
+    assert "Line 3" in sent["text"] and CHART in sent["text"] and "image" not in sent
+    none = _run(client, "search_documents", questions=["zebra"])["results"][0]
+    assert none["documents"] == [] and len(none["more_documents"]) == 2
+    assert {"image" in document for document in judge.sent[-1]["documents"]} == {True, False}
+
+
+def test_a_page_search_too_big_for_a_request_goes_in_several(
+        client, submit, judge, monkeypatch):
+    submit(pages=[TEXT, CHART, TEXT])
+    monkeypatch.setattr("pageindex.local_page_search._MAX_BYTES", 5000)
+    found = _run(client, "search_pages", path="report.pdf", questions=["harvest"])
+    assert [[page["page"] for page in body["pages"]] for body in judge.sent] == [[1], [2], [3]]
+    assert [page["page"] for page in found["results"][0]["pages"]] == [1, 3]
+
+
+def test_a_search_of_too_many_documents_can_be_narrowed_to_the_root(
+        client, submit, judge, monkeypatch):
+    """The documents at the root are in no folder and no collection to name."""
+    monkeypatch.setattr("pageindex.local_page_search.MAX_DOCUMENTS", 1)
+    papers = client.create_collection("Papers")["collection"]["id"]
+    submit("apples.pdf", collection_id=papers)
+    submit("pears.pdf")
+    refused = _run(client, "search_documents", questions=["Line 3"])
+    assert refused["errorCode"] == "INVALID_INPUT" and not judge.sent
+    assert "`recursive=false`" in refused["next_steps"]["options"][0]
+    found = _run(client, "search_documents", questions=["Line 3"], recursive=False)
+    assert [doc["name"] for doc in found["results"][0]["documents"]] == ["pears.pdf"]
+
+
+def test_a_refused_page_search_says_why_and_what_else_there_is(client, submit, judge):
+    submit()
+    judge.status = 402
+    for name, more in (("search_pages", {"path": "report.pdf"}), ("search_documents", {})):
+        answer = _run(client, name, questions=["pears"], **more)
+        assert "Insufficient credits" in answer["error"]
+        assert 'no key or credits: set search="keyword".' in answer["next_steps"]["options"][1]
+
+
+def test_a_wrong_key_in_the_environment_stops_only_a_search(
+        client, submit, judge, monkeypatch):
+    submit()
+    monkeypatch.setenv("PAGEINDEX_API_KEY", "your key here")
+    client = PageIndexClient(storage=client.storage_path)
+    assert client.list_documents()["total"] == 1
+    error = _run(client, "search_documents", questions=["pears"])["error"]
+    assert "PAGEINDEX_API_KEY is not a PageIndex API key" in error
+    assert "your key here" not in error and not judge.sent
+
+
+def test_pages_that_cannot_be_read_are_not_said_to_be_searched(
+        client, submit, judge, monkeypatch):
+    submit()
+    monkeypatch.setattr(type(client._api._store), "get_pages", lambda self, doc_id: None)
+    found = _run(client, "search_pages", path="report.pdf", questions=["pears"])
+    assert "unreadable" in found["error"] and not judge.sent
+
+
+@pytest.mark.parametrize("relevance, top_k, expected", [
+    ([0.1, 0.6, 0.24, 0.3], None, ([1, 3], [2, 0])),
+    ([0.1, 0.31, 0.24, 0.0], None, ([1, 2], [0])),  # few, and none clearly likely
+    ([0.26, 0.31, 0.24, 0.3], None, ([1, 3, 0], [2])),  # as shown: 0.26 is 0.3
+    ([0.1, 0.0, 0.24], 2, ([2, 0], [])),
+    ([], None, ([], []))])
+def test_what_page_search_lists(relevance, top_k, expected):
+    assert listed(dict(enumerate(relevance)), top_k) == expected
+
+
+def test_a_search_is_described_as_it_is_done(client, judge, tmp_path):
+    def described(client):
+        return {name: description + json.dumps(schema)
+                for name, description, schema, _ in _tool_specs(client)}
+    by_page_search = described(client)
+    by_keyword_search = described(PageIndexClient(storage_path=str(tmp_path / "other")))
+    for name in ("search_pages", "search_documents"):
+        assert "relevance" in by_page_search[name] and "not meaning" in by_keyword_search[name]
+    assert "which is priced" in by_page_search["list_documents"]

@@ -50,6 +50,7 @@ class PageSearchClient:
         wait: bool = True,
         timeout: float = 1800.0,
         collection: Optional[str] = None,
+        path: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Upload a PDF to search. Its pages are stored and no outline is
@@ -66,6 +67,10 @@ class PageSearchClient:
                 raises PageIndexAPIError (HTTP 400).
             metadata (dict, optional): Your own tags for the document, as
                 ``PageIndexClient.submit_document()`` takes them.
+            path (str, optional): With ``collection_id``, where it goes in
+                the collection, ``"2024/Q3/report.pdf"``, as
+                ``PageIndexClient.submit_document()`` takes it. Without it,
+                at its file name.
             wait (bool): Return once its pages can be searched (default), up
                 to ``timeout`` seconds; raises PageIndexAPIError if its
                 processing failed or is not done in time. False returns at
@@ -84,7 +89,8 @@ class PageSearchClient:
             "upload", "collection_id", collection_id, collection=collection)
         return self.documents._upload(
             os.fspath(file_path), wait, timeout, metadata=metadata,
-            collection_id=collection_id, folder_id=folder_id, index=False)
+            collection_id=collection_id, folder_id=folder_id, index=False,
+            **({} if path is None else {"path": path}))
 
     def search(
         self,
@@ -106,6 +112,7 @@ class PageSearchClient:
         folder: Optional[str] = None,
         start_page: Optional[int] = None,
         end_page: Optional[int] = None,
+        path: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Ask up to 10 questions. For each, the pages that help answer it,
@@ -129,6 +136,9 @@ class PageSearchClient:
                 these documents.
             collection_id (str, optional): Search among a collection's
                 documents.
+            path (str, optional): With ``collection_id``, search only among
+                the documents in this folder of the collection and in those
+                below it, ``"2024/Q3"``, or the one document at this path.
             folder_id (str, optional): Search among a folder's documents;
                 "root" is the library root.
             recursive (bool): With ``folder_id``, the documents of its
@@ -198,7 +208,7 @@ class PageSearchClient:
         api = self.documents._api
         questions = [questions] if isinstance(questions, str) else list(questions)
         across = recursive or any(value is not None for value in (
-            collection_id, folder_id, filter, max_documents, document_top_k))
+            collection_id, folder_id, filter, max_documents, document_top_k, path))
 
         def listed(item: dict) -> dict:
             return {key: item[key] for key in ("pages", "more_pages") if key in item}
@@ -242,7 +252,7 @@ class PageSearchClient:
         judged = api.search_documents(
             questions, document_ids=doc_id, collection_id=collection_id,
             folder_id=folder_id, recursive=recursive, metadata_filter=filter,
-            top_k=document_top_k)
+            top_k=document_top_k, path=path)
         chosen = [item["documents"][:most] for item in judged["results"]]
         asked: dict[str, list[int]] = {}
         for k, found in enumerate(chosen):
@@ -311,6 +321,7 @@ class PageSearchClient:
         document_ids: Optional[list[str]] = None,
         collection: Optional[str] = None,
         folder: Optional[str] = None,
+        path: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Ask up to 10 questions of your documents. For each, the documents
@@ -323,6 +334,9 @@ class PageSearchClient:
                 one ID, or a list. Without it, every document of yours in
                 scope, up to 1,000; more raises PageIndexAPIError (HTTP 400).
             collection_id (str, optional): Judge a collection's documents.
+            path (str, optional): With ``collection_id``, judge only the
+                documents in this folder of the collection and in those
+                below it, or the one document at this path.
             folder_id (str, optional): Judge a folder's documents; "root" is
                 the library root.
             recursive (bool): With ``folder_id``, the documents of its
@@ -359,4 +373,4 @@ class PageSearchClient:
             [questions] if isinstance(questions, str) else list(questions),
             document_ids=[doc_id] if isinstance(doc_id, str) else doc_id,
             collection_id=collection_id, folder_id=folder_id,
-            recursive=recursive, metadata_filter=filter, top_k=top_k)
+            recursive=recursive, metadata_filter=filter, top_k=top_k, path=path)

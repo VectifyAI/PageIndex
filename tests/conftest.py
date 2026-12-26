@@ -8,6 +8,8 @@ def _llm_key(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     monkeypatch.setenv("PAGEINDEX_CLAUDE_CODE_WORKFLOW", "0")
+    # Empty, not unset, which .env would fill: with a key, a local search is sent out.
+    monkeypatch.setenv("PAGEINDEX_API_KEY", "")
     monkeypatch.delenv("PAGEINDEX_SEARCH_API_KEY", raising=False)
     monkeypatch.delenv("PAGEINDEX_EXTRACT_API_KEY", raising=False)
 
@@ -99,3 +101,10 @@ def sample_pdf(tmp_path):
     path.write_bytes(build_pdf(["Hello page one about apples",
                                 "Second page about bananas"]))
     return str(path)
+
+
+@pytest.fixture
+def without_pagedb(monkeypatch):
+    """The default install: documents kept as JSON, their page text PyPDF2's."""
+    from pageindex import pagedb_store
+    monkeypatch.setattr(pagedb_store, "installed", lambda: False)
