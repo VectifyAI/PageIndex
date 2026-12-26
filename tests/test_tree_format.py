@@ -469,12 +469,25 @@ def test_a_skipped_toc_level_keeps_same_page_headings_in_order_after_merge():
     assert tree[0]["key_items"] == ["Audit", "Exposure", "Limits"]
 
 
+def test_restarting_toc_numbers_keeps_page_ranges_in_the_current_chapter():
+    # The second chapter's 1.1 has no page. Its child must not extend the first 1.1.
+    rows = [("1", "Risk", 1), ("1.1", "Audit", 3), ("1.2", "Limits", 8),
+            ("1", "Risk", 13), ("1.1.1", "Exposure", 21), ("1.2", "Limits", 24),
+            ("2", "Appendix", 29)]
+    items = [{"structure": code, "title": title, "physical_index": page, "appear_start": "yes"}
+             for code, title, page in rows]
+    tree = utils.post_processing(items, 32)
+    assert shape(utils.cover_subtree_ranges(tree)) == [
+        ("Risk", 1, 12), ("Audit", 3, 7), ("Limits", 8, 12),
+        ("Risk", 13, 28), ("Exposure", 21, 23), ("Limits", 24, 28),
+        ("Appendix", 29, 32)]
+
+
 @pytest.mark.parametrize("codes, levels", [
     (["1", "1.1", "1.10", "1.1.2"], [1, 2, 2, 2]),
     (["1", "2", "1.1", "1.1.1"], [1, 1, 1, 2]),
-    (["1", "1.1", "1", "1.1.1"], [1, 2, 1, 2]),
     (["1", None, "1.1"], [1, 1, 1]),
-], ids=["similar-numbers", "new-chapter", "numbering-restarts", "unnumbered"])
+], ids=["similar-numbers", "new-chapter", "unnumbered"])
 def test_toc_does_not_reopen_a_previous_branch(codes, levels):
     items = [{"structure": code, "title": str(page), "physical_index": page}
              for page, code in enumerate(codes, 1)]
