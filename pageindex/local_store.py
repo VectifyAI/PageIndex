@@ -174,7 +174,8 @@ class DocStore:
         doc_dir.mkdir(parents=True)
         shutil.copyfile(pdf, doc_dir / "document.pdf")
         try:
-            pictures = picture_pages(doc_dir / "document.pdf")
+            pictures = picture_pages(
+                doc_dir / "document.pdf", doc_dir / "pictures", PAGE_SIDE)
         except PdfiumError as e:  # a damaged PDF, whose text PyPDF2 has read all the same
             logger.warning("No page pictures for %s: %s", pdf, e)
             pictures = []
@@ -325,6 +326,9 @@ class DocStore:
     def draw(self, doc_id: str, page: int, box=None, max_side: int = PAGE_SIDE,
              dpi: int | None = None) -> tuple[bytes, str]:
         """A page, or its part ``box``, as (image, media type)."""
+        kept = self._docs / doc_id / "pictures" / f"{page}.jpeg"
+        if box is None and dpi is None and kept.is_file():
+            return kept.read_bytes(), "image/jpeg"  # drawn when the document was added
         pdf = self._docs / doc_id / "document.pdf"
         if not pdf.is_file():
             raise PageIndexAPIError(
