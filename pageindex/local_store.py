@@ -123,6 +123,7 @@ def _is_valid_meta(meta, doc_id: str) -> bool:
         and page_num >= 0
         and (meta.get("folderId") is None
              or isinstance(meta.get("folderId"), str))
+        and (meta.get("path") is None or isinstance(meta.get("path"), str))
         and (meta.get("metadata") is None
              or isinstance(meta.get("metadata"), dict))
         and (meta.get("mode") is None or isinstance(meta.get("mode"), str))

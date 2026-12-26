@@ -67,8 +67,8 @@ def _pictures(client, name, **arguments):
 
 
 def _paths(answer):
-    return [document.get("path") or (document["collection"], document["name"])
-            for document in answer["documents"]]
+    return [(document["collection"], document["path"]) if "collection" in document
+            else document["path"] for document in answer["documents"]]
 
 
 # ── which store a storage path has ──
@@ -256,7 +256,7 @@ def test_collections(client, submit):
     for scope in ({"folder_id": "root"}, {"folder_id": "root", "recursive": True}):
         assert inside not in {d["id"] for d in client.list_documents(**scope)["documents"]}
     listed, = client.list_documents(collection_id=filings["id"])["documents"]
-    assert (listed["id"], listed["path"], listed["folderId"]) == (inside, None, None)
+    assert (listed["id"], listed["path"], listed["folderId"]) == (inside, "inside.pdf", None)
     assert client.list_documents()["total"] == 2
     assert client.get_document_id("inside.pdf") == inside
     assert client.get_tree(inside)["result"] and client.page_image(inside, 1)
@@ -288,6 +288,95 @@ def test_collections(client, submit):
     assert [c["id"] for c in client.list_collections()["collections"]] == [papers]
 
 
+def test_a_path_that_ends_in_a_separator_is_a_folder_the_file_goes_in(client, submit):
+    filings = client.create_collection("Filings")["collection"]["id"]
+
+    def placed(name, path):
+        doc_id = submit(name, pages=(name, CHART), collection_id=filings, path=path)
+        assert client.get_document(doc_id)["name"] == name
+        return client.get_document_path(doc_id)
+
+    assert placed("report.pdf", "2025/Q1/") == "2025/Q1/report.pdf"
+    assert placed("other.pdf", " \\2025//Q1\\ ") == "2025/Q1/other.pdf"
+    assert placed("top.pdf", "/") == "top.pdf"
+    # Its path is then as one written out: another file is not put over it.
+    with pytest.raises(PageIndexAPIError, match="already another file") as raised:
+        submit("report.pdf", pages=("another", CHART), collection_id=filings, path="2025/Q1/")
+    assert raised.value.status_code == 409
+
+
+def test_a_document_has_a_path_in_its_collection(client, submit):
+    filings = client.create_collection("Filings")["collection"]["id"]
+    other = client.create_collection("Other")["collection"]["id"]
+
+    def add(text, name="a.pdf", collection_id=filings, **options):
+        return submit(name, pages=(text, CHART), collection_id=collection_id, **options)
+
+    def paths(**scope):
+        listing = client.list_documents(collection_id=filings, **scope)
+        return sorted(document["path"] for document in listing["documents"])
+
+    def refused(status, match, **options):
+        with pytest.raises(PageIndexAPIError, match=match) as raised:
+            add("another file", **options)
+        assert raised.value.status_code == status
+
+    # Its file name unless a path is given, which is kept in one form however written.
+    plain = add("plain", "plain.pdf")
+    q3 = add("q3", path=" \\2024//Q3/ report.pdf")
+    assert client.get_document(q3)["name"] == "report.pdf"
+    assert client.get_document(q3)["folderId"] is None
+    assert client.get_document_path(q3) == "2024/Q3/report.pdf"
+    assert client.get_document_path(plain) == "plain.pdf"
+    assert client.get_tree(q3)["result"] and client.page_image(q3, 1)
+    for path in ("2024/../x.pdf", "./x.pdf", "a\tb.pdf", "../", " ", ""):
+        refused(400, "path", path=path)
+
+    # The same file is the document it is already: at its path, or, without one,
+    # anywhere in the collection. At another path it is another document.
+    assert add("q3", path="2024/Q3/report.pdf") == add("q3", "b.pdf") == q3
+    q4 = add("q3", path="2024/Q4/report.pdf")
+    assert q4 != q3 and client.get_document(q4)["name"] == "report.pdf"
+    assert add("q3", collection_id=other, path="2024/Q3/report.pdf") not in (q3, q4)
+
+    # A path is one file's, and a folder or a document, not both.
+    refused(409, "already another file", path="2024/Q3/report.pdf")
+    refused(409, "is a folder", path="2024/Q3")
+    refused(409, "is a document", path="plain.pdf/inside.pdf")
+    # Without a path a file takes no name a folder has.
+    add("in a folder named as a file", path="bundle.pdf/part.pdf")
+    assert client.get_document_path(add("named as the folder", "bundle.pdf")) == "bundle_1.pdf"
+
+    old = add("old", path="2024-old/report.pdf")
+    assert paths() == ["2024-old/report.pdf", "2024/Q3/report.pdf", "2024/Q4/report.pdf",
+                       "bundle.pdf/part.pdf", "bundle_1.pdf", "plain.pdf"]
+    # A folder's documents and those below it, by whole parts as written, or one document.
+    assert paths(path="2024") == ["2024/Q3/report.pdf", "2024/Q4/report.pdf"]
+    assert paths(path="/2024/Q3/") == paths(path="2024/Q3/report.pdf") == [
+        "2024/Q3/report.pdf"]
+    assert paths(path="2024/q3") == paths(path="202") == []
+    assert paths(path="") == paths()
+    for call in (lambda: client.list_documents(path="2024"),
+                 lambda: add("in no collection", collection_id=None, path="2024/x.pdf")):
+        with pytest.raises(PageIndexAPIError, match="collection_id") as raised:
+            call()
+        assert raised.value.status_code == 400
+
+    # A folder is there while a document is in it: once empty, its path is free.
+    client.delete_document(old)
+    assert client.get_document_path(add("new", path="2024-old")) == "2024-old"
+    assert client.delete_collection(filings)["deleted_documents"] == 6
+    assert client.list_documents()["total"] == 1
+
+
+def test_a_path_in_a_collection_is_local_only(tmp_path):
+    cloud = PageIndexClient(api_key="pi-test")
+    for call in (lambda: cloud.submit_document(str(tmp_path / "a.pdf"), path="2024/a.pdf"),
+                 lambda: cloud.list_documents(collection_id="col-1", path="2024")):
+        with pytest.raises(PageIndexAPIError, match="local-only"):
+            call()
+
+
 def test_a_library_may_begin_with_a_collection(client, tmp_path):
     client.create_collection("Papers")
     again = PageIndexClient(storage_path=str(tmp_path / "store"))
@@ -314,6 +403,39 @@ def test_a_list_of_collections_that_cannot_be_read_is_not_written_over(
     assert listed["id"] == inside
 
 
+def test_a_collections_document_is_found_by_its_path(client, submit):
+    collection, other = (client.create_collection(name)["collection"]["id"]
+                         for name in ("Filings", "Papers"))
+    top, q3, q4 = ids = [
+        submit(f"{number}.pdf", [f"quarter {number}", CHART], collection_id=collection,
+               path=path)
+        for number, path in enumerate(
+            ("report.pdf", "2024/Q3/report.pdf", "2024/Q4/report.pdf"))]
+    alone = submit("alone.pdf", ["alone", CHART], collection_id=collection,
+                   path="2024/alone.pdf")
+
+    def cited(path, **scope):
+        citation, = client.get_citations(f'It rose <cite doc="{path}" page="1"/>.', **scope)
+        return citation["doc_id"]
+    for doc_id, path in zip(ids, ("report.pdf", "2024/Q3/report.pdf", "2024/Q4/report.pdf")):
+        assert client.get_document_id(path) == doc_id
+        assert cited(path) == cited(path, doc_id=ids) == doc_id
+    assert client.get_document_id("alone.pdf") == cited("alone.pdf") == alone
+    for path in ("2023/alone.pdf", "2023/report.pdf"):
+        with pytest.raises(PageIndexAPIError, match="No document") as raised:
+            client.get_document_id(path)
+        assert raised.value.status_code == 404
+
+    client.delete_document(top)
+    with pytest.raises(PageIndexAPIError, match="names 2 documents"):
+        client.get_document_id("report.pdf")
+    again = submit("again.pdf", ["again", CHART], collection_id=other,
+                   path="2024/Q3/report.pdf")
+    with pytest.raises(PageIndexAPIError, match="names 2 documents"):
+        client.get_document_id("2024/Q3/report.pdf")
+    assert cited("2024/Q3/report.pdf", doc_id=[q4, again]) == again
+
+
 def test_a_collection_deleted_meanwhile_takes_no_document(client, submit, monkeypatch):
     papers = client.create_collection("Papers")["collection"]["id"]
 
@@ -331,8 +453,10 @@ def test_a_collection_keeps_a_metadata_key_to_one_type(client, submit):
     assert client.get_metadata_schema(collection_id=papers) == {
         "collection_id": papers, "documents": 0, "schema": None}
     first = submit("1.pdf", collection_id=papers, metadata={"year": 2023, "by": "Li"})
-    submit("2.pdf", collection_id=papers, metadata={"year": 2024.5, "by": "Li"})
-    submit("3.pdf", collection_id=papers, metadata={"by": "Ada", "open": True})
+    submit("2.pdf", ("2", CHART), collection_id=papers,
+           metadata={"year": 2024.5, "by": "Li"})
+    submit("3.pdf", ("3", CHART), collection_id=papers,
+           metadata={"by": "Ada", "open": True})
     schema = client.get_metadata_schema(collection_id=papers)
     assert schema["documents"] == 3 and schema["schema"]["learned"] is True
     assert schema["schema"]["fields"] == {
@@ -341,7 +465,8 @@ def test_a_collection_keeps_a_metadata_key_to_one_type(client, submit):
             {"value": "Li", "documents": 2}, {"value": "Ada", "documents": 1}]},
         "open": {"type": "boolean", "documents": 1}}
     for refused in ({"year": "2023"}, {"year": True}, {"tags": ["a"]}):
-        for call in (lambda: submit("4.pdf", collection_id=papers, metadata=refused),
+        for call in (lambda: submit("4.pdf", ("4", CHART), collection_id=papers,
+                                    metadata=refused),
                      lambda: client.update_document(first, metadata=refused)):
             with pytest.raises(PageIndexAPIError, match="expected") as raised:
                 call()
@@ -529,7 +654,7 @@ def test_the_tools_in_a_collection(client, submit):
         assert "collections" not in nothing and nothing["documents"] == []
     listing = _run(client, "list_documents", collection="年报 2024")
     document, = listing["documents"]
-    assert "folders" not in listing and "path" not in document
+    assert listing["folders"] == [] and document["path"] == "harvest.pdf"
     assert (document["name"], document["collection"]) == ("harvest.pdf", "年报 2024")
     found, = _run(client, "search_documents", questions=["harvest costs"],
                   collection="年报 2024")["results"]
@@ -544,11 +669,14 @@ def test_the_tools_in_a_collection(client, submit):
                       **scope)["results"]
         assert _paths(found) == ([] if "path" in scope else ["outside.pdf"])
 
-    here = {"collection": "年报 2024", "doc_name": "harvest.pdf"}
+    here = {"collection": "年报 2024", "path": "harvest.pdf"}
     details = _run(client, "get_document", **here)
-    assert details["collection"] == "年报 2024" and "path" not in details
-    assert ('read_pages(collection: "年报 2024", doc_name: "harvest.pdf"'
+    assert (details["collection"], details["path"]) == ("年报 2024", "harvest.pdf")
+    assert ('read_pages(collection: "年报 2024", path: "harvest.pdf"'
             in details["next_steps"]["options"][0])
+    # By the `doc_name` the cloud's tools name it by, too.
+    assert _run(client, "get_document", collection="年报 2024",
+                doc_name="harvest.pdf")["path"] == "harvest.pdf"
     assert "Pears" in _run(client, "get_outline", **here)["structure"]
     read = _run(client, "read_pages", mode="text", pages="1", **here)
     assert "apples" in read["content"][0]["text"]
@@ -558,12 +686,12 @@ def test_the_tools_in_a_collection(client, submit):
     result, pictures = _pictures(client, "zoom_in", page_number=1, bbox=[0, 0, 1, 0.5], **here)
     assert result["doc_name"] == "harvest.pdf" and pictures
 
-    # A collection's document has no path, nor a path a collection.
+    # A collection's document has no path outside it, nor a collection one path for two.
     for arguments, code in (({"path": "harvest.pdf"}, "NOT_FOUND"),
-                            ({"collection": "Papers", "doc_name": "harvest.pdf"}, "NOT_FOUND"),
-                            ({"collection": "None", "doc_name": "harvest.pdf"}, "NOT_FOUND"),
+                            ({"collection": "Papers", "path": "harvest.pdf"}, "NOT_FOUND"),
+                            ({"collection": "None", "path": "harvest.pdf"}, "NOT_FOUND"),
                             ({"collection": "Papers"}, "INVALID_INPUT"),
-                            ({**here, "path": "harvest.pdf"}, "INVALID_INPUT")):
+                            ({**here, "doc_name": "other.pdf"}, "INVALID_INPUT")):
         assert _run(client, "get_document", **arguments)["errorCode"] == code, arguments
 
     refused = _run(client, "remove_document", paths=["harvest.pdf"])["results"]
@@ -574,26 +702,100 @@ def test_the_tools_in_a_collection(client, submit):
     assert client.list_documents()["total"] == 2
 
 
+def test_the_tools_in_the_folders_of_a_collection(client, submit):
+    filings = client.create_collection("Filings")["collection"]["id"]
+    client.create_folder("2024")
+    submit("outside.pdf", ("apples outside", CHART), folder_id="2024")
+    for path in ("readme.pdf", "2023/summary.pdf", "2024/Q3/report.pdf",
+                 "2024/Q4/report.pdf"):
+        submit("a.pdf", (f"apples of {path}", CHART), collection_id=filings, path=path)
+
+    def listed(**scope):
+        answer = _run(client, "list_documents", collection="Filings", **scope)
+        return (sorted(document["path"] for document in answer["documents"]),
+                [(folder["path"], folder["document_count"])
+                 for folder in answer.get("folders", [])])
+
+    # A folder's own documents with its sub-folders, or every document below it.
+    assert listed() == (["readme.pdf"], [("2023", 1), ("2024", 2)])
+    assert listed(path="/2024/") == ([], [("2024/Q3", 1), ("2024/Q4", 1)])
+    assert listed(path="2024", recursive=True) == (
+        ["2024/Q3/report.pdf", "2024/Q4/report.pdf"], [])
+    assert listed(recursive=True)[0] == [
+        "2023/summary.pdf", "2024/Q3/report.pdf", "2024/Q4/report.pdf", "readme.pdf"]
+    mistyped = _run(client, "list_documents", collection="Filings", path="2024/q3")
+    assert mistyped["similar_folders"][0] == "2024/Q3"
+    assert _run(client, "list_documents", collection="Filings",
+                path="2025")["errorCode"] == "NOT_FOUND"
+
+    # The tree is of the collection's folders, not the library's.
+    answer = _run(client, "get_folder_structure", collection="Filings")
+    year = {"path": "2024", "document_count": 2, "folders": [
+        {"path": "2024/Q3", "document_count": 1}, {"path": "2024/Q4", "document_count": 1}]}
+    assert (answer["collection"], answer["path"], answer["document_count"]) == (
+        "Filings", "", 4)
+    assert answer["folders"] == [{"path": "2023", "document_count": 1}, year]
+    assert answer["next_steps"]["summary"] == "4 folder(s), 4 document(s)"
+    assert 'list_documents(collection="Filings", path=…)' in answer["next_steps"]["options"][0]
+    below = _run(client, "get_folder_structure", collection="Filings", path="2024")
+    assert {key: below[key] for key in year} == year
+    assert [folder["path"] for folder in _run(client, "get_folder_structure")["folders"]] == [
+        "2024"]
+
+    def found(**scope):
+        result, = _run(client, "search_documents", questions=["apples"],
+                       collection="Filings", **scope)["results"]
+        return sorted(_paths(result) + _paths({"documents": result.get("more_documents", [])}))
+    assert found(path="2024") == [("Filings", "2024/Q3/report.pdf"),
+                                  ("Filings", "2024/Q4/report.pdf")]
+    assert found(recursive=False) == [("Filings", "readme.pdf")]
+
+    # A document by its path in the collection, or by a file name that only it has.
+    here = {"collection": "Filings", "path": "2024/Q3/report.pdf"}
+    read = _run(client, "read_pages", mode="text", pages="1", **here)
+    assert "apples of 2024/Q3/report.pdf" in read["content"][0]["text"]
+    assert _run(client, "get_document", collection="Filings",
+                path="summary.pdf")["path"] == "2023/summary.pdf"
+    several = _run(client, "get_document", collection="Filings", path="report.pdf")
+    assert several["errorCode"] == "NOT_FOUND" and sorted(several["similar_files"]) == [
+        "2024/Q3/report.pdf", "2024/Q4/report.pdf"]
+    # A mistyped path, or a file in another folder than the one given: the nearest ones.
+    for wrong, meant in (("2023/sumary.pdf", "2023/summary.pdf"),
+                         ("2024/readme.pdf", "readme.pdf")):
+        missed = _run(client, "get_document", collection="Filings", path=wrong)
+        assert missed["errorCode"] == "NOT_FOUND"
+        assert missed["similar_files"][0] == meant and meant in missed["error"]
+    assert "similar_files" not in _run(client, "get_document", collection="Filings", path="zzz")
+    assert _run(client, "get_document", path="2024/Q3/report.pdf")["errorCode"] == "NOT_FOUND"
+
+    removed = _run(client, "remove_document", collection="Filings",
+                   paths=["2024/Q4/report.pdf", "2024/outside.pdf"])["results"]
+    assert [row["status"] for row in removed] == ["deleted", "not_found"]
+    assert listed(path="2024")[1] == [("2024/Q3", 1)]
+
+
 def test_a_chat_held_to_a_collection(client, submit):
     submit("outside.pdf")
     papers = client.create_collection("Papers")["collection"]["id"]
     inside = submit("inside.pdf", collection_id=papers)
     assert ('list_documents(collection="Papers")' in client.collection_context(papers))
     tools = {spec[0]: spec[3] for spec in _tool_specs(client, collection="Papers")}
-    assert not {"list_collections", "get_folder_structure"} & set(tools)
+    assert "list_collections" not in tools
 
     def names(tool, **arguments):
         return json.loads(tools[tool](arguments)[0][0]["text"])
     assert [d["name"] for d in names("list_documents")["documents"]] == ["inside.pdf"]
     assert [d["name"] for d in names("search_documents", questions=["apples"])[
         "results"][0]["documents"]] == ["inside.pdf"]
-    assert names("get_document", doc_name="inside.pdf")["status"] == "completed"
-    assert names("get_document", doc_name="outside.pdf")["errorCode"] == "NOT_FOUND"
+    assert names("get_document", path="inside.pdf")["status"] == "completed"
+    assert names("get_document", path="outside.pdf")["errorCode"] == "NOT_FOUND"
+    # Its folder tree is the collection's own.
+    assert names("get_folder_structure")["collection"] == "Papers"
 
     # Held to a document that is in a collection.
     text = client.document_context(inside)
     assert 'inside.pdf (collection "Papers")' in text
-    assert "this document's collection and doc_name" in text
+    assert "this document's collection and path" in text
     tools = {spec[0]: spec[3] for spec in _tool_specs(client, doc_ids=[inside])}
     document, = names("list_documents")["documents"]
     assert document["collection"] == "Papers"
@@ -601,31 +803,41 @@ def test_a_chat_held_to_a_collection(client, submit):
     assert [d["collection"] for d in found["documents"]] == ["Papers"]
 
 
-def test_get_folder_structure(client, submit):
-    assert _run(client, "get_folder_structure")["tree"] == {
-        "name": "root", "file_count": 0, "children_count": 0, "children": []}
+def test_get_folder_structure(client, submit, monkeypatch):
+    def tree(**arguments):
+        answer = _run(client, "get_folder_structure", **arguments)
+        return {key: value for key, value in answer.items()
+                if key not in ("success", "next_steps")}
+    assert tree() == {"path": "", "document_count": 0}
     for name, parent in (("Research", None), ("2024", "Research"), ("Q1", "Research/2024"),
                          ("Legal", None)):
         client.create_folder(name, parent_folder_id=parent)
     submit(folder_id="Research/2024")
-    q1 = {"name": "Q1", "path": "Research/2024/Q1", "file_count": 0, "children_count": 0,
-          "children": []}
-    year = {"name": "2024", "path": "Research/2024", "file_count": 1, "children_count": 1,
-            "children": [q1]}
-    whole = _run(client, "get_folder_structure")
-    assert (whole["total_folders"], whole["depth"], whole["truncated"]) == (4, 3, False)
-    assert whole["tree"]["children"] == [
-        {"name": "Legal", "path": "Legal", "file_count": 0, "children_count": 0,
-         "children": []},
-        {"name": "Research", "path": "Research", "file_count": 1, "children_count": 1,
-         "children": [year]}]
-    assert whole["tree"]["file_count"] == 1
-    assert "directly in them: Research/2024 (1 file)" in whole["next_steps"]["options"][0]
-    assert _run(client, "get_folder_structure", path="Research/2024")["tree"] == year
-    top = _run(client, "get_folder_structure", depth=1, include_counts=False)
-    assert top["truncated"] and top["tree"]["children"] == [
-        {"name": name, "path": name, "children": []} for name in ("Legal", "Research")]
+    year = {"path": "Research/2024", "document_count": 1,
+            "folders": [{"path": "Research/2024/Q1", "document_count": 0}]}
+    assert tree() == {"path": "", "document_count": 1, "folders": [
+        {"path": "Legal", "document_count": 0},
+        {"path": "Research", "document_count": 1, "folders": [year]}]}
+    told = _run(client, "get_folder_structure")["next_steps"]
+    assert told["summary"] == "4 folder(s), 1 document(s)" and len(told["options"]) == 1
+    assert tree(path="Research/2024") == year
     assert _run(client, "get_folder_structure", path="None")["errorCode"] == "NOT_FOUND"
+
+    # As many levels as asked for: a folder counts and tells of what is below them.
+    assert tree(depth=1) == {"path": "", "document_count": 1, "folders": [
+        {"path": "Legal", "document_count": 0},
+        {"path": "Research", "document_count": 1, "truncated": True}]}
+    assert tree(path="Research", depth=1)["folders"] == [
+        {"path": "Research/2024", "document_count": 1, "truncated": True}]
+    assert tree(depth=3) == tree(depth=30) == tree()
+
+    # Past the most folders one answer shows, the folder that has more says so.
+    monkeypatch.setattr("pageindex.agent_tools._MAX_STRUCTURE_FOLDERS", 2)
+    assert tree()["folders"] == [
+        {"path": "Legal", "document_count": 0},
+        {"path": "Research", "document_count": 1, "truncated": True}]
+    assert "get_folder_structure(path=…)" in _run(
+        client, "get_folder_structure")["next_steps"]["options"][-1]
 
 
 def test_the_folder_tree_tells_of_the_documents_in_collections(client, submit):
@@ -639,11 +851,12 @@ def test_the_folder_tree_tells_of_the_documents_in_collections(client, submit):
                           for name in ("Papers", "Filings", "Empty"))
     assert told() == []
     for name, collection in (("a.pdf", papers), ("b.pdf", papers), ("c.pdf", filings)):
-        submit(name, collection_id=collection)
+        submit(name, (name, CHART), collection_id=collection)
     assert told() == ["The library holds 4 document(s): 1 in this tree, and 3 in 2 "
                       "collection(s), which it does not show. See those with "
-                      "list_collections()."]
-    assert told(path="Research") == []
+                      "list_collections(), and a collection's own folders with "
+                      "get_folder_structure(collection=…)."]
+    assert told(path="Research") == told(collection="Papers") == []
 
 
 @pytest.mark.parametrize("damaged", ["", '["Resea', "\udcff"])
@@ -690,8 +903,7 @@ def test_list_documents(client, submit):
     submit("deep.pdf", folder_id="Research/2024")
     top = _run(client, "list_documents")
     assert _paths(top) == ["top.pdf"]
-    assert top["folders"] == [{"name": "Research", "path": "Research",
-                               "children_count": 1, "file_count": 1}]
+    assert top["folders"] == [{"path": "Research", "document_count": 1}]
     inner = _run(client, "list_documents", path="/Research/2024/")
     assert _paths(inner) == ["Research/2024/deep.pdf"] and inner["folders"] == []
     everything = _run(client, "list_documents", recursive=True)
@@ -1207,7 +1419,7 @@ def test_page_search_across_documents(client, submit, judge):
     submit("pears.pdf", [CHART, TEXT])
     found = _run(client, "search_documents", questions=["Line 3"], collection="Papers")
     assert found["results"][0]["documents"] == [{
-        "name": "apples.pdf", "collection": "Papers", "page_count": 2,
+        "name": "apples.pdf", "collection": "Papers", "path": "apples.pdf", "page_count": 2,
         "metadata": {"year": 2026}, "relevance": 0.9}]
     sent, = judge.sent[0]["documents"]
     assert (sent["id"], sent["name"], sent["metadata"]) == (apples, "apples.pdf", {"year": 2026})
