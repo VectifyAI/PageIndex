@@ -233,7 +233,7 @@ Local mode works with text-based PDFs. For scanned files, use [PageIndex Cloud](
 
 **Charts, tables and figures:** a chat model that accepts images can look at the pages themselves, not only their text. For this a copy of each PDF is kept with its index, all on your machine.
 
-**Many documents, or many tables:** install `pip install -U "pageindex[pagedb]"` before you index your first document, and your library is kept in [PageDB](https://pypi.org/project/pagedb/), whose search stays fast however large the library grows and whose page text keeps a table's rows and columns. Without it, a library is a folder of JSON files. Both do the same things, and a library stays in the one it began in.
+**Where they are kept:** in [PageDB](https://pypi.org/project/pagedb/), which is installed with the SDK and whose search stays fast however large your library grows. On a machine it has no package for, such as Windows on ARM, your library is a folder of JSON files, which does the same things. A library stays in the one it began in, so one you already have in JSON files goes on as it is.
 
 <details>
 <summary>Read and manage your documents:</summary>
