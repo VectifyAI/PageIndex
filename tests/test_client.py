@@ -3100,7 +3100,7 @@ def test_search_across_documents(searching):
                           max_documents=2, top_k=5, include_text=True)
 
     assert calls[0]["json"] == {"questions": ["q1", "q2"], "collection_id": "c-1",
-                                "recursive": False, "metadata_filter": {"year": 2025}}
+                                "metadata_filter": {"year": 2025}}
     # each question opens its two most relevant; one both chose is searched once
     opened = {call["path"]: call["json"] for call in calls[1:]}
     assert opened == {
@@ -3122,7 +3122,7 @@ def test_search_across_documents(searching):
     del calls[:]
     found = client.search(["q1", "q2"], doc_id=["a", "b"], document_top_k=1)
     assert calls[0]["json"] == {"questions": ["q1", "q2"], "document_ids": ["a", "b"],
-                                "recursive": False, "top_k": 1}
+                                "top_k": 1}
     # exactly one a question: q1's is the one that cannot be searched
     assert [len(item["documents"]) for item in found["results"]] == [0, 1]
 
@@ -3221,14 +3221,72 @@ def test_search_documents_wiring(searching):
     ) == {"id": "srch_1", "results": []}
     assert (calls[-1]["method"], calls[-1]["path"]) == ("POST", "/docs/search/")
     assert calls[-1]["json"] == {"questions": ["q"], "collection_id": "c-1",
-                                 "recursive": False, "metadata_filter": {"year": 2025},
-                                 "top_k": 5}
+                                 "metadata_filter": {"year": 2025}, "top_k": 5}
 
     client.search_documents(["a", "b"], doc_id=["d1"], folder_id="f-1", recursive=True)
     assert calls[-1]["json"] == {"questions": ["a", "b"], "document_ids": ["d1"],
                                  "folder_id": "f-1", "recursive": True}
     client.search_documents("q", doc_id="d1")
     assert calls[-1]["json"]["document_ids"] == ["d1"]
+
+
+def test_a_search_in_a_folder_takes_in_those_below_it(searching, sample_pdf):
+    """By its path, unless told not to: a folder of the library goes by its ID, which
+    alone keeps to one level, and one of a collection by the path itself."""
+    client, calls, answers = searching
+    answers.to = lambda method, path, kw: (
+        {"folders": [{"id": "f-y", "name": "2024", "parent_folder_id": None}], "total": 1}
+        if path == "/folders/" else {"doc_id": "pi-1", "status": "completed"}
+        if path != "/docs/search/" else _documents_found([], []))
+
+    for scope, sent in (
+            ({"path": "2024/"}, {"folder_id": "f-y", "recursive": True}),
+            ({"path": "2024", "recursive": False}, {"folder_id": "f-y", "recursive": False}),
+            ({"path": "/"}, {"folder_id": "root", "recursive": True}),
+            ({"folder_id": "f-y"}, {"folder_id": "f-y"}),
+            ({"collection_id": "c-1", "path": "2024"}, {"collection_id": "c-1", "path": "2024"}),
+            ({"collection_id": "c-1", "path": "2024", "recursive": False},
+             {"collection_id": "c-1", "path": "2024", "recursive": False})):
+        for ask in (client.search, client.search_documents):
+            ask("q", **scope)
+            assert calls[-1]["json"] == {"questions": ["q"], **sent}
+
+    client.upload(sample_pdf, path="2024/", wait=False)
+    assert calls[-1]["data"] == {"algorithm": "none", "folder_id": "f-y"}
+    client.upload(sample_pdf, collection_id="c-1", path="2024/", wait=False)
+    assert calls[-1]["data"] == {"algorithm": "none", "collection_id": "c-1", "path": "2024/"}
+    for call in (lambda: client.upload(sample_pdf, path="2024", wait=False),
+                 lambda: client.search("q", path="2024", folder_id="f-y")):
+        with pytest.raises(PageIndexAPIError) as raised:
+            call()
+        assert raised.value.status_code == 400
+
+
+def test_the_folders_of_a_cloud_collection(cloud, monkeypatch):
+    client, _, _ = cloud
+    documents = [{"id": "d1", "path": "2024/a.pdf"}, {"id": "d2", "path": "2024/Q3/b.pdf"}]
+    deleted = []
+
+    def handler(method, url, kw):
+        if url.endswith("/collection/c-1/folders/"):
+            return FakeResponse({"collection_id": "c-1", "path": "", "document_count": 2,
+                                 "folders": [{"path": "2024", "document_count": 2}]})
+        if method == "GET":
+            assert kw["params"]["path"] == "2024" and kw["params"]["recursive"]
+            return FakeResponse({"documents": documents, "total": 2})
+        deleted.append(url.split("/doc/")[1])
+        busy = url.endswith("/d1/") and len(deleted) == 1
+        return FakeResponse({"detail": "still processing"} if busy else {},
+                            status_code=409 if busy else 200)
+    _patch_requests(monkeypatch, handler)
+
+    assert client.list_folders(collection_id="c-1") == {
+        "folders": [{"path": "2024", "document_count": 2}], "total": 1}
+    # One still processing stays, and the rest go: the call made again deletes it.
+    with pytest.raises(PageIndexAPIError, match="1 of its 2 documents") as raised:
+        client.delete_folder(path="2024/", collection_id="c-1")
+    assert raised.value.status_code == 409 and deleted == ["d1/", "d2/"]
+    assert client.delete_folder(path="2024", collection_id="c-1")["deleted_documents"] == 2
 
 
 def test_the_earlier_parameter_names_still_work_and_warn(searching, sample_pdf):
@@ -3263,8 +3321,7 @@ def test_the_earlier_parameter_names_still_work_and_warn(searching, sample_pdf):
            "search(documents=) is now search(doc_id=)",
            "search(collection=) is now search(collection_id=)",
            "search(folder=) is now search(folder_id=)")
-    scope = {"document_ids": ["d1"], "collection_id": "c-1", "folder_id": "f-1",
-             "recursive": False}
+    scope = {"document_ids": ["d1"], "collection_id": "c-1", "folder_id": "f-1"}
     assert calls[-1]["json"] == {"questions": ["q1", "q2"], **scope}
 
     warned(lambda: client.search_documents("q", document_ids=["d1"],
@@ -4326,6 +4383,46 @@ def test_a_document_is_looked_up_by_its_whole_path(monkeypatch, cloud):
         client.get_document_id("2023/report.pdf")
     with pytest.raises(PageIndexAPIError, match="names 2 documents"):
         client.get_document_id("report.pdf")
+
+
+def test_a_cloud_folder_goes_by_its_path(cloud, monkeypatch, sample_pdf):
+    """The path is looked up for the folder's ID, which the request carries."""
+    client, _, _ = cloud
+    folders = [{"id": "f-y", "name": "2024", "parent_folder_id": None, "file_count": 1},
+               {"id": "f-q", "name": "Q3", "parent_folder_id": "f-y", "file_count": 2}]
+    sent = []
+
+    def handler(method, url, kw):
+        if method == "GET" and url.endswith("/folders/"):
+            inside = (kw.get("params") or {}).get("parent_folder_id")
+            rows = [row for row in folders if inside in (None, row["parent_folder_id"])]
+            return FakeResponse({"folders": rows, "total": len(rows)})
+        sent.append((method, url.split("pageindex.ai")[1],
+                     kw.get("data") or kw.get("json") or kw.get("params")))
+        if url.endswith("/folder/"):
+            return FakeResponse({"folder": {"id": f"f-new-{len(sent)}"}})
+        return FakeResponse({"doc_id": "pi-1", "documents": []})
+    _patch_requests(monkeypatch, handler)
+
+    client.submit_document(sample_pdf, path="2024/Q3/")
+    client.submit_document(sample_pdf, path="/")
+    assert [data.get("folder_id") for _, _, data in sent] == ["f-q", None]
+    client.list_documents(path="2024/Q3")
+    client.list_documents(path="/", recursive=True)
+    assert [data["folder_id"] for _, _, data in sent[2:]] == ["f-q", "root"]
+    assert "path" not in sent[2][2] and sent[3][2]["recursive"]
+    client.delete_folder(path="2024/Q3/")
+    assert sent[4][:2] == ("DELETE", "/folder/f-q/")
+
+    # A path is created from the folder that is there down.
+    client.create_folder("2024/Q4/Oct", description="October")
+    assert [data for _, _, data in sent[5:]] == [
+        {"name": "Q4", "parent_folder_id": "f-y"},
+        {"name": "Oct", "description": "October", "parent_folder_id": "f-new-6"}]
+    assert [(row["path"], row["document_count"]) for row in client.list_folders()["folders"]] == [
+        ("2024", 3), ("2024/Q3", 2)]
+    assert [(row["path"], row["document_count"])
+            for row in client.list_folders("f-y")["folders"]] == [("2024/Q3", 2)]
 
 
 def test_folder_and_document_paths(cloud, monkeypatch):
@@ -6061,7 +6158,7 @@ def test_submit_flash_rejects_oversized_flat_tree(local_client, sample_pdf,
         local_client.submit_document(sample_pdf, mode="flash")
 
 
-@pytest.mark.parametrize("name", ["/Research/", "CON", "bad?name", "a\nb", "中" * 61])
+@pytest.mark.parametrize("name", ["CON", "bad?name", "a\nb", "中" * 61])
 def test_cloud_folder_name_rejected_before_request(cloud, name):
     client, calls, fake = cloud
     before = len(calls)

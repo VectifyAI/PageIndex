@@ -67,10 +67,11 @@ class PageSearchClient:
                 raises PageIndexAPIError (HTTP 400).
             metadata (dict, optional): Your own tags for the document, as
                 ``PageIndexClient.submit_document()`` takes them.
-            path (str, optional): With ``collection_id``, where it goes in
-                the collection, ``"2024/Q3/report.pdf"``, as
-                ``PageIndexClient.submit_document()`` takes it. Without it,
-                at its file name.
+            path (str, optional): Where it goes, as
+                ``PageIndexClient.submit_document()`` takes it: a folder of
+                the library, ``"2024/Q3/"``, in place of ``folder_id``; with
+                ``collection_id``, one of the collection or the document's
+                own path there, ``"2024/Q3/report.pdf"``.
             wait (bool): Return once its pages can be searched (default), up
                 to ``timeout`` seconds; raises PageIndexAPIError if its
                 processing failed or is not done in time. False returns at
@@ -99,7 +100,7 @@ class PageSearchClient:
         doc_id: Optional[Union[str, list[str]]] = None,
         collection_id: Optional[str] = None,
         folder_id: Optional[str] = None,
-        recursive: bool = False,
+        recursive: Optional[bool] = None,
         filter: Optional[dict[str, Any]] = None,
         max_documents: Optional[int] = None,
         document_top_k: Optional[int] = None,
@@ -136,13 +137,14 @@ class PageSearchClient:
                 these documents.
             collection_id (str, optional): Search among a collection's
                 documents.
-            path (str, optional): With ``collection_id``, search only among
-                the documents in this folder of the collection and in those
-                below it, ``"2024/Q3"``, or the one document at this path.
-            folder_id (str, optional): Search among a folder's documents;
-                "root" is the library root.
-            recursive (bool): With ``folder_id``, the documents of its
-                descendant folders too.
+            path (str, optional): Search among the documents in this folder,
+                ``"2024/Q3"``, and in those below it: a folder of the library
+                or, with ``collection_id``, of the collection, where it may be
+                one document's path too.
+            folder_id (str, optional): Search among a folder's documents, in
+                place of ``path``; "root" is the library root.
+            recursive (bool, optional): Whether the folders below are searched
+                too. By default with ``path``, and not with ``folder_id``.
             filter (dict, optional): Search among the documents whose metadata
                 meets it, e.g. ``{"year": {"$gte": 2023}}``.
             max_documents (int, optional): Across documents, the most a
@@ -217,7 +219,7 @@ class PageSearchClient:
             if across:
                 raise PageIndexAPIError(
                     "search takes one doc_id alone, or a list of them, "
-                    "collection_id, folder_id, recursive, filter, "
+                    "collection_id, path, folder_id, recursive, filter, "
                     "max_documents and document_top_k.")
             info = api.get_document(doc_id)
             entry = {key: info.get(key) for key in (
@@ -250,9 +252,9 @@ class PageSearchClient:
 
         started = time.monotonic()
         judged = api.search_documents(
-            questions, document_ids=doc_id, collection_id=collection_id,
-            folder_id=folder_id, recursive=recursive, metadata_filter=filter,
-            top_k=document_top_k, path=path)
+            questions, document_ids=doc_id, metadata_filter=filter,
+            top_k=document_top_k,
+            **self._scope(collection_id, folder_id, path, recursive))
         chosen = [item["documents"][:most] for item in judged["results"]]
         asked: dict[str, list[int]] = {}
         for k, found in enumerate(chosen):
@@ -308,6 +310,16 @@ class PageSearchClient:
             "seconds": round(time.monotonic() - started, 2),
         }
 
+    def _scope(self, collection_id: Optional[str], folder_id: Optional[str],
+               path: Optional[str], recursive: Optional[bool]) -> dict[str, Any]:
+        """Where to search as the API takes it: a path in the library by its folder's
+        ID, which the API searches without the folders below unless told to."""
+        if path is not None and collection_id is None:
+            folder_id, path = self.documents._folder_at(path, folder_id) or "root", None
+            recursive = recursive is None or recursive
+        return {"collection_id": collection_id, "folder_id": folder_id, "path": path,
+                "recursive": recursive}
+
     def search_documents(
         self,
         questions: Union[str, list[str]],
@@ -315,7 +327,7 @@ class PageSearchClient:
         doc_id: Optional[Union[str, list[str]]] = None,
         collection_id: Optional[str] = None,
         folder_id: Optional[str] = None,
-        recursive: bool = False,
+        recursive: Optional[bool] = None,
         filter: Optional[dict[str, Any]] = None,
         top_k: Optional[int] = None,
         document_ids: Optional[list[str]] = None,
@@ -334,13 +346,12 @@ class PageSearchClient:
                 one ID, or a list. Without it, every document of yours in
                 scope, up to 1,000; more raises PageIndexAPIError (HTTP 400).
             collection_id (str, optional): Judge a collection's documents.
-            path (str, optional): With ``collection_id``, judge only the
-                documents in this folder of the collection and in those
-                below it, or the one document at this path.
-            folder_id (str, optional): Judge a folder's documents; "root" is
-                the library root.
-            recursive (bool): With ``folder_id``, the documents of its
-                descendant folders too.
+            path (str, optional): Judge the documents in this folder,
+                ``"2024/Q3"``, and in those below it, as in ``search()``.
+            folder_id (str, optional): Judge a folder's documents, in place of
+                ``path``; "root" is the library root.
+            recursive (bool, optional): Whether the folders below are judged
+                too. By default with ``path``, and not with ``folder_id``.
             filter (dict, optional): Judge the documents whose metadata
                 meets it, e.g. ``{"year": {"$gte": 2023}}``.
             top_k (int, optional): List exactly this many documents for each
@@ -372,5 +383,5 @@ class PageSearchClient:
         return self.documents._api.search_documents(
             [questions] if isinstance(questions, str) else list(questions),
             document_ids=[doc_id] if isinstance(doc_id, str) else doc_id,
-            collection_id=collection_id, folder_id=folder_id,
-            recursive=recursive, metadata_filter=filter, top_k=top_k, path=path)
+            metadata_filter=filter, top_k=top_k,
+            **self._scope(collection_id, folder_id, path, recursive))

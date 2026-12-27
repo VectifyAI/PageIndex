@@ -6515,7 +6515,7 @@ def test_claude_code_lanes_carry_collection_id(monkeypatch):
     class Stop(Exception):
         pass
 
-    def spy(client, doc_id, folder_id=None, collection_id=None):
+    def spy(client, doc_id, folder_id=None, collection_id=None, path=None):
         seen.append(collection_id)
         return None, "Q3"
 
@@ -6532,6 +6532,33 @@ def test_claude_code_lanes_carry_collection_id(monkeypatch):
             run(client, [{"role": "user", "content": "q"}],
                 collection_id="c-1")
     assert seen == ["c-1", "Q3", "c-1", "Q3"]
+
+
+@needs_agents
+@needs_anthropic
+@pytest.mark.parametrize("lane", [
+    {}, {"stream": True}, {"protocol": "chat_completions"}, {"protocol": "responses"},
+    {"protocol": "messages", "model": "claude-test"}, {"model": "claude-code/haiku"},
+    {"model": "claude-code/haiku", "stream": True}])
+def test_a_chat_takes_its_folder_by_path(client, monkeypatch, lane):
+    """A path in the library is looked up for the folder's ID; one in a collection
+    goes with the collection."""
+    class Told(Exception):
+        pass
+
+    def targeting(client, doc_id, folder_id=None, collection_id=None, path=None):
+        raise Told((folder_id, collection_id, path))
+
+    monkeypatch.setattr(local_chat, "targeting_block", targeting)
+    client.create_folder("2024/Q3")
+    for scope, told in (({"path": "2024/Q3/"}, ("2024/Q3", None, None)),
+                        ({"path": "/"}, ("root", None, None)),
+                        ({"collection_id": "c-1", "path": "2024"}, (None, "c-1", "2024"))):
+        with pytest.raises(Told) as raised:
+            client.chat("q", **lane, **scope)
+        assert raised.value.args[0] == told
+    with pytest.raises(PageIndexAPIError, match="No folder at path '2025'"):
+        client.chat("q", path="2025", **lane)
 
 
 @needs_agents

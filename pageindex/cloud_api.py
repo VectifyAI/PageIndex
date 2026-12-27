@@ -615,12 +615,12 @@ class CloudAPI:
             offset (int, optional): Number of documents to skip. Defaults to 0.
             folder_id (str, optional): Filter by folder (workspace) ID. If provided, only documents
                 in the specified folder are returned. Defaults to None (all documents).
-            recursive (bool, optional): Also return documents in descendant folders of folder_id.
+            recursive (bool, optional): Also return documents in descendant folders of folder_id or path.
                 Defaults to False (direct contents only).
             collection_id (str, optional): Return one collection's documents. Defaults to None.
             metadata_filter (dict, optional): Return only the documents whose metadata meets it. Defaults to None.
             path (str, optional): With collection_id, return the document at this path in the collection,
-                or those of the folder at it and of the folders below. Defaults to None.
+                or those of the folder at it. Defaults to None.
 
         Returns:
             dict: API response containing:
@@ -732,6 +732,26 @@ class CloudAPI:
                 f"Failed to list folders: {response.text}",
                 status_code=response.status_code)
         return response.json()
+
+    def list_collection_folders(self, collection_id: str) -> Dict[str, Any]:
+        """
+        List a collection's folders, every one at any depth.
+
+        Returns:
+            dict: {"folders": [{"path", "document_count"}], "total"}
+        """
+        _no_empty_ids("list folders", collection_id=collection_id)
+        response = self._http.get(
+            f"{self.BASE_URL}/collection/{_enc(collection_id)}/folders/",
+            headers=self._headers(),
+            timeout=30
+        )
+        if response.status_code != 200:
+            raise PageIndexAPIError(
+                f"Failed to list folders: {response.text}",
+                status_code=response.status_code)
+        folders = response.json()["folders"]
+        return {"folders": folders, "total": len(folders)}
 
     def _delete_counted(self, what: str, url: str, counted: Sequence[str]) -> Dict[str, Any]:
         # A server error part-way leaves part deleted, and the server asks for the
@@ -989,13 +1009,15 @@ class CloudAPI:
         document_ids: Optional[List[str]] = None,
         collection_id: Optional[str] = None,
         folder_id: Optional[str] = None,
-        recursive: bool = False,
+        recursive: Optional[bool] = None,
         metadata_filter: Optional[Dict[str, Any]] = None,
         top_k: Optional[int] = None,
         path: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Judge each document in scope on how likely it holds what answers each question.
+        The sub-folders of path are searched too unless recursive is False, those of
+        folder_id only when it is True.
 
         Returns:
             dict: {"id", "results": [{"question", "documents", "more_documents"}],
