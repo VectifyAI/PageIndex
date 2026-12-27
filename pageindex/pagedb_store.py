@@ -1,5 +1,5 @@
-"""Local documents kept in PageDB, one of whose libraries has the documents, folders and
-collections. The methods are those of local_store's DocStore.
+"""Local documents kept in a PageDB database, with their folders and collections. The
+methods are those of local_store's DocStore.
 
 The library may also be one that another program keeps, whose documents may be
 waiting to be processed, or have an outline still being built."""
@@ -47,8 +47,7 @@ class PageDBStore:
 
     def _library(self):
         import pagedb
-        return pagedb.PageDB(self._folder.parent).create_library(
-            self._folder.name, exist_ok=True)
+        return pagedb.PageDB(self._folder)
 
     def _place(self, collection_id: "str | None"):
         """The collection, or the library itself, whose documents are in none."""
@@ -233,7 +232,7 @@ class PageDBStore:
 
 
 def open_library(path) -> PageDBStore:
-    """The PageDB library in this folder, which must be there: a mistyped path is an
+    """The library PageDB keeps in this folder, which must be there: a mistyped path is an
     error, never a new, empty library."""
     store = PageDBStore(Path(path).expanduser().absolute())
     if not store.exists():

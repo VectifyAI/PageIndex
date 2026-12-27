@@ -25,7 +25,7 @@ LINES = [(40, 740 - 14 * line, 10, f"Line {line}: the harvest costs of apples.")
 def collection(tmp_path):
     """A library that another program keeps, with a document in each state."""
     pagedb = pytest.importorskip("pagedb")
-    library = pagedb.PageDB(tmp_path / "lib").create_library("library")
+    library = pagedb.PageDB(tmp_path / "lib" / "library")
 
     def add(path, **options):
         # A comment makes each a file of its own.
