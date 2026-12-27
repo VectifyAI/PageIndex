@@ -4,6 +4,18 @@ from pageindex.page_index_md import extract_nodes_from_markdown
 
 
 class ExtractNodesFromMarkdownTest(unittest.TestCase):
+    def test_comment_blocks_do_not_add_headings_or_toggle_fences(self):
+        source = "# Start\n<!-- draft\n# Hidden\n**Note**\n```\n-->\n## End"
+        nodes, lines = extract_nodes_from_markdown(source)
+
+        self.assertEqual([(n["node_title"], n["line_num"]) for n in nodes],
+                         [("Start", 1), ("End", 7)])
+        self.assertEqual("\n".join(lines), source)
+
+    def test_comment_opener_in_code_does_not_hide_later_headings(self):
+        nodes, _ = extract_nodes_from_markdown("```html\n<!--\n```\n<!-- note -->\n# Visible")
+        self.assertEqual([n["node_title"] for n in nodes], ["Visible"])
+
     def test_skips_bold_heading_with_only_whitespace(self):
         nodes, _ = extract_nodes_from_markdown("**   **\n**Valid heading**")
 

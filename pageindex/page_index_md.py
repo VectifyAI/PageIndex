@@ -37,10 +37,15 @@ def extract_nodes_from_markdown(markdown_content):
     
     lines = markdown_content.split('\n')
     in_code_block = False
+    in_comment = False
     
     for line_num, line in enumerate(lines, 1):
         stripped_line = line.strip()
         
+        if in_comment or (not in_code_block and stripped_line.startswith("<!--")):
+            in_comment = "-->" not in stripped_line
+            continue
+
         # Check for code block delimiters (triple backticks)
         if re.match(code_block_pattern, stripped_line):
             in_code_block = not in_code_block
