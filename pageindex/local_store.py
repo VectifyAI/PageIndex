@@ -28,15 +28,16 @@ FOLDER_DETAILS = "folder_details.json"
 
 
 def open_store(storage_path):
-    """The store at ``storage_path``: a JSON one stays one; a new one is PageDB's
-    unless this machine has no pagedb."""
+    """The store at ``storage_path``: a JSON one stays one until it is converted; a new
+    one is PageDB's unless this machine has no pagedb."""
     from . import pagedb_store
     plain = DocStore(storage_path)
     folder = pagedb_store.library_path(storage_path)
-    if plain.exists():
+    store = pagedb_store.PageDBStore(folder)
+    if plain.exists() and not store.exists():  # with both, it was converted
         return plain
     if pagedb_store.installed():
-        return pagedb_store.PageDBStore(folder)
+        return store
     if folder.exists():
         raise PageIndexAPIError(
             f"The documents in {folder} are kept in PageDB, which is not installed: "

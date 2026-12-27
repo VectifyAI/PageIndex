@@ -11,6 +11,7 @@ import unicodedata
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Sequence
 
@@ -18,7 +19,7 @@ from typing import Any, Callable, Iterable, Sequence
 # library (`pageindex mcp`) takes none of them.
 from .errors import PageIndexAPIError
 from .local_search import passages
-from .local_store import open_store
+from .local_store import DocStore, open_store
 from .naming import sanitize_filename, truncate_filename, validate_folder_name
 
 
@@ -671,6 +672,56 @@ class LocalAPI:
         return {"doc_id": doc_id, "metadata": meta.get("metadata"),
                 "folderId": meta.get("folderId"), "collectionId": meta.get("collectionId"),
                 "path": _path(meta)}
+
+    def convert_to_pagedb(self, pdfs: str | None = None) -> dict[str, Any]:
+        """``pdfs`` is a folder with the PDFs the library did not keep."""
+        from . import pagedb_store
+        prefix = "Failed to convert the library"
+        if not isinstance(self._store, DocStore):
+            return {"document_count": 0}
+        if not pagedb_store.installed():
+            raise PageIndexAPIError(f"{prefix}: PageDB is not installed: pip install pagedb")
+        if pdfs is not None and not Path(pdfs).expanduser().is_dir():
+            raise PageIndexAPIError(f"{prefix}: no folder at {pdfs}")
+        with self._store.lock():
+            store, metas = open_store(self._store._root), []
+            if isinstance(store, DocStore):  # another process may have converted it
+                metas = store.list_metas()
+                given = [(sanitize_filename(path.name), path)
+                         for path in sorted(Path(pdfs).expanduser().rglob("*"))
+                         if path.suffix.lower() == ".pdf"] if pdfs is not None else []
+                found = {meta["id"]: self._pdf_of(meta, given, prefix) for meta in metas}
+                missing = [_path(meta) for meta in metas if found[meta["id"]] is None]
+                if missing:
+                    raise PageIndexAPIError(
+                        f"{prefix}: PageDB keeps the PDFs, and the library does not have "
+                        f"those of {len(missing)} of its documents, submitted before PDFs "
+                        "were kept. Pass the folder they are in as pdfs=, under the names and "
+                        "with the pages they were submitted with, or delete these "
+                        f"documents first: {', '.join(missing[:20])}"
+                        + (", …" if missing[20:] else ""))
+                store = pagedb_store.convert(store, found)
+            self._store = store
+        return {"document_count": len(metas)}
+
+    def _pdf_of(self, meta: dict, given: "list[tuple[str, Path]]",
+                prefix: str) -> Path | None:
+        """The document's PDF: the library's own, or the one of those given that has its
+        name, numbered or not, and its pages."""
+        try:
+            return self._store.pdf(meta["id"])
+        except PageIndexAPIError:
+            pass  # submitted before PDFs were kept
+        number = re.search(r"_\d{1,2}(?=\.pdf$)", meta["name"], re.IGNORECASE)
+        pages = [page["markdown"] for page in self._require_pages(meta["id"], prefix)]
+        for name, path in given:
+            if meta["name"] in (name, number and truncate_filename(name, suffix=number[0])):
+                try:
+                    if self._extract_page_texts(str(path)) == pages:
+                        return path
+                except Exception:
+                    continue  # one that cannot be read is not the one submitted
+        return None
 
     def delete_document(self, doc_id: str) -> dict[str, Any]:
         if not self._store.delete_document(doc_id):
