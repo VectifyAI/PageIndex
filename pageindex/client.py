@@ -1160,11 +1160,13 @@ class PageIndexClient:
                 is written: ``/`` between its parts, none empty, and ``.``
                 and ``..`` refused. One that ends in ``/`` is a folder, which
                 the document goes in under its file's name:
-                ``"2024/Q3/"``. Submitting a file that is there already,
-                at this path or, without a path, anywhere in the collection,
-                returns the document it is, with ``metadata``, when given, in
-                place of its own; the same file at another path is another
-                document. A path another file is at,
+                ``"2024/Q3/"``. A file name taken there is numbered
+                (``report_1.pdf``), with a folder or without a path; a name
+                in ``path`` is not. Submitting a file that is there already,
+                at this path, in this folder or, without a path, anywhere in
+                the collection, returns the document it is, with
+                ``metadata``, when given, in place of its own; the same file
+                at another path is another document. A path another file is at,
                 or one that is a folder where a document is or a document
                 where a folder is, raises PageIndexAPIError (HTTP 409).
             outline (str, optional): Local: where this document's outline is
@@ -1176,9 +1178,9 @@ class PageIndexClient:
         Returns:
             dict: {'doc_id': ..., 'name': ...}. 'name' is the stored document
                 name: a taken name gains a numeric suffix (name_1..name_99)
-                and a UserWarning is emitted. With ``path`` there is no
-                warning: local, the name is the path's last part; cloud, the
-                name is still the file's, and the path is as given.
+                and a UserWarning is emitted. With a name in ``path`` there
+                is no warning: local, the name is the path's last part;
+                cloud, the name is still the file's, and the path is as given.
                 Older cloud servers omit 'name'.
                 Cloud also returns 'status': "queued". With ``wait=True``,
                 the document as ``wait_document()`` gives it, with 'doc_id'
@@ -1215,7 +1217,8 @@ class PageIndexClient:
     def _upload(self, file_path: str, wait: bool, timeout: float = 1800.0,
                 *, stacklevel: int = 3, **options) -> dict[str, Any]:
         result = self._api.submit_document(file_path=file_path, **options)
-        if options.get("path") is None:  # with one, the document is at the path asked
+        # With the name in the path, the document is at the path asked.
+        if str(options.get("path") or "/").rstrip().endswith(("/", "\\")):
             _warn_stored_as(file_path, result.get("name"), stacklevel + 1)
         if not wait:
             return result
