@@ -1944,15 +1944,6 @@ def test_traversal_ids_are_contained(local_client, indexed_doc, tmp_path):
     assert (store_root / "docs").exists()
 
 
-def test_declared_and_folder_metadata_fields_are_cloud_only(local_client):
-    with pytest.raises(PageIndexAPIError, match="cloud-only"):
-        local_client.create_metadata_schema("f", {"year": {"type": "number"}})
-    with pytest.raises(PageIndexAPIError, match="cloud-only"):
-        local_client.get_metadata_schema("f")
-    with pytest.raises(PageIndexAPIError, match="cloud-only"):
-        local_client.delete_metadata_schema("f")
-
-
 # ── local: retrieval endpoints are cloud-only ──
 
 def test_retrieval_endpoints_cloud_only(local_client):

@@ -583,9 +583,9 @@ class PageIndexClient:
     construction instead of inferring it from api_key.
 
     Local mode differences (all documented per method): indexing is
-    synchronous, only PDFs are supported, and declared metadata fields /
-    ``beta_headers`` / the deprecated retrieval API (``submit_query``,
-    ``get_retrieval``) are cloud-only.
+    synchronous, only PDFs are supported, and ``beta_headers`` and the
+    deprecated retrieval API (``submit_query``, ``get_retrieval``) are
+    cloud-only.
     """
 
     BASE_URL = "https://api.pageindex.ai"
@@ -935,9 +935,10 @@ class PageIndexClient:
                 by its first value, up to 32 keys. In a collection a document
                 takes at most 16 keys, names up to 64 characters and strings
                 up to 512; a breach or another type raises PageIndexAPIError
-                (HTTP 400). Local: metadata needs no schema; in a collection,
-                each value is a string, number or boolean, of the type its
-                other documents have that key in.
+                (HTTP 400). Local: metadata needs no schema, and follows one
+                that is declared; in a collection without one, each value is a
+                string, number or boolean, of the type its other documents
+                have that key in.
             wait (bool): Return only once the document is ready for use.
                 Cloud: polls status until "completed" (raises on "failed" or
                 after ``timeout`` seconds). Local: indexing is synchronous
@@ -3373,8 +3374,7 @@ class PageIndexClient:
 
         Args:
             name (str): The folder's name.
-            description (str, optional): What the folder holds. Cloud-only:
-                local mode raises PageIndexAPIError.
+            description (str, optional): What the folder holds.
             parent_folder_id (str, optional): The ID of the folder to create
                 it in. Without it, a top-level folder.
 
@@ -3497,7 +3497,8 @@ class PageIndexClient:
         """
         Declare the metadata fields of a collection (``collection_id=``), of a
         top-level folder (workspace), or of the account with
-        ``folder_id="root"``. A collection's documents follow only the
+        ``folder_id="root"``: in local mode the library, for its root and the
+        folders without fields of their own. A collection's documents follow only the
         collection's fields; declaring them replaces the ones it learned from
         its documents' metadata. Subfolders share their
         top-level folder's fields. Chat's metadata search filters, sorts and
@@ -3509,7 +3510,6 @@ class PageIndexClient:
         matching keys stay. Set once: a second call on the same folder or
         collection raises PageIndexAPIError (HTTP 409); to change the fields,
         call ``delete_metadata_schema()``, then declare them again.
-        Cloud-only: local mode raises PageIndexAPIError.
 
         Args:
             folder_id (str, optional): Top-level folder ID, or "root".
@@ -3523,10 +3523,7 @@ class PageIndexClient:
             dict: {'folder_id', 'schema'}; for a collection,
             {'collection_id', 'schema'}. 'schema' is {'fields': ...}.
         """
-        return self._require_cloud(
-            "create_metadata_schema is cloud-only — in local mode a collection "
-            "learns its fields from its documents' metadata."
-        ).create_metadata_schema(
+        return self._api.create_metadata_schema(
             folder_id=folder_id, fields=fields, collection_id=collection_id,
         )
 
@@ -3547,8 +3544,7 @@ class PageIndexClient:
         there are, and each field gives how many carry it (``documents``), a
         number's ``min`` and ``max``, and a string's 20 commonest ``values``
         as ``{'value', 'documents'}``; counts adding up to less than the
-        field's ``documents`` mean more values exist. Local mode takes a
-        collection only.
+        field's ``documents`` mean more values exist.
 
         Args:
             folder_id (str, optional): Any folder ID, or "root" for the
@@ -3579,8 +3575,9 @@ class PageIndexClient:
         account's fields; to allow no metadata at all, declare
         ``create_metadata_schema(folder_id, {})``, which removes the metadata
         they carry. Documents keep their metadata until fields are declared
-        again; a collection learns its fields again from that metadata.
-        Cloud-only: local mode raises PageIndexAPIError.
+        again; a collection learns its fields again from that metadata. Where
+        no fields are left, a local folder's documents take any metadata, and
+        a cloud one's take none.
 
         Args:
             folder_id (str, optional): Top-level folder ID, or "root".
@@ -3591,11 +3588,8 @@ class PageIndexClient:
             dict: {'folder_id', 'deleted': True}; for a collection,
             {'collection_id', 'deleted': True}.
         """
-        return self._require_cloud(
-            "delete_metadata_schema is cloud-only — in local mode a collection "
-            "learns its fields from its documents' metadata."
-        ).delete_metadata_schema(folder_id=folder_id,
-                                 collection_id=collection_id)
+        return self._api.delete_metadata_schema(folder_id=folder_id,
+                                                collection_id=collection_id)
 
     # ---------- PATH HELPERS ----------
 
