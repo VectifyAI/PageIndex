@@ -3962,16 +3962,17 @@ class PageIndexClient:
         collection_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """
-        Declare the metadata fields of a collection (``collection_id=``), of a
-        top-level folder (workspace), or of the account with
-        ``folder_id="root"``: in local mode the library, for its root and the
-        folders without fields of their own. A collection's documents follow only the
-        collection's fields; declaring them replaces the ones it learned from
-        its documents' metadata. Subfolders share their
-        top-level folder's fields. Chat's metadata search filters, sorts and
-        counts documents by these fields. ``metadata`` on a document under
-        the folder or in the collection may use only these fields, with their
-        types (HTTP 400 otherwise); a document may leave any of them out.
+        Declare the metadata fields of a collection (``collection_id=``), or,
+        with ``folder_id="root"``, of every document that is in none. A
+        collection's documents follow only the collection's fields; declaring
+        them replaces the ones it learned from its documents' metadata. Chat's
+        metadata search filters, sorts and counts documents by these fields.
+        ``metadata`` on a document may use only the fields of its place, with
+        their types (HTTP 400 otherwise); a document may leave any of them
+        out. In the cloud, a top-level folder (workspace) can have fields of
+        its own too, which its documents and its subfolders' follow in place
+        of the account's; in local mode, one raises PageIndexAPIError (HTTP
+        400).
         Declaring also removes, from the documents these fields apply to, the
         metadata keys they don't declare or declare with another type;
         matching keys stay. Set once: a second call on the same folder or
@@ -3979,7 +3980,8 @@ class PageIndexClient:
         call ``delete_metadata_schema()``, then declare them again.
 
         Args:
-            folder_id (str, optional): Top-level folder ID, or "root".
+            folder_id (str, optional): "root", or in the cloud a top-level
+                folder's ID.
             fields (dict): Field name to spec, e.g.
                 ``{"year": {"type": "number", "description": "Fiscal year"}}``;
                 type is "string", "number" or "boolean".
@@ -4004,7 +4006,8 @@ class PageIndexClient:
         Get the metadata fields that apply to a folder's documents: from its
         top-level folder's schema, else the account's (``"root"``) schema.
         ``schema`` is None when neither has one; ``inherited`` is True when
-        the fields come from a parent folder or the account. With
+        the fields come from a parent folder or the account, as a local
+        folder's always do. With
         ``collection_id=``: the collection's own fields, declared or learned
         (``schema['learned']`` is True), None when it has neither, counted
         from its documents that have not failed: ``documents`` is how many
@@ -4034,20 +4037,22 @@ class PageIndexClient:
     ) -> dict[str, Any]:
         """
         Delete the metadata fields declared on a collection
-        (``collection_id=``), on a top-level folder
-        (workspace), or on the account with ``folder_id="root"``, so they can
-        be declared again with ``create_metadata_schema()``. It deletes only
+        (``collection_id=``), on the account or the local library with
+        ``folder_id="root"``, or in the cloud on a top-level folder
+        (workspace), so they can be declared again with
+        ``create_metadata_schema()``. It deletes only
         what this folder itself declares, and ``deleted`` is True even when
         that was nothing. A top-level folder's documents then fall back to the
         account's fields; to allow no metadata at all, declare
         ``create_metadata_schema(folder_id, {})``, which removes the metadata
         they carry. Documents keep their metadata until fields are declared
         again; a collection learns its fields again from that metadata. Where
-        no fields are left, a local folder's documents take any metadata, and
-        a cloud one's take none.
+        no fields are left, a local library's documents take any metadata, and
+        the cloud's take none.
 
         Args:
-            folder_id (str, optional): Top-level folder ID, or "root".
+            folder_id (str, optional): "root", or in the cloud a top-level
+                folder's ID.
             collection_id (str, optional): Collection ID, in place of
                 ``folder_id``.
 
