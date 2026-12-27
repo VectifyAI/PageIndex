@@ -274,6 +274,12 @@ client.list_documents(collection_id=papers, filter={"year": {"$gte": 2023}})
 client.chat("What do these papers agree on?", collection_id=papers)
 ```
 
+A collection learns its metadata fields from its documents. To allow only the fields you name, declare them. This also removes any other metadata its documents have:
+
+```python
+client.create_metadata_schema(collection_id=papers, fields={"year": {"type": "number"}})
+```
+
 **Use them from an MCP client.** `pageindex mcp` lets Claude Code, Codex and other MCP clients read your indexed documents. It runs on your machine over stdio and needs no API key:
 
 ```bash

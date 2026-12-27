@@ -22,6 +22,9 @@ logger = logging.getLogger(__name__)
 PAGE_SIDE = 1320
 #: The file, beside a store's documents, of its collections: {id: {name, ...}}.
 COLLECTIONS = "collections.json"
+#: The file beside it of what is said of folders: {path: {description, fields}}, the
+#: library root's path being "".
+FOLDER_DETAILS = "folder_details.json"
 
 
 def open_store(storage_path):
@@ -138,11 +141,13 @@ class DocStore:
         self._manifest = self._root / "manifest.json"
         self._folders = self._root / "folders.json"
         self._collections = self._root / COLLECTIONS
+        self._folder_details = self._root / FOLDER_DETAILS
 
     def exists(self) -> bool:
         """Whether a document, folder or collection is kept here: a "docs" folder may
         be any."""
         return (self._folders.is_file() or self._collections.is_file()
+                or self._folder_details.is_file()
                 or any(self._docs.glob("*/doc.json")))
 
     def _doc_dir(self, doc_id: str) -> Path | None:
@@ -287,12 +292,19 @@ class DocStore:
                 self.delete_document(meta["id"])
         _write_json_atomic(self._folders, [f for f in self.folders() if not inside(f)])
 
+    def folder_details(self) -> "dict[str, dict]":
+        return _read_list(self._folder_details) or {}
+
+    def save_folder_details(self, details: "dict[str, dict]") -> None:
+        self._root.mkdir(parents=True, exist_ok=True)
+        _write_json_atomic(self._folder_details, details)
+
     # ── collections: a document's is its meta's collectionId ──
     def collections(self) -> "dict[str, dict]":
         """What is kept of each collection, by its id, oldest first."""
         return _read_list(self._collections) or {}
 
-    def create_collection(self, collection_id: str, row: dict) -> None:
+    def save_collection(self, collection_id: str, row: dict) -> None:
         self._root.mkdir(parents=True, exist_ok=True)
         _write_json_atomic(self._collections, {**self.collections(), collection_id: row})
 
