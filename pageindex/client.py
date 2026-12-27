@@ -499,9 +499,9 @@ class PageIndexClient:
             machine, such as ``"./my-library"``. Defaults to ``"local"``,
             the folder ``./.pageindex``. Combines with ``index=`` and
             ``chat=``. A folder that is itself named cloud or local is
-            ``"./cloud"`` or ``"./local"``. A new folder is kept in PageDB
-            when pagedb is installed (``pip install "pageindex[pagedb]"``),
-            else as JSON files; one that has JSON documents goes on as JSON.
+            ``"./cloud"`` or ``"./local"``. A new folder is kept in PageDB,
+            or as JSON files on a machine pagedb has no package for; one that
+            has JSON documents goes on as JSON.
         index (str | dict, optional): The index side, grouped —
             ``"cloud"`` / ``"pageindex-cloud"`` (cloud, key from the
             environment), ``"local"``, a local index model name, or a

@@ -88,7 +88,7 @@ def test_a_library_stays_in_the_store_it_began_in(kind, client, submit, tmp_path
         assert again.get_document(doc_id)["name"] == "report.pdf"
     else:
         # Not a new, empty library beside the one that is there.
-        with pytest.raises(PageIndexAPIError, match=r"pageindex\[pagedb\]"):
+        with pytest.raises(PageIndexAPIError, match="pip install pagedb"):
             PageIndexClient(storage_path=str(tmp_path / "store"))
 
 
