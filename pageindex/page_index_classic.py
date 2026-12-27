@@ -4,6 +4,7 @@ import copy
 import math
 import random
 import re
+import warnings
 from .utils import *
 from .utils import _is_unrecoverable
 from .naming import sanitize_filename as sanitize_upload_filename
@@ -1254,6 +1255,11 @@ def page_index_main(doc, opt=None, logger=None, page_list=None):
         # Claude Code run cannot take: refused before any run is spent
         raise ValueError("claude-code/ models index in flash mode only; "
                          "standard mode needs an API model.")
+    warnings.warn(
+        'Standard mode (mode="standard", page_index(), page_index_main()) is deprecated '
+        "and will be removed in a future release. Use Flash, the default, or "
+        'submit_document(outline="cloud") to have the PageIndex API make the outline.',
+        FutureWarning, stacklevel=2)
     logger = logger or JsonLogger(doc)
 
     is_valid_pdf = (

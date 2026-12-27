@@ -166,23 +166,24 @@ def _add_preface(structure: list[dict], lines: list[list[str]]) -> None:
                          "end_index": first["start_index"] - (1 if opens else 0)})
 
 
-def flash_rejection_reason(result: dict, standard_hint: str = "mode='standard'") -> str | None:
+def flash_rejection_reason(result: dict) -> str | None:
     """Why a managed pipeline should refuse this flash result, or None to accept it.
 
     The local client and the CLI share this policy so they refuse the same
-    documents; ``standard_hint`` is how each spells the standard-mode switch.
+    documents.
     """
     structure = result.get("structure") or []
+    in_the_cloud = ('submit_document(outline="cloud") has the PageIndex API make its '
+                    "outline.")
     if result.get("toc_source") == "unreadable":
         return ("PageIndex Flash found no text layer in this PDF (scanned or "
                 "image-only); run OCR before indexing it.")
     if result.get("toc_source") == "pages" and len(structure) > FLAT_TREE_MAX_NODES:
         return (f"PageIndex Flash found no layout structure in this document "
-                f"({len(structure)} pages); try {standard_hint}, which builds "
-                "the structure with the model.")
+                f"({len(structure)} pages); {in_the_cloud}")
     if not structure:
         return ("PageIndex Flash could not extract a structure from this PDF; "
-                f"try {standard_hint}, which builds the structure with the model.")
+                f"{in_the_cloud}")
     return None
 
 

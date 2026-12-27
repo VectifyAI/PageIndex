@@ -13,7 +13,7 @@ if __name__ == "__main__":
     parser.add_argument('--pdf_path', type=str, help='Path to the PDF file')
     parser.add_argument('--md_path', type=str, help='Path to the Markdown file')
     parser.add_argument('--mode', choices=['flash', 'standard'], default='flash',
-                      help='Processing mode (default: flash)')
+                      help='Processing mode (default: flash; standard is deprecated)')
     parser.add_argument('--flash', action='store_true', default=False,
                       help=argparse.SUPPRESS)
     parser.add_argument('--embedded-toc', action=argparse.BooleanOptionalAction, default=None,
@@ -89,7 +89,7 @@ if __name__ == "__main__":
                             ('--if-add-doc-description', args.if_add_doc_description),
                             ('--if-add-node-text', args.if_add_node_text)):
             if value is not None:
-                raise ValueError(f"{flag} is not supported in flash mode; use --mode standard")
+                raise ValueError(f"{flag} is not supported in flash mode")
 
     if args.pdf_path:
         # Validate PDF file
@@ -118,8 +118,7 @@ if __name__ == "__main__":
                 summary_concurrency=args.summary_concurrency,
                 summary_reasoning_effort=args.summary_reasoning_effort,
             )
-            reason = flash_rejection_reason(toc_with_page_number,
-                                            standard_hint="--mode standard")
+            reason = flash_rejection_reason(toc_with_page_number)
             if reason:
                 raise ValueError(reason)
             if 'optimize' in toc_with_page_number:
