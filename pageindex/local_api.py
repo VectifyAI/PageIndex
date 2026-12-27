@@ -169,7 +169,7 @@ class LocalAPI:
         if mode not in (None, "standard", "flash"):
             raise PageIndexAPIError(
                 f"Failed to submit document: unknown local processing mode {mode!r}. "
-                "Supported: 'flash' (default) or 'standard'."
+                "Supported: 'flash' (default)."
             )
         if headings is not None:
             if mode is not None:

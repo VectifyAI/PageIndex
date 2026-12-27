@@ -531,9 +531,8 @@ class PageIndexClient:
             splits large nodes. With none named, flash indexing calls no
             model. A setting only an index model has (``index_backend``,
             ``summary_max_words``, ``summary_concurrency``,
-            ``summary_reasoning_effort``, ``optimize="full"``) and
-            ``mode="standard"`` then use the SDK default (fast and
-            cheap). ``claude-code/<model>`` (e.g.
+            ``summary_reasoning_effort``, ``optimize="full"``) then uses
+            the SDK default (fast and cheap). ``claude-code/<model>`` (e.g.
             ``claude-code/haiku``) indexes on your own Claude subscription
             through Claude Code, flash mode only, with backend settings
             not applying (``pip install 'pageindex[claude]'``; for your
@@ -617,8 +616,7 @@ class PageIndexClient:
             turned off (Claude Opus 5.5 and Fable under those routes) and
             on any ``claude-code/`` model; the default runs them at
             ``"low"``.
-            Expand keeps the model's own default. A
-            ``mode="standard"`` submit refuses any of the summary knobs.
+            Expand keeps the model's own default.
         use_embedded_toc (bool, optional): Local mode only — whether flash
             indexing consumes the PDF's embedded bookmarks when they look
             trustworthy. Defaults to True.
@@ -688,9 +686,8 @@ class PageIndexClient:
             Cloud documents are always searched with Relevance Search.
         outline (str, optional): Where the outlines of a local library's
             documents are made. ``"local"``, the default with or without a
-            key, is on this machine: by Flash, or with ``mode="standard"`` by
-            your index model. ``"cloud"`` sends each PDF to the PageIndex
-            API, which charges for its outline by the page, as
+            key, is on this machine, by Flash. ``"cloud"`` sends each PDF to
+            the PageIndex API, which charges for its outline by the page, as
             ``submit_document()`` says under ``tier``. It needs a key, from
             ``api_key`` or the ``PAGEINDEX_API_KEY`` environment variable (or
             ``.env``). The document and its outline are kept in ``storage``
@@ -1106,14 +1103,14 @@ class PageIndexClient:
         ``storage_path``. Defaults to Flash indexing: layout-based extraction,
         with no model. With an index model on the client, the tree is also
         refined for retrieval (a deterministic merge, then an LLM expansion
-        pass) and gets node summaries and a document description. Pass
-        ``mode="standard"`` for a full LLM-built tree (slower).
+        pass) and gets node summaries and a document description.
         ``beta_headers`` is cloud-only.
 
         Args:
             file_path (str): Path to the PDF file.
-            mode (str, optional): Local: "flash" (default) or "standard", a
-                full LLM-built tree; neither goes with ``outline="cloud"``.
+            mode (str, optional): Local: "flash" (default), which does not go
+                with ``outline="cloud"``. "standard", a full LLM-built tree, is
+                deprecated and will be removed in a future release.
                 Cloud: None (default), the default cloud pipeline, or
                 "flash".
             beta_headers (list[str], optional): Cloud-only beta feature headers.

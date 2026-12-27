@@ -5642,12 +5642,26 @@ def test_submit_rejects_nan_metadata(local_client):
                                      metadata={"score": float("nan")})
 
 
-def test_submit_flash_empty_structure_points_to_standard(
+@pytest.mark.parametrize("build", [
+    lambda client, pdf: client.submit_document(pdf, mode="standard"),
+    lambda client, pdf: pageindex.page_index(pdf)])
+def test_standard_mode_says_that_it_is_deprecated(
+        local_client, sample_pdf, tmp_path, monkeypatch, build):
+    async def no_model(*args, **kwargs):
+        raise RuntimeError("no model here")
+    monkeypatch.chdir(tmp_path)  # page_index() logs into the working folder
+    monkeypatch.setattr(page_index_module, "tree_parser", no_model)
+    with pytest.warns(FutureWarning, match='Standard mode .*deprecated.*outline="cloud"'):
+        with pytest.raises(Exception, match="no model here"):
+            build(local_client, sample_pdf)
+
+
+def test_submit_flash_empty_structure_points_to_the_cloud(
         local_client, sample_pdf, monkeypatch):
-    """The heading-less hard-fail names its way out: mode='standard'."""
+    """The heading-less hard-fail names its way out: outline="cloud"."""
     monkeypatch.setattr(pageindex.flash, "page_index_flash",
                         lambda pdf, **kwargs: {"structure": []})
-    with pytest.raises(PageIndexAPIError, match="mode='standard'"):
+    with pytest.raises(PageIndexAPIError, match='outline="cloud"'):
         local_client.submit_document(sample_pdf)
 
 
@@ -6101,7 +6115,7 @@ def test_submit_flash_rejects_oversized_flat_tree(local_client, sample_pdf,
         lambda pdf, **kwargs: {"doc_name": "sample.pdf", "toc_source": "pages",
                                "structure": nodes})
     with pytest.raises(PageIndexAPIError,
-                       match="no layout structure.*mode='standard'"):
+                       match='no layout structure.*outline="cloud"'):
         local_client.submit_document(sample_pdf, mode="flash")
 
 

@@ -855,19 +855,18 @@ def test_flash_cli_summary_model_follows_config_chain(monkeypatch, tmp_path):
 def test_flash_cli_rejects_empty_structure(monkeypatch, tmp_path):
     """A PDF flash cannot structure must error like the SDK does, not write
     "structure": [] and exit 0 with a success message."""
-    with pytest.raises(ValueError, match="try --mode standard"):
+    with pytest.raises(ValueError, match='outline="cloud"'):
         _run_flash_cli(monkeypatch, tmp_path, [], [])
     assert not (tmp_path / "results").exists()
 
 
 def test_flash_cli_rejects_oversized_flat_tree(monkeypatch, tmp_path):
-    """The CLI applies the same refusal policy as the local client, worded
-    for its own flag."""
+    """The CLI applies the same refusal policy as the local client."""
     from pageindex.flash.api import FLAT_TREE_MAX_NODES
 
     nodes = [{"title": f"Page {n}", "start_index": n, "end_index": n, "nodes": []}
              for n in range(1, FLAT_TREE_MAX_NODES + 2)]
-    with pytest.raises(ValueError, match="no layout structure.*--mode standard"):
+    with pytest.raises(ValueError, match='no layout structure.*outline="cloud"'):
         _run_flash_cli(monkeypatch, tmp_path, [], nodes, toc_source="pages")
     assert not (tmp_path / "results").exists()
 
@@ -1413,9 +1412,7 @@ def test_flash_rejection_reason():
     oversized = {"structure": [node] * (FLAT_TREE_MAX_NODES + 1),
                  "toc_source": "pages"}
     flat = flash_rejection_reason(oversized)
-    assert "no layout structure" in flat and "mode='standard'" in flat
-    assert "--mode standard" in flash_rejection_reason(
-        oversized, standard_hint="--mode standard")
+    assert "no layout structure" in flat and 'outline="cloud"' in flat
     assert "could not extract" in flash_rejection_reason({"structure": []})
 
 
