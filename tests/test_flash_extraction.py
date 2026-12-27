@@ -865,6 +865,29 @@ def test_flash_cli_uses_a_model_only_when_asked(monkeypatch, tmp_path, argv, sum
     assert (captured["summary"], captured["optimize"]) == (summary, optimize)
 
 
+def test_flash_cli_outline_has_no_levels(monkeypatch, tmp_path):
+    """As the local client's: bookmarks that nest give one level."""
+    import io
+    import json
+    import runpy
+    import sys
+
+    from PyPDF2 import PdfReader, PdfWriter
+    titles = ["Mission", "Fruit", "Pears", "Prices"]
+    writer = PdfWriter()
+    writer.append_pages_from_reader(PdfReader(io.BytesIO(
+        _layout_pdf([(title, _body(title)) for title in titles]))))
+    chapter = writer.add_outline_item("Fruit", 1)
+    writer.add_outline_item("Pears", 2, parent=chapter)
+    writer.add_outline_item("Prices", 3)
+    writer.write(str(tmp_path / "t.pdf"))
+    monkeypatch.setattr(sys, "argv", ["run_pageindex.py", "--pdf_path", str(tmp_path / "t.pdf")])
+    monkeypatch.chdir(tmp_path)
+    runpy.run_path(str(SCRIPT), run_name="__main__")
+    result = json.loads((tmp_path / "results" / "t_structure.json").read_text())
+    assert [node["title"] for node in result["structure"]][-3:] == titles[1:]
+
+
 def test_flash_cli_rejects_empty_structure(monkeypatch, tmp_path):
     """A PDF flash cannot structure must error like the SDK does, not write
     "structure": [] and exit 0 with a success message."""

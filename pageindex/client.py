@@ -465,14 +465,13 @@ class PageIndexClient:
     - **index** — where documents live. With ``storage="cloud"``, or an
       ``api_key`` and nothing that says local, they live in your PageIndex cloud
       account, indexed by the managed pipeline, exactly like the 0.2.x
-      SDK. Otherwise they are indexed on your machine by the open-source
-      pipeline (your own LLM provider key, e.g. ``OPENAI_API_KEY``) and
-      stored in the folder ``storage`` names.
-    - **chat** — who answers. With a chat model configured
-      (``chat_model=`` / ``chat=``), the document-QA agent runs in your
-      process against your own model and credentials — in both index
-      modes. On a cloud client with no chat model, the managed cloud
-      chat answers.
+      SDK. Otherwise they are indexed on your machine, without a model or
+      a key, and stored in the folder ``storage`` names.
+    - **chat** — who answers. With a chat model configured (``chat_model=``
+      / ``chat=``), the document-QA agent runs in your process against your
+      own model and credentials (your provider's key, e.g.
+      ``OPENAI_API_KEY``) — in both index modes. On a cloud client with no
+      chat model, the managed cloud chat answers.
 
     ``api_key`` moves your documents, never your model: ``chat_model``
     always means your own model on your own keys. The fourth combination

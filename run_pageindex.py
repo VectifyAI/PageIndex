@@ -114,6 +114,7 @@ if __name__ == "__main__":
             summary_max_words=args.summary_max_words,
             summary_concurrency=args.summary_concurrency,
             summary_reasoning_effort=args.summary_reasoning_effort,
+            flat=True,
         )
         reason = flash_rejection_reason(toc_with_page_number)
         if reason:
