@@ -318,6 +318,8 @@ client.submit_document("contract.pdf", tier="pro")     # our most accurate model
 client.submit_document("notes.pdf", outline="local")   # this document only
 ```
 
+On the command line it is `pageindex add report.pdf --outline cloud`, with the key in `PAGEINDEX_API_KEY`.
+
 The PDF is sent to the PageIndex API, and deleted there once the document is kept on your machine. It costs from $0.50 to $5 per 1,000 pages by `tier=` and `outline_structure=`, $1 by default.
 
 A PageIndex tree looks like a table of contents optimized for LLMs and agents. With an index model, each node has a summary too:
