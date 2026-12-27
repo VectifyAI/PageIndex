@@ -1,7 +1,7 @@
 """Local documents kept in PageDB, whose collection is a folder of PDFs with folders of
-its own: ``pip install "pageindex[pagedb]"``. The methods are those of local_store's
-DocStore. One PageDB collection is the library and its folders; each of the SDK's
-collections, which have none, is another beside it, named by its id.
+its own. The methods are those of local_store's DocStore. One PageDB collection is the
+library and its folders; each of the SDK's collections, which have none, is another
+beside it, named by its id.
 
 The library may also be one that another program keeps, whose documents may be
 waiting to be processed, or have an outline still being built."""
@@ -207,7 +207,7 @@ def open_library(path) -> PageDBStore:
         raise PageIndexAPIError(f"No library at {store._folder}")
     if not installed():
         raise PageIndexAPIError(
-            'Reading a library needs PageDB: pip install "pageindex[pagedb]"')
+            'Reading a library needs PageDB: pip install pagedb')
     import pagedb
     try:
         store._collection()

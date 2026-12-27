@@ -26,7 +26,7 @@ COLLECTIONS = "collections.json"
 
 def open_store(storage_path):
     """The store at ``storage_path``: a JSON one stays one; a new one is PageDB's
-    when pagedb is installed."""
+    unless this machine has no pagedb."""
     from . import pagedb_store
     plain = DocStore(storage_path)
     folder = pagedb_store.library_path(storage_path)
@@ -37,7 +37,7 @@ def open_store(storage_path):
     if folder.exists():
         raise PageIndexAPIError(
             f"The documents in {folder} are kept in PageDB, which is not installed: "
-            'pip install "pageindex[pagedb]"')
+            'pip install pagedb')
     return plain
 
 
