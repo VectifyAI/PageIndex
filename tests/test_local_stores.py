@@ -443,7 +443,7 @@ def test_the_folders_another_program_made_have_ids(kind, tmp_path):
     if kind == "json":
         pytest.skip("only PageDB libraries are shared")
     import pagedb
-    theirs = pagedb.PageDB(tmp_path / "store" / "pagedb").create_library("documents")
+    theirs = pagedb.PageDB(tmp_path / "store" / "pagedb" / "documents")
     theirs.create_folder("Research/2024")
     client = PageIndexClient(storage_path=str(tmp_path / "store"))
     research, year = (client.get_folder_id(path) for path in ("Research", "Research/2024"))
@@ -460,7 +460,7 @@ def test_the_collections_another_program_made(kind, tmp_path):
         pytest.skip("only PageDB libraries are shared")
     import pagedb
     (tmp_path / "report.pdf").write_bytes(build_pdf([TEXT]))
-    library = pagedb.PageDB(tmp_path / "store" / "pagedb").create_library("documents")
+    library = pagedb.PageDB(tmp_path / "store" / "pagedb" / "documents")
     library.create_collection("Papers", metadata={"owner": "Li"}).add_document(
         tmp_path / "report.pdf", path="2024/report.pdf")
     client = PageIndexClient(storage_path=str(tmp_path / "store"))
@@ -955,8 +955,8 @@ def test_the_metadata_of_a_document_another_program_added(kind, tmp_path):
     import pagedb
     path = tmp_path / "theirs.pdf"
     path.write_bytes(build_pdf([TEXT]))
-    pagedb.PageDB(tmp_path / "store" / "pagedb").create_library(
-        "documents").add_document(path, metadata={"team": "x", "size": 3})
+    pagedb.PageDB(tmp_path / "store" / "pagedb" / "documents").add_document(
+        path, metadata={"team": "x", "size": 3})
     client = PageIndexClient(storage_path=str(tmp_path / "store"))
     theirs = client.get_document_id("theirs.pdf")
     assert client.update_document(theirs, metadata={"size": None, "year": 2024})[
