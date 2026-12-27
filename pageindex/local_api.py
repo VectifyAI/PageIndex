@@ -141,16 +141,7 @@ class LocalAPI:
                 "Failed to submit document: collection_id cannot be combined with "
                 "folder_id.", status_code=400)
         if path is not None:
-            # Ending in a separator, it is a folder, and keeps one to say so.
-            into_folder = str(path).replace("\\", "/").rstrip().endswith("/")
-            path = _collection_path(path, "Failed to submit document")
-            if into_folder:
-                path += "/"
-            elif not path.lower().endswith(".pdf"):
-                raise PageIndexAPIError(
-                    f'Failed to submit document: {path!r} does not end in ".pdf", as the '
-                    f'file does. To put the file in that folder, write path="{path}/".',
-                    status_code=400)
+            path = _place_named(path, "Failed to submit document")
         for name, value in (("outline_structure", outline_structure), ("tier", tier)):
             if value is not None:
                 raise PageIndexAPIError(
@@ -318,45 +309,48 @@ class LocalAPI:
             }, remove_fields(structure, fields=["text"]), pages)
         return job
 
-    def _place(self, collection_id: str, path: str | None, name: str) -> str:
+    def _place(self, collection_id: str, path: str | None, name: str,
+               prefix: str = "Failed to submit document", moved: str | None = None) -> str:
         """The path a file takes in a collection. The last part of it is its file name,
         numbered when taken, unless ``path`` has it: ``path`` may be a folder, ending in
         "/", or None. Refused is a path a document is at, and one that is a folder where
-        a document is or a document where a folder is."""
-        prefix = "Failed to submit document"
-        paths = {_path(meta) for meta in self._documents_in(collection_id)}
+        a document is or a document where a folder is. ``moved`` is the ID of a document
+        that is moved: where it is now is free."""
+        documents = self._documents_in(collection_id)
+        paths = {_path(meta) for meta in documents if meta["id"] != moved}
         if path is None or path.endswith("/"):
             folder = (path or "").lstrip("/")
             taken = {other[len(folder):].partition("/")[0] for other in paths
                      if other.startswith(folder)}
             if path is None:
-                return self._unique_doc_name(name, taken)
-            path = folder + self._numbered(name, taken)
+                return self._unique_doc_name(name, taken, prefix, moved)
+            path = folder + self._numbered(name, taken, prefix)
         if path in paths:
             raise PageIndexAPIError(
                 f"{prefix}: {path!r} is already a document in this collection.",
                 status_code=409)
-        for other in paths:
-            if other.startswith(f"{path}/"):
-                raise PageIndexAPIError(
-                    f"{prefix}: {path!r} is a folder in this collection.",
-                    status_code=409)
+        if any(other.startswith(f"{path}/") for other in paths):
+            raise PageIndexAPIError(
+                f"{prefix}: {path!r} is a folder in this collection.", status_code=409)
+        for other in map(_path, documents):
             if path.startswith(f"{other}/"):
                 raise PageIndexAPIError(
                     f"{prefix}: {other!r} is a document in this collection, so it "
                     "cannot hold one.", status_code=409)
         return path
 
-    def _unique_doc_name(self, name: str, others: Iterable[str] = ()) -> str:
+    def _unique_doc_name(self, name: str, others: Iterable[str] = (),
+                         prefix: str = "Failed to submit document",
+                         moved: str | None = None) -> str:
         """Mirror the cloud upload: a name the library has is numbered. ``others``
         are the names it cannot have either: those at the top of its collection."""
-        return self._numbered(
-            name, {meta.get("name") for meta in self._store.list_metas()}.union(others))
+        return self._numbered(name, {
+            meta.get("name") for meta in self._store.list_metas()
+            if meta["id"] != moved}.union(others), prefix)
 
     @staticmethod
-    def _numbered(name: str, taken: "set[str]") -> str:
-        """``name``, with _1.._99 appended when taken; beyond that the submit is
-        rejected."""
+    def _numbered(name: str, taken: "set[str]", prefix: str) -> str:
+        """``name``, with _1.._99 appended when taken; beyond that it is refused."""
         if name not in taken:
             return name
         for num in range(1, 100):
@@ -364,7 +358,7 @@ class LocalAPI:
             if candidate not in taken:
                 return candidate
         raise PageIndexAPIError(
-            "Failed to submit document: Too many files with similar names. "
+            f"{prefix}: Too many files with similar names. "
             "Please use a different file name."
         )
 
@@ -641,17 +635,29 @@ class LocalAPI:
             for page in self._store.get_pages(doc_id) if page["page_index"] in pages})
 
     def update_document(self, doc_id: str, metadata: dict | None = None,
-                        folder_id: str | None = None) -> dict[str, Any]:
+                        folder_id: str | None = None, collection_id: str | None = None,
+                        path: str | None = None) -> dict[str, Any]:
+        """``path`` is a place in the collection ``collection_id`` names."""
         prefix = "Failed to update document"
+        if collection_id is not None and folder_id is not None:
+            raise PageIndexAPIError(
+                f"{prefix}: collection_id cannot be combined with folder_id.",
+                status_code=400)
+        if path is not None:
+            path = _place_named(path, prefix)
         changes: dict[str, Any] = {}
         with self._store.lock():
             meta = self._require_doc(doc_id, prefix)
             if folder_id is not None:
-                if meta.get("collectionId"):
-                    raise PageIndexAPIError(
-                        f"{prefix}: a document in a collection cannot be moved to a "
-                        "folder.", status_code=400)
                 changes["folderId"] = self._folder_path(folder_id, prefix) or None
+                if meta.get("collectionId"):
+                    changes.update(collectionId=None, path=None, name=self._unique_doc_name(
+                        meta["name"], prefix=prefix, moved=doc_id))
+            elif path is not None or collection_id not in (None, meta.get("collectionId")):
+                self._require_collection(collection_id, prefix)
+                path = self._place(collection_id, path, meta["name"], prefix, doc_id)
+                changes.update(folderId=None, collectionId=collection_id, path=path,
+                               name=path.rpartition("/")[2])
             if metadata is not None:
                 _check_metadata(metadata, prefix)
                 changes["metadata"] = {
@@ -663,7 +669,8 @@ class LocalAPI:
                                meta.get("collectionId"), prefix)
             self._store.update_meta(doc_id, **changes)
         return {"doc_id": doc_id, "metadata": meta.get("metadata"),
-                "folderId": meta.get("folderId")}
+                "folderId": meta.get("folderId"), "collectionId": meta.get("collectionId"),
+                "path": _path(meta)}
 
     def delete_document(self, doc_id: str) -> dict[str, Any]:
         if not self._store.delete_document(doc_id):
@@ -1031,6 +1038,20 @@ def _collection_path(path: str, error_prefix: str) -> str:
             f'{error_prefix}: a path cannot have ".", ".." or a control character '
             f"in it: {path!r}.", status_code=400)
     return "/".join(parts)
+
+
+def _place_named(path: str, error_prefix: str) -> str:
+    """The place in a collection that ``path`` names for a file: ending in a separator,
+    it is a folder, and keeps one to say so."""
+    into_folder = str(path).replace("\\", "/").rstrip().endswith("/")
+    path = _collection_path(path, error_prefix)
+    if into_folder:
+        return path + "/"
+    if not path.lower().endswith(".pdf"):
+        raise PageIndexAPIError(
+            f'{error_prefix}: {path!r} does not end in ".pdf", as the file does. To put '
+            f'the file in that folder, write path="{path}/".', status_code=400)
+    return path
 
 
 def _in_folder(folder_id: str | None, folder: str, recursive: bool) -> bool:
