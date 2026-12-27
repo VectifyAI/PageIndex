@@ -2687,8 +2687,6 @@ def test_get_tree_of_a_document_without_an_outline_says_how_to_build_it(served):
 
 
 def test_outlines_are_built_in_the_cloud(local_client, sample_pdf):
-    with pytest.raises(PageIndexAPIError, match="build_outline is cloud-only"):
-        local_client.build_outline("d")
     with pytest.raises(PageIndexAPIError, match="wait_outline is cloud-only"):
         local_client.wait_outline("d")
     for name, value in (("outline_structure", "flat"), ("tier", "lite")):

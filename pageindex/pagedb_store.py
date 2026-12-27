@@ -83,7 +83,8 @@ class PageDBStore:
         document.move(_path(meta))
         document.update_metadata({_OURS: _encodable({
             key: meta[key] for key in ("description", "createdAt", "metadata", "mode",
-                                       "collectionId") if key in meta})})
+                                       "tier", "outline_structure", "collectionId")
+            if key in meta})})
 
     def update_meta(self, doc_id: str, **changes) -> None:
         document = self._document(doc_id)
@@ -206,6 +207,9 @@ class PageDBStore:
         else:
             picture = row.render(region=box, max_side=max_side, dpi=dpi, format="jpeg")
         return picture.data, picture.media_type
+
+    def pdf(self, doc_id: str) -> Path:
+        return self._document(doc_id).file_path
 
 
 def open_library(path) -> PageDBStore:

@@ -8,7 +8,7 @@ import threading
 import time
 import warnings
 from collections import Counter
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from functools import partial
 from typing import (TYPE_CHECKING, Any, Callable, Iterator, Literal, Mapping,
                     Optional, Sequence, Union, cast, overload)
@@ -323,6 +323,16 @@ def _check_outline(outline, cloud: bool) -> None:
         raise PageIndexAPIError(
             "Cloud documents have their outlines made in the cloud: drop "
             'outline="local", or pass storage="local".')
+
+
+def _serves(read: dict, tier: Optional[str], outline_structure: Optional[str]) -> bool:
+    """Whether the outline read is of the tier or a higher one, and of the structure or
+    hierarchical, where they are named."""
+    tiers = ("lite", "standard", "pro")
+    return (not outline_structure
+            or read["outline_structure"] in (outline_structure, "hierarchical")) and (
+        not tier or tier in tiers and read.get("tier") in tiers
+        and tiers.index(read["tier"]) >= tiers.index(tier))
 
 
 _CloudKey = Union[str, Callable[[], str], None]
@@ -1006,11 +1016,30 @@ class PageIndexClient:
                 "https://developer.pageindex.ai/api-keys.")
         return key
 
-    def _outliner(self):
+    def _outliner(self, needed_by: str = 'outline="cloud"'):
         """What makes a local document's outline in the cloud."""
         from .page_outline import PageOutlineClient
-        return PageOutlineClient(self._library_key('outline="cloud"'),
-                                 base_url=self.BASE_URL)
+        return PageOutlineClient(self._library_key(needed_by), base_url=self.BASE_URL)
+
+    @contextmanager
+    def _cloud_outline(self, tier: Optional[str], outline_structure: Optional[str],
+                       timeout: float, needed_by: str = 'outline="cloud"'):
+        """What makes a PDF's outline in the cloud, given its path, for a local document.
+        On leaving, that is once the outline is kept here, the cloud's copy is deleted.
+        After an error it stays, where the same PDF sent again gets it free."""
+        import requests
+        outliner, jobs = self._outliner(needed_by), []
+
+        def make(pdf: str) -> dict:
+            jobs.append(outliner.outline(
+                pdf, tier=cast(Any, tier), outline_structure=cast(Any, outline_structure),
+                format="json", timeout=timeout))
+            return jobs[-1]
+
+        yield make
+        for job in jobs:
+            with suppress(PageIndexAPIError, requests.RequestException):
+                outliner.delete_outline(job["id"])  # else the cloud does in 7 days
 
     def _searching_with(self, search: str) -> "PageIndexClient":
         """This client with another ``search``, over the same documents."""
@@ -1200,22 +1229,8 @@ class PageIndexClient:
             collection_id=collection_id, **placed)
         if cloud or (outline or self._outline) != "cloud":
             return upload(outline_structure=outline_structure, tier=tier)
-        import requests
-        outliner, jobs = self._outliner(), []
-
-        def headings(pdf: str) -> list[dict]:
-            jobs.append(outliner.outline(
-                pdf, tier=tier, outline_structure=outline_structure, format="json",
-                timeout=timeout))
-            return jobs[0]["result"]["outline"]
-
-        document = upload(headings=headings)
-        # Now that it is kept here. After an error it stays in the cloud, where the
-        # same PDF submitted again gets it free.
-        for job in jobs:
-            with suppress(PageIndexAPIError, requests.RequestException):
-                outliner.delete_outline(job["id"])  # else the cloud does in 7 days
-        return document
+        with self._cloud_outline(tier, outline_structure, timeout) as make:
+            return upload(cloud_outline=make)
 
     def _folder_at(self, path: str, folder_id: Optional[str]) -> Optional[str]:
         """The ID of the library's folder at path, None for the library itself."""
@@ -1505,8 +1520,8 @@ class PageIndexClient:
         format: Literal["json", "text"] = "text",
     ) -> dict[str, Any]:
         """
-        Build a cloud document's outline; ``get_outline()`` and ``get_tree()``
-        then return it. Without ``outline_structure`` and ``tier``, a
+        Build a document's outline in the cloud; ``get_outline()`` and
+        ``get_tree()`` then return it. Without ``outline_structure`` and ``tier``, a
         document that has none, as one uploaded for Page Search, Page
         Extract, Page Classify or Page Split, gets a flat standard one, and
         any other is left as it is. With either, the document's outline is
@@ -1519,7 +1534,14 @@ class PageIndexClient:
         when not, as pro flat over standard hierarchical ($3). A document
         uploaded with ``mode="flash"`` has no outline: the one named
         replaces its tree.
-        Cloud-only: local mode raises PageIndexAPIError.
+
+        A local document's PDF is sent to the PageIndex API, as
+        ``submit_document(outline="cloud")`` sends it, and the outline made
+        there replaces the document's own. It needs a key. The document keeps
+        its ID, and stays on this machine. An outline the cloud made for it
+        before is free here too, on the same terms; any other is charged in
+        full, and one made on this machine is always replaced. The summaries
+        go with the outline they were in: an index model writes new ones.
 
         Args:
             doc_id (str): Document ID. One still processing, and one whose
@@ -1531,7 +1553,8 @@ class PageIndexClient:
                 ``timeout`` seconds; raises PageIndexAPIError if it could not
                 be built or is not done in time (it goes on in the cloud).
                 False returns at once: ``wait_outline()`` waits later, given
-                the same ``outline_structure`` and ``tier``.
+                the same ``outline_structure`` and ``tier``. Local: built in
+                this call, so this changes nothing.
             timeout (float): Seconds to wait. Defaults to 30 minutes.
             tier (str, optional): What finds the headings. "lite", flat only,
                 reads the PDF's text layer with Flash and no model, at $0.50
@@ -1547,10 +1570,18 @@ class PageIndexClient:
             "queued", "processing" or "completed". Both carry 'usage', what
             the build costs, for a caller who pays in credits.
         """
-        api = self._require_cloud(
-            "build_outline is cloud-only — a local document is indexed when "
-            "it is submitted.")
         _known_format(format)
+        if not getattr(self, "api_key", None):
+            read = self.get_outline(doc_id, format)
+            if read["tier"] and _serves(
+                    read, tier or ("standard" if outline_structure else None),
+                    outline_structure):
+                return read
+            with self._cloud_outline(
+                    tier, outline_structure, timeout, "build_outline()") as make:
+                job = self._api.build_outline(doc_id, make)
+            return {**self.get_outline(doc_id, format), "usage": job["usage"]}
+        api = cast(Any, self._api)
         built = api.build_outline(doc_id, outline_structure, tier)
         if not wait:
             return built
@@ -1590,9 +1621,8 @@ class PageIndexClient:
                 of the document's own: "flat" lists the headings at one
                 level, a hierarchical outline serving as the flat one;
                 "hierarchical" nests them, each with its level, and raises
-                PageIndexAPIError for a document whose outline is flat. For a
-                cloud document ``build_outline(doc_id, "hierarchical")``
-                builds it.
+                PageIndexAPIError for a document whose outline is flat:
+                ``build_outline(doc_id, "hierarchical")`` builds it.
 
         Returns:
             dict: {'doc_id', 'status', 'index_status', 'outline_structure',
@@ -1605,7 +1635,7 @@ class PageIndexClient:
             hierarchical, the index model split a long section, or an
             earlier release made it. 'tier' is "lite",
             "standard" or "pro", or None for a tree that is no outline and
-            for a local document.
+            for one made on this machine.
             While an outline is being built, 'index_status' is "queued" or
             "processing". A document that has no outline raises
             PageIndexAPIError: ``build_outline()`` builds it.
@@ -1623,13 +1653,10 @@ class PageIndexClient:
         if outline_structure and read.get("result"):
             from .utils import outline_text
             if outline_structure == "hierarchical" and read.get("outline_structure") == "flat":
-                from .cloud_api import CloudAPI
                 raise PageIndexAPIError(
-                    f"Document '{doc_id}' has a flat outline. " + (
-                        "Build the hierarchical one with build_outline(doc_id, "
-                        "\"hierarchical\")." if isinstance(self._api, CloudAPI) else
-                        "The cloud makes a hierarchical one: submit_document(file, "
-                        "outline=\"cloud\", outline_structure=\"hierarchical\")."))
+                    f"Document '{doc_id}' has a flat outline. Build the "
+                    "hierarchical one with build_outline(doc_id, "
+                    "\"hierarchical\").")
             outline = read["result"]["outline"]
             if outline_structure == "flat":
                 outline = [{"title": h["title"], "page": h["page"]} for h in outline]
@@ -1709,18 +1736,12 @@ class PageIndexClient:
                 f"The outline could not be built (doc_id: {doc_id}, "
                 f"index_status: {index_status}).")
         read = read or api.get_outline(doc_id, format)
-        if outline_structure or tier:
-            tiers = ("lite", "standard", "pro")
-            built_tier = read.get("tier")
-            if (outline_structure and read["outline_structure"]
-                    not in (outline_structure, "hierarchical")) or (
-                    tier and (built_tier not in tiers
-                              or tiers.index(built_tier) < tiers.index(tier))):
-                named = " ".join(filter(None, (tier, outline_structure)))
-                raise PageIndexAPIError(
-                    f"The {named} outline could not be built "
-                    f"(doc_id: {doc_id}); the document keeps the outline it "
-                    "had.")
+        if not _serves(read, tier, outline_structure):
+            named = " ".join(filter(None, (tier, outline_structure)))
+            raise PageIndexAPIError(
+                f"The {named} outline could not be built "
+                f"(doc_id: {doc_id}); the document keeps the outline it "
+                "had.")
         return read
 
     def is_retrieval_ready(self, doc_id: str) -> bool:
