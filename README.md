@@ -323,6 +323,8 @@ client.submit_document("report.pdf", outline="cloud")                # in the cl
 client.submit_document("contract.pdf", outline="cloud", tier="pro")  # by our most accurate model
 client.submit_document("manual.pdf", outline="cloud", outline_structure="hierarchical")  # with levels
 
+client.build_outline(doc_id, "hierarchical")                         # for a document you have already
+
 client = PageIndexClient(storage="local", api_key="YOUR_API_KEY", outline="cloud")  # every document's
 ```
 
