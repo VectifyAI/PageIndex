@@ -370,7 +370,8 @@ class LocalAPI:
 
     def _index_flash(self, file_path: str,
                      outline: dict | None = None) -> tuple[list, str | None]:
-        """Flash's tree, or the ``outline`` given as it is, with its summaries."""
+        """Flash's headings at one level, or the ``outline`` given as it is, with
+        its summaries."""
         from .flash import page_index_flash
         from .flash.api import flash_rejection_reason
         from .utils import (create_clean_structure_for_description,
@@ -384,7 +385,7 @@ class LocalAPI:
                                   summary_max_words=self._summary_max_words,
                                   summary_reasoning_effort=self._summary_reasoning_effort,
                                   use_embedded_toc=self._use_embedded_toc,
-                                  outline=outline)
+                                  outline=outline, flat=outline is None)
         structure = result.get("structure", [])
         reason = flash_rejection_reason(result) if outline is None else None
         if reason:
@@ -422,20 +423,24 @@ class LocalAPI:
         return self._completed_envelope(doc_id, result, meta)
 
     def get_outline(self, doc_id: str, format: str = "json") -> dict[str, Any]:
-        """The document's tree as a hierarchical outline, in the cloud's shape."""
+        """The document's tree as an outline, in the cloud's shape: flat unless a
+        heading has one below it."""
         from .utils import outline_headings, outline_text
         meta = self._require_doc(doc_id, "Failed to get outline")
         outline = list(outline_headings(self._require_data(
             self._store.get_tree(doc_id), "Failed to get outline")))
+        flat = all(heading["level"] == 1 for heading in outline)
+        if flat:
+            outline = [{"title": h["title"], "page": h["page"]} for h in outline]
         return {
             "doc_id": doc_id,
             "status": "completed",
             "index_status": "completed",
-            "outline_structure": "hierarchical",
+            "outline_structure": "flat" if flat else "hierarchical",
             "tier": None,
             "result": {
                 "pages": meta.get("pageNum"),
-                "outline": (outline_text(outline, flat=False)
+                "outline": (outline_text(outline, flat)
                             if format == "text" else outline),
             },
         }

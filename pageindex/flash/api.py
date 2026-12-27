@@ -5,7 +5,7 @@ from __future__ import annotations
 import numbers
 from io import BytesIO
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Iterator
 
 import pypdfium2 as pdfium
 
@@ -166,6 +166,20 @@ def _add_preface(structure: list[dict], lines: list[list[str]]) -> None:
                          "end_index": first["start_index"] - (1 if opens else 0)})
 
 
+def _at_one_level(nodes: list[dict]) -> Iterator[dict]:
+    """Every heading in reading order, without children, over its own pages. An
+    intro node names no heading: its pages go to its parent."""
+    from ..utils import is_intro
+    for node in nodes:
+        children = node.pop("nodes", None) or []
+        if children and is_intro(node, children[0]):
+            node["end_index"] = children.pop(0)["end_index"]
+        elif children:
+            node["end_index"] = max(node["start_index"], children[0]["start_index"])
+        yield node
+        yield from _at_one_level(children)
+
+
 def flash_rejection_reason(result: dict) -> str | None:
     """Why a managed pipeline should refuse this flash result, or None to accept it.
 
@@ -191,8 +205,8 @@ def page_index_flash(pdf, summary=True, summary_model=None,
                      optimize: str | bool | None = None, optimize_expand=None,
                      optimize_model=None, summary_concurrency=None,
                      use_embedded_toc=True, summary_max_words=None,
-                     summary_reasoning_effort=None, outline=None) -> dict:
-    """Build a PageIndex tree structure from a PDF using layout statistics. The tree extraction itself uses no LLM; by default an LLM writes node summaries and expands the tree (``summary=False, optimize=False`` runs fully LLM-free). Args: pdf: path to a PDF file (``str`` or ``pathlib.Path``) or an in-memory binary stream (``io.BytesIO``). summary: if True, generate LLM summaries for each node (requires ``summary_model``). summary_model: the LLM model identifier to use for summary generation. optimize: ``"full"`` for merge + LLM expand (a model unreachable after the retry ladder — a missing credential included — fails the run loudly from expand itself; a per-prompt rejection leaves just that node collapsed), ``"merge"`` for deterministic merge only, ``False`` to disable. ``True`` is accepted as ``"full"`` for backward compatibility; defaults to ``"full"``. Expand needs readable page text, so a bookmark-only or scanned PDF runs the merge half only (``expands`` reports 0). optimize_expand: deprecated — use ``optimize``. Honored only when ``optimize`` is not passed (or is the legacy ``True``): ``False`` maps to ``"merge"``, ``True`` to ``"full"``. optimize_model: the LLM model for expand (defaults to the summary model). summary_concurrency: cap on simultaneous indexing model calls per lane: the summaries, and expand up to its own ceiling of 32 (the lanes overlap, so up to cap + min(32, cap) calls run at once); None uses the library defaults (128 and 32). use_embedded_toc: if True, consume the PDF's embedded bookmarks when trustworthy: deep bookmarks become the frame and the detected sections they lack are grafted back in after noise filtering, coarse ones become the chapter frame with detected nodes re-hung under them (deeper sparse entries are filled in when the page text confirms them, and garbled extracted titles are repaired from the bookmark strings), garbage ones are ignored. On by default; pass False for the pure detected structure. summary_max_words: word cap each model-written node summary is asked to stay within (a leaf shorter than that keeps its raw text); None uses the library default (150). summary_reasoning_effort: the reasoning effort sent with each summary call (``"none"``, ``"low"``, ``"high"``, ...; a level LiteLLM's model map says the model doesn't take raises before any model call, as chat does, a model LiteLLM doesn't know on an OpenAI-format API, ``azure/`` or a provider LiteLLM lists as OpenAI-compatible, gets it as is (a level LiteLLM drops even then raises too), and one it doesn't know elsewhere, ``openai/`` included, goes as LiteLLM takes it, which may drop the effort unless LiteLLM's published map knows the model; a global ``litellm.drop_params = True`` turns these checks off, and LiteLLM then drops a level the model doesn't take, unseen); None sends the least thinking the model takes, trying ``"none"``, ``"minimal"``, ``"low"`` in turn (a Claude model under ``anthropic/``, ``bedrock/``, ``vertex_ai/``, ``azure_ai/`` or ``databricks/``: ``thinking`` ``disabled``, then ``between_tools``, then ``"low"``), skipping a level LiteLLM would not send or its model map says the model doesn't take, ``"minimal"`` tried only where the map lists it, and steps past a level the server refuses (HTTP 400 or 422) once a prompt goes through without it (never on ``claude-code/``, whose effort is checked up front). ``"none"`` also raises on a model whose thinking can't be turned off (Claude Opus 5.5 and Fable under ``anthropic/``, ``bedrock/``, ``vertex_ai/``, ``azure_ai/`` or ``databricks/``) and on any ``claude-code/`` model; the default runs them at ``"low"``. Expand keeps the model's own default. outline: an outline made elsewhere, ``{"structure", "page_texts"}``, to go on with in place of the one this finds; ``pdf`` is then not read. Returns: dict with keys ``doc_name``, ``doc_title``, ``structure`` (a list of ``{"title", "node_id", "start_index", "end_index"}`` dicts; ``"nodes"`` holds the children where there are any and ``"summary"`` appears when summaries ran; page indexes are 1-based; a hierarchy that starts after page 1 is preceded by a ``Preface`` node covering the pages before it, and the first section's page too unless that heading opens it; a parent whose first child starts on a later page opens with a child titled ``"<parent title> (intro)"`` holding the pages before it; a parent's range and summary cover its whole subtree) and ``has_abstract_or_references_section`` (True when a top-level entry is an abstract or references heading). ``toc_source`` says where the structure came from: ``"detected"`` (layout), ``"bookmarks"`` (the embedded outline), ``"hybrid"`` (bookmarks framing the detected sections), ``"pages"`` (no hierarchy found, so one node per page titled ``Page N``; left unsummarized and unoptimized when there are more than ``FLAT_TREE_MAX_NODES`` pages, a size the local client and CLI refuse) or ``"unreadable"`` (no page carries text; ``structure`` is empty). With ``optimize`` an ``optimize`` key reports merge/expand counts and before/after search-cost metrics; a refused flat tree carries neither it nor node summaries. """
+                     summary_reasoning_effort=None, outline=None, flat=False) -> dict:
+    """Build a PageIndex tree structure from a PDF using layout statistics. The tree extraction itself uses no LLM; by default an LLM writes node summaries and expands the tree (``summary=False, optimize=False`` runs fully LLM-free). Args: pdf: path to a PDF file (``str`` or ``pathlib.Path``) or an in-memory binary stream (``io.BytesIO``). summary: if True, generate LLM summaries for each node (requires ``summary_model``). summary_model: the LLM model identifier to use for summary generation. optimize: ``"full"`` for merge + LLM expand (a model unreachable after the retry ladder — a missing credential included — fails the run loudly from expand itself; a per-prompt rejection leaves just that node collapsed), ``"merge"`` for deterministic merge only, ``False`` to disable. ``True`` is accepted as ``"full"`` for backward compatibility; defaults to ``"full"``. Expand needs readable page text, so a bookmark-only or scanned PDF runs the merge half only (``expands`` reports 0). optimize_expand: deprecated — use ``optimize``. Honored only when ``optimize`` is not passed (or is the legacy ``True``): ``False`` maps to ``"merge"``, ``True`` to ``"full"``. optimize_model: the LLM model for expand (defaults to the summary model). summary_concurrency: cap on simultaneous indexing model calls per lane: the summaries, and expand up to its own ceiling of 32 (the lanes overlap, so up to cap + min(32, cap) calls run at once); None uses the library defaults (128 and 32). use_embedded_toc: if True, consume the PDF's embedded bookmarks when trustworthy: deep bookmarks become the frame and the detected sections they lack are grafted back in after noise filtering, coarse ones become the chapter frame with detected nodes re-hung under them (deeper sparse entries are filled in when the page text confirms them, and garbled extracted titles are repaired from the bookmark strings), garbage ones are ignored. On by default; pass False for the pure detected structure. summary_max_words: word cap each model-written node summary is asked to stay within (a leaf shorter than that keeps its raw text); None uses the library default (150). summary_reasoning_effort: the reasoning effort sent with each summary call (``"none"``, ``"low"``, ``"high"``, ...; a level LiteLLM's model map says the model doesn't take raises before any model call, as chat does, a model LiteLLM doesn't know on an OpenAI-format API, ``azure/`` or a provider LiteLLM lists as OpenAI-compatible, gets it as is (a level LiteLLM drops even then raises too), and one it doesn't know elsewhere, ``openai/`` included, goes as LiteLLM takes it, which may drop the effort unless LiteLLM's published map knows the model; a global ``litellm.drop_params = True`` turns these checks off, and LiteLLM then drops a level the model doesn't take, unseen); None sends the least thinking the model takes, trying ``"none"``, ``"minimal"``, ``"low"`` in turn (a Claude model under ``anthropic/``, ``bedrock/``, ``vertex_ai/``, ``azure_ai/`` or ``databricks/``: ``thinking`` ``disabled``, then ``between_tools``, then ``"low"``), skipping a level LiteLLM would not send or its model map says the model doesn't take, ``"minimal"`` tried only where the map lists it, and steps past a level the server refuses (HTTP 400 or 422) once a prompt goes through without it (never on ``claude-code/``, whose effort is checked up front). ``"none"`` also raises on a model whose thinking can't be turned off (Claude Opus 5.5 and Fable under ``anthropic/``, ``bedrock/``, ``vertex_ai/``, ``azure_ai/`` or ``databricks/``) and on any ``claude-code/`` model; the default runs them at ``"low"``. Expand keeps the model's own default. outline: an outline made elsewhere, ``{"structure", "page_texts"}``, to go on with in place of the one this finds; ``pdf`` is then not read. flat: if True, the headings found are all at one level, as the PageIndex API's ``lite`` outlines have them: the text layer tells which lines are headings better than how they nest. ``optimize="full"`` still splits a long section into children. Returns: dict with keys ``doc_name``, ``doc_title``, ``structure`` (a list of ``{"title", "node_id", "start_index", "end_index"}`` dicts; ``"nodes"`` holds the children where there are any and ``"summary"`` appears when summaries ran; page indexes are 1-based; a hierarchy that starts after page 1 is preceded by a ``Preface`` node covering the pages before it, and the first section's page too unless that heading opens it; a parent whose first child starts on a later page opens with a child titled ``"<parent title> (intro)"`` holding the pages before it; a parent's range and summary cover its whole subtree) and ``has_abstract_or_references_section`` (True when a top-level entry is an abstract or references heading). ``toc_source`` says where the structure came from: ``"detected"`` (layout), ``"bookmarks"`` (the embedded outline), ``"hybrid"`` (bookmarks framing the detected sections), ``"pages"`` (no hierarchy found, so one node per page titled ``Page N``; left unsummarized and unoptimized when there are more than ``FLAT_TREE_MAX_NODES`` pages, a size the local client and CLI refuse) or ``"unreadable"`` (no page carries text; ``structure`` is empty). With ``optimize`` an ``optimize`` key reports merge/expand counts and before/after search-cost metrics; a refused flat tree carries neither it nor node summaries. """
     for name, value in (("summary_concurrency", summary_concurrency),
                         ("summary_max_words", summary_max_words)):
         if value is not None and not (isinstance(value, numbers.Integral) and int(value) >= 1):
@@ -217,7 +231,8 @@ def page_index_flash(pdf, summary=True, summary_model=None,
     with claude_code_workflows(prewarm=prewarm):
         return _page_index_flash(pdf, summary, summary_model, optimize, optimize_expand,
                                  optimize_model, summary_concurrency, use_embedded_toc,
-                                 summary_max_words, summary_reasoning_effort, outline)
+                                 summary_max_words, summary_reasoning_effort, outline,
+                                 flat)
 
 
 def _refuse_effort(model, effort):
@@ -255,7 +270,7 @@ def _extract(pdf, use_embedded_toc) -> dict:
 
 def _page_index_flash(pdf, summary, summary_model, optimize, optimize_expand,
                       optimize_model, summary_concurrency, use_embedded_toc,
-                      summary_max_words, summary_reasoning_effort, outline):
+                      summary_max_words, summary_reasoning_effort, outline, flat):
     if optimize_expand is not None:
         import warnings
         warnings.warn(
@@ -278,6 +293,10 @@ def _page_index_flash(pdf, summary, summary_model, optimize, optimize_expand,
         from ..utils import start_learning_if_effort_dropped
         start_learning_if_effort_dropped(summary_model)  # downloads while the PDF is read
     result = _extract(pdf, use_embedded_toc) if outline is None else outline
+    if flat:
+        from ..utils import write_node_id
+        result["structure"] = list(_at_one_level(result["structure"]))
+        write_node_id(result["structure"])
     structure = result["structure"]
     if result.get("toc_source") == "pages" and len(structure) > FLAT_TREE_MAX_NODES:
         # the managed pipelines refuse a flat tree this size; skip the model passes

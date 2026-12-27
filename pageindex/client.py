@@ -687,7 +687,8 @@ class PageIndexClient:
             Cloud documents are always searched with Relevance Search.
         outline (str, optional): Where the outlines of a local library's
             documents are made. ``"local"``, the default with or without a
-            key, is on this machine, by Flash. ``"cloud"`` sends each PDF to
+            key, is on this machine, by Flash, and free: the headings at one
+            level, as the cloud's "lite" tier finds them. ``"cloud"`` sends each PDF to
             the PageIndex API, which charges for its outline by the page, as
             ``submit_document()`` says under ``tier``. It needs a key, from
             ``api_key`` or the ``PAGEINDEX_API_KEY`` environment variable (or
@@ -1575,7 +1576,7 @@ class PageIndexClient:
     ) -> dict[str, Any]:
         """
         Get a document's outline: its headings, in reading order. A local
-        document's is its tree's headings, each at its depth.
+        document's is its tree's headings.
 
         Args:
             doc_id (str): Document ID.
@@ -1589,8 +1590,9 @@ class PageIndexClient:
                 of the document's own: "flat" lists the headings at one
                 level, a hierarchical outline serving as the flat one;
                 "hierarchical" nests them, each with its level, and raises
-                PageIndexAPIError for a cloud document whose outline is
-                flat: ``build_outline(doc_id, "hierarchical")`` builds it.
+                PageIndexAPIError for a document whose outline is flat. For a
+                cloud document ``build_outline(doc_id, "hierarchical")``
+                builds it.
 
         Returns:
             dict: {'doc_id', 'status', 'index_status', 'outline_structure',
@@ -1598,8 +1600,10 @@ class PageIndexClient:
             page count and the headings, one string, or with format="json"
             a list, each {'title', 'level', 'page'}, without 'level' when
             'outline_structure' is "flat". 'outline_structure' is "flat",
-            "hierarchical", or None for a cloud tree that is no outline;
-            a local document's is "hierarchical". 'tier' is "lite",
+            "hierarchical", or None for a cloud tree that is no outline.
+            A local document's is "flat" unless the cloud made it
+            hierarchical, the index model split a long section, or an
+            earlier release made it. 'tier' is "lite",
             "standard" or "pro", or None for a tree that is no outline and
             for a local document.
             While an outline is being built, 'index_status' is "queued" or
@@ -1619,10 +1623,13 @@ class PageIndexClient:
         if outline_structure and read.get("result"):
             from .utils import outline_text
             if outline_structure == "hierarchical" and read.get("outline_structure") == "flat":
+                from .cloud_api import CloudAPI
                 raise PageIndexAPIError(
-                    f"Document '{doc_id}' has a flat outline. Build the "
-                    "hierarchical one with build_outline(doc_id, "
-                    "\"hierarchical\").")
+                    f"Document '{doc_id}' has a flat outline. " + (
+                        "Build the hierarchical one with build_outline(doc_id, "
+                        "\"hierarchical\")." if isinstance(self._api, CloudAPI) else
+                        "The cloud makes a hierarchical one: submit_document(file, "
+                        "outline=\"cloud\", outline_structure=\"hierarchical\")."))
             outline = read["result"]["outline"]
             if outline_structure == "flat":
                 outline = [{"title": h["title"], "page": h["page"]} for h in outline]
