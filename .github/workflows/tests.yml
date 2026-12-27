@@ -35,10 +35,13 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
-      # "without" is the default install; "with" adds the optional extras
+      # "with" adds the optional extras; "without" takes away pagedb, as on a
+      # machine it has no wheel for
       - run: pip install -r requirements.txt pytest
       - if: matrix.agent-frameworks == 'with'
-        run: pip install claude-agent-sdk anthropic "pagedb>=0.1.0a4"
+        run: pip install claude-agent-sdk anthropic
+      - if: matrix.agent-frameworks == 'without'
+        run: pip uninstall -y pagedb
       - if: matrix.pdfium == '4'
         run: pip install "pypdfium2<5"
       - run: python -m pytest -q
