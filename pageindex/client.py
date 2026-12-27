@@ -3699,7 +3699,7 @@ class PageIndexClient:
                            **entry} for i, entry in enumerate(entries, 1)],
         }
 
-    def convert_to_pagedb(self, pdfs: Optional[Union[str, os.PathLike]] = None,
+    def convert_to_pagedb(self, files_dir: Optional[Union[str, os.PathLike]] = None,
                           ) -> dict[str, Any]:
         """
         Local-only: move a library kept in JSON files to PageDB, whose Keyword
@@ -3717,17 +3717,18 @@ class PageIndexClient:
         files afterwards is not in it.
 
         Args:
-            pdfs (str or os.PathLike, optional): A folder, searched with its
-                sub-folders, that has the PDFs of documents submitted with
-                0.8.13 or earlier, which kept no PDF. Each is found by the
-                name and the pages it was submitted with.
+            files_dir (str or os.PathLike, optional): The folder on your disk,
+                searched with its sub-folders, that has the original files of
+                documents submitted with 0.8.13 or earlier, which kept no
+                copy; not the library's own folder. Each is found by the name
+                and the pages it was submitted with.
 
         Returns:
             dict: {'document_count': N}, the documents converted.
         """
         if getattr(self, "api_key", None):
             raise PageIndexAPIError("convert_to_pagedb() is local-only.")
-        return cast(Any, self._api).convert_to_pagedb(pdfs)
+        return cast(Any, self._api).convert_to_pagedb(files_dir)
 
     def library_context(self) -> str:
         """

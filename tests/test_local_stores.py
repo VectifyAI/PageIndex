@@ -188,7 +188,7 @@ def test_documents_without_a_pdf_are_converted_with_those_given(json_client, tmp
     for kept in (tmp_path / "store").rglob("document.pdf"):
         kept.unlink()
     before = _library(client)
-    with pytest.raises(PageIndexAPIError, match=r"2 of its documents.*pdfs=.*report"):
+    with pytest.raises(PageIndexAPIError, match=r"2 of its documents.*files_dir=.*report"):
         client.convert_to_pagedb()
     # Another PDF of that name, and one that is none, are not the one submitted.
     (given / "report.pdf").rename(given / "older" / "report.pdf")
@@ -196,13 +196,13 @@ def test_documents_without_a_pdf_are_converted_with_those_given(json_client, tmp
     (given / "report_1.pdf").write_text("no PDF")
     (given / "older" / "report.pdf").rename(tmp_path / "aside.pdf")
     with pytest.raises(PageIndexAPIError, match="2 of its documents"):
-        client.convert_to_pagedb(pdfs=given)
+        client.convert_to_pagedb(files_dir=given)
     with pytest.raises(PageIndexAPIError, match="no folder at"):
-        client.convert_to_pagedb(pdfs=given / "missing")
+        client.convert_to_pagedb(files_dir=given / "missing")
     assert _library(client) == before and not list((tmp_path / "store").glob("pagedb*"))
 
     (tmp_path / "aside.pdf").rename(given / "older" / "report.pdf")
-    assert client.convert_to_pagedb(pdfs=given) == {"document_count": 2}
+    assert client.convert_to_pagedb(files_dir=given) == {"document_count": 2}
     assert _library(client) == before
     assert client.page_image(before[0][0]["id"], 2)
 
