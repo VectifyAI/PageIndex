@@ -673,31 +673,31 @@ class LocalAPI:
                 "folderId": meta.get("folderId"), "collectionId": meta.get("collectionId"),
                 "path": _path(meta)}
 
-    def convert_to_pagedb(self, pdfs: str | None = None) -> dict[str, Any]:
-        """``pdfs`` is a folder with the PDFs the library did not keep."""
+    def convert_to_pagedb(self, files_dir: str | None = None) -> dict[str, Any]:
+        """``files_dir`` is a folder with the submitted files the library did not keep."""
         from . import pagedb_store
         prefix = "Failed to convert the library"
         if not isinstance(self._store, DocStore):
             return {"document_count": 0}
         if not pagedb_store.installed():
             raise PageIndexAPIError(f"{prefix}: PageDB is not installed: pip install pagedb")
-        if pdfs is not None and not Path(pdfs).expanduser().is_dir():
-            raise PageIndexAPIError(f"{prefix}: no folder at {pdfs}")
+        if files_dir is not None and not Path(files_dir).expanduser().is_dir():
+            raise PageIndexAPIError(f"{prefix}: no folder at {files_dir}")
         with self._store.lock():
             store, metas = open_store(self._store._root), []
             if isinstance(store, DocStore):  # another process may have converted it
                 metas = store.list_metas()
                 given = [(sanitize_filename(path.name), path)
-                         for path in sorted(Path(pdfs).expanduser().rglob("*"))
-                         if path.suffix.lower() == ".pdf"] if pdfs is not None else []
+                         for path in sorted(Path(files_dir).expanduser().rglob("*"))
+                         if path.suffix.lower() == ".pdf"] if files_dir is not None else []
                 found = {meta["id"]: self._pdf_of(meta, given, prefix) for meta in metas}
                 missing = [_path(meta) for meta in metas if found[meta["id"]] is None]
                 if missing:
                     raise PageIndexAPIError(
                         f"{prefix}: PageDB keeps the PDFs, and the library does not have "
                         f"those of {len(missing)} of its documents, submitted before PDFs "
-                        "were kept. Pass the folder they are in as pdfs=, under the names and "
-                        "with the pages they were submitted with, or delete these "
+                        "were kept. Pass the folder they are in as files_dir=, under the names "
+                        "and with the pages they were submitted with, or delete these "
                         f"documents first: {', '.join(missing[:20])}"
                         + (", …" if missing[20:] else ""))
                 store = pagedb_store.convert(store, found)
