@@ -1,8 +1,5 @@
-"""Local documents kept in PageDB, whose collection is a folder of PDFs with folders of
-its own. The methods are those of local_store's DocStore. One PageDB collection is the
-whole library, as PageDB scores a page against the others of its collection only: what
-is in one of the SDK's collections is under a folder named by its id, which ``folders``
-leaves out.
+"""Local documents kept in PageDB, one of whose libraries has the documents, folders and
+collections. The methods are those of local_store's DocStore.
 
 The library may also be one that another program keeps, whose documents may be
 waiting to be processed, or have an outline still being built."""
@@ -18,8 +15,7 @@ from pathlib import Path
 
 from .errors import PageIndexAPIError
 from .local_search import without_common_words
-from .local_store import (COLLECTIONS, FOLDER_DETAILS, PAGE_SIDE, _read_list, _write_json_atomic,
-                          locked)
+from .local_store import PAGE_SIDE, locked
 
 #: The key in a PageDB document's metadata for what this SDK keeps of its own. It
 #: is there and empty while the document is being submitted.
@@ -45,16 +41,19 @@ class PageDBStore:
 
     def __init__(self, folder: Path):
         self._folder = folder
-        self._collections = folder.parent / COLLECTIONS
-        self._folder_details = folder.parent / FOLDER_DETAILS
 
     def exists(self) -> bool:
         return (self._folder / "collection.db").is_file()
 
-    def _collection(self):
+    def _library(self):
         import pagedb
-        return pagedb.PageDB(self._folder.parent).create_collection(
+        return pagedb.PageDB(self._folder.parent).create_library(
             self._folder.name, exist_ok=True)
+
+    def _place(self, collection_id: "str | None"):
+        """The collection, or the library itself, whose documents are in none."""
+        library = self._library()
+        return library.get_collection(collection_id) if collection_id else library
 
     def _document(self, doc_id: str):
         """The document, or None when there is none, or none yet."""
@@ -62,7 +61,7 @@ class PageDBStore:
             return None
         import pagedb
         try:
-            document = self._collection().get_document(doc_id)
+            document = self._library().get_document(doc_id)
         except pagedb.NotFoundError:
             return None
         return None if document.metadata.get(_OURS) == {} else document
@@ -72,35 +71,33 @@ class PageDBStore:
 
     # ── documents ──
     def add_pdf(self, doc_id: str, pdf: str) -> "list[str] | None":
-        collection = self._collection()
+        library = self._library()
         # name_fields: found by its description beside its file name, not by the PDF's own
         # title, PageDB's default, which is often a number or that of another file.
-        collection.configure(max_side=PAGE_SIDE, name_fields=[f"{_OURS}.description"])
-        document = collection.add_document(
+        library.configure(max_side=PAGE_SIDE, name_fields=[f"{_OURS}.description"])
+        document = library.add_document(
             pdf, id=doc_id, path=f"{doc_id}.pdf", metadata={_OURS: {}})
         return [page.text or "" for page in document]
 
     def save_document(self, doc_id: str, meta: dict, tree: list, pages: list) -> None:
         """Of the document ``add_pdf`` left: PageDB has the pages already."""
-        document = self._collection().get_document(doc_id)
+        document = self._library().get_document(doc_id)
         document.set_outline(_encodable(tree))
-        document.move(_path(meta))
+        self._place(meta.get("collectionId")).move_document(doc_id, _path(meta))
         document.update_metadata({_OURS: _encodable({
             key: meta[key] for key in ("description", "createdAt", "metadata", "mode",
-                                       "tier", "outline_structure", "collectionId")
+                                       "tier", "outline_structure")
             if key in meta})})
 
     def update_meta(self, doc_id: str, **changes) -> None:
         document = self._document(doc_id)
         meta = {**_meta(document), **changes}
         if "folderId" in changes:
-            left = document.path.rpartition("/")[0]
-            document.move(_path(meta))
-            self._drop_emptied(left)
-        if "metadata" in changes or "collectionId" in changes:
+            self._place(meta.get("collectionId")).move_document(doc_id, _path(meta))
+            self._drop_emptied(document.collection_id, document.path.rpartition("/")[0])
+        if "metadata" in changes:
             document.update_metadata({_OURS: _encodable({
-                **document.metadata.get(_OURS, {}), "metadata": meta.get("metadata"),
-                "collectionId": meta.get("collectionId")})})
+                **document.metadata.get(_OURS, {}), "metadata": meta.get("metadata")})})
 
     def get_meta(self, doc_id: str) -> "dict | None":
         document = self._document(doc_id)
@@ -128,96 +125,94 @@ class PageDBStore:
 
     def list_metas(self) -> "list[dict]":
         # Last added first: another program's may have been added in the same second.
-        return [_meta(document) for document in reversed(self._collection().list_documents())
+        return [_meta(document) for document in reversed(self._library().list_documents())
                 if document.metadata.get(_OURS) != {}] if self.exists() else []
 
     def delete_document(self, doc_id: str) -> bool:
         import pagedb
         if not self.exists():
             return False
-        collection = self._collection()
+        library = self._library()
         try:
-            folder = collection.get_document(doc_id).path.rpartition("/")[0]
+            document = library.get_document(doc_id)
         except pagedb.NotFoundError:
             return False
-        deleted = collection.delete_document(doc_id)
-        self._drop_emptied(folder)
+        deleted = library.delete_document(doc_id)
+        self._drop_emptied(document.collection_id, document.path.rpartition("/")[0])
         return deleted
 
-    def _drop_emptied(self, folder: str) -> None:
-        """One of the SDK's collections has the folders its documents' paths name and no
-        other: PageDB keeps a folder that was emptied, where a document could not go."""
+    def _drop_emptied(self, collection_id: "str | None", folder: str) -> None:
+        """A collection has the folders its documents' paths name and no other: PageDB
+        keeps a folder that was emptied, where a document could not go."""
         import pagedb
-        if folder.partition("/")[0] in self.collections():
+        if collection_id is not None:
             try:
-                while "/" in folder:
-                    self._collection().delete_folder(folder, recursive=False)
+                while folder:
+                    self._place(collection_id).delete_folder(folder, recursive=False)
                     folder = folder.rpartition("/")[0]
             except (pagedb.ConflictError, pagedb.NotFoundError):
                 pass  # it has documents still, or another program took it away
 
     # ── folders ──
-    def folders(self) -> "list[str]":
-        collections = self.collections()
-
-        def paths(tree):
+    def folders(self) -> "dict[str, dict]":
+        def rows(tree):
             for folder in tree["folders"].values():
-                if folder["path"] not in collections:
-                    yield folder["path"]
-                    yield from paths(folder)
-        return sorted(paths(self._collection().get_folder_tree())) if self.exists() else []
+                yield folder["path"], {**folder["metadata"], "id": folder["folder_id"]}
+                yield from rows(folder)
+        return dict(sorted(rows(self._library().get_folder_tree()))) if self.exists() else {}
 
-    def create_folder(self, path: str) -> None:
-        self._collection().create_folder(path)
+    def create_folder(self, path: str, row: dict) -> None:
+        self._library().create_folder(path, id=row["id"], metadata=_kept(row))
+
+    def save_folder(self, path: str, row: dict) -> None:
+        self._library().set_folder_metadata(path, _kept(row))
 
     def delete_folder(self, path: str) -> None:
-        self._collection().delete_folder(path, recursive=True)
+        self._library().delete_folder(path, recursive=True)
 
     def move_folder(self, source: str, target: str,
                     collection_id: "str | None" = None) -> None:
-        top = "" if collection_id is None else f"{collection_id}/"
-        self._collection().move_folder(top + source, top + target)
-        self._drop_emptied((top + source).rpartition("/")[0])
+        self._place(collection_id).move_folder(source, target)
+        self._drop_emptied(collection_id, source.rpartition("/")[0])
 
-    def folder_details(self) -> "dict[str, dict]":
-        return _read_list(self._folder_details) or {}
+    def details(self) -> dict:
+        return self._library().metadata if self.exists() else {}
 
-    def save_folder_details(self, details: "dict[str, dict]") -> None:
-        self._collection()  # the library, by which a store is known to be there
-        _write_json_atomic(self._folder_details, details)
+    def save_details(self, details: dict) -> None:
+        self._library().set_metadata(_encodable(details))
 
     # ── collections ──
     def collections(self) -> "dict[str, dict]":
-        return _read_list(self._collections) or {}
+        return {collection.id: {"createdAt": collection.created_at, **collection.metadata,
+                                "name": collection.name, "description": collection.description}
+                for collection in self._library().list_collections()} if self.exists() else {}
 
     def save_collection(self, collection_id: str, row: dict) -> None:
-        self._collection()  # the library, by which a store is known to be there
-        _write_json_atomic(self._collections, {**self.collections(), collection_id: row})
+        library, row = self._library(), _kept(row)
+        columns = {"name": row.pop("name"), "description": row.pop("description")}
+        if collection_id in self.collections():
+            library.update_collection(collection_id, **columns, metadata=row)
+        else:
+            library.create_collection(id=collection_id, **columns, metadata=row)
 
     def delete_collection(self, collection_id: str) -> None:
-        import pagedb
-        try:
-            self.delete_folder(collection_id)
-        except pagedb.NotFoundError:
-            pass  # it never had a document
-        _write_json_atomic(self._collections, {
-            key: row for key, row in self.collections().items() if key != collection_id})
+        self._library().delete_collection(collection_id)
 
     # ── search and pictures ──
     def search(self, questions: "list[str]", doc_ids: "list[str]") -> list:
         if not doc_ids:
             return [[] for _ in questions]
-        collection = self._collection()
+        library = self._library()
         # No limit: a range of pages may be picked from these, and none be of the best.
-        return [[(hit.doc_id, hit.page, hit.score) for hit in collection.bm25_search_pages(
+        return [[(hit.doc_id, hit.page, hit.score) for hit in library.bm25_search_pages(
                     without_common_words(question), doc_ids=doc_ids, limit=sys.maxsize)]
                 for question in questions]
 
     def search_names(self, questions: "list[str]", doc_ids: "list[str]") -> list:
         if not doc_ids:
             return [{} for _ in questions]
-        collection = self._collection()
-        return [dict(collection.bm25_search_names(
+        library = self._library()
+        return [dict(library.bm25_search_names(
                     without_common_words(question), doc_ids=doc_ids, limit=sys.maxsize))
                 for question in questions]
 
@@ -238,8 +233,8 @@ class PageDBStore:
 
 
 def open_library(path) -> PageDBStore:
-    """The library in a PageDB collection's folder, which must be there: a mistyped path
-    is an error, never a new, empty library."""
+    """The PageDB library in this folder, which must be there: a mistyped path is an
+    error, never a new, empty library."""
     store = PageDBStore(Path(path).expanduser().absolute())
     if not store.exists():
         raise PageIndexAPIError(f"No library at {store._folder}")
@@ -248,7 +243,7 @@ def open_library(path) -> PageDBStore:
             'Reading a library needs PageDB: pip install pagedb')
     import pagedb
     try:
-        store._collection()
+        store._library()
     except (pagedb.PageDBError, ValueError) as e:
         raise PageIndexAPIError(f"Cannot open the library at {store._folder}: {e}") from e
     return store
@@ -261,10 +256,11 @@ def convert(library, pdfs: "dict[str, Path]") -> PageDBStore:
     folder = library_path(library._root)
     made = PageDBStore(library._root / f"pagedb-{uuid.uuid4().hex}" / folder.name)
     try:
-        made.save_folder_details(library.folder_details())
-        _write_json_atomic(made._collections, library.collections())
-        for path in library.folders():
-            made.create_folder(path)
+        made.save_details(library.details())
+        for path, row in library.folders().items():
+            made.create_folder(path, row)
+        for collection_id, row in library.collections().items():
+            made.save_collection(collection_id, row)
         for meta in sorted(library.list_metas(), key=lambda meta: meta["createdAt"]):
             try:
                 pages = made.add_pdf(meta["id"], str(pdfs[meta["id"]]))
@@ -286,9 +282,14 @@ def convert(library, pdfs: "dict[str, Path]") -> PageDBStore:
 
 
 def _path(meta: dict) -> str:
-    if meta.get("collectionId"):
-        return f'{meta["collectionId"]}/{meta["path"]}'
-    return "/".join(filter(None, (meta.get("folderId"), meta["name"])))
+    """In its collection, or in the library when it is in none."""
+    return meta["path"] if meta.get("collectionId") else "/".join(
+        filter(None, (meta.get("folderId"), meta["name"])))
+
+
+def _kept(row: dict) -> dict:
+    """``row`` as PageDB takes it, which has a column for the "id"."""
+    return _encodable({key: value for key, value in row.items() if key != "id"})
 
 
 def _meta(document) -> dict:
@@ -302,9 +303,9 @@ def _meta(document) -> dict:
         "error": document.error,
         "createdAt": document.created_at,
         "pageNum": document.page_count or 0,
-        "folderId": (None if ours.get("collectionId") else
-                     document.path.rpartition("/")[0] or None),
-        **({"path": document.path.partition("/")[2]} if ours.get("collectionId") else {}),
+        **({"folderId": document.path.rpartition("/")[0] or None}
+           if document.collection_id is None else
+           {"folderId": None, "collectionId": document.collection_id, "path": document.path}),
         **(ours or {"metadata": document.metadata or None}),
     }
 

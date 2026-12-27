@@ -13,4 +13,4 @@ pyyaml>=6.0.3
 regex>=2024.0.0
 sortedcontainers==2.4.0
 Pillow>=9.0
-pagedb>=0.1.0a4 ; platform_machine in 'x86_64 AMD64 aarch64 arm64'
+pagedb>=0.1.0a6 ; platform_machine in 'x86_64 AMD64 aarch64 arm64'

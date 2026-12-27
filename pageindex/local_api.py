@@ -11,6 +11,7 @@ import unicodedata
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
+from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Sequence
@@ -800,30 +801,16 @@ class LocalAPI:
     # ── folders ──
 
     def _folder_ids(self) -> Callable[[str | None], str | None]:
-        """Gives a folder's ID for its path, None for the library root's. A folder that
-        another program made has none kept: its path makes one."""
-        details = self._store.folder_details()
-        kept = {row.get("id") for row in details.values()}
-
-        def id_of(path: str | None) -> str | None:
-            if not path:
-                return None
-            made = details.get(path, {}).get("id")
-            if made is None:
-                made = path
-                # Another's, when the folder that was at this path has been moved.
-                while (made := "fld-" + uuid.uuid5(uuid.NAMESPACE_URL, made).hex) in kept:
-                    pass
-            return made
-        return id_of
+        """Gives a folder's ID for its path, None for the library root's."""
+        folders = cache(self._store.folders)
+        return lambda path: folders().get(path, {}).get("id") if path else None
 
     def _folder_path(self, folder_id: str | None, error_prefix: str) -> str:
         """The folder's path, "" for the library root, once it is there."""
         if folder_id in (None, "", "root"):
             return ""
-        id_of = self._folder_ids()
-        for path in self._store.folders():
-            if id_of(path) == folder_id:
+        for path, row in self._store.folders().items():
+            if row["id"] == folder_id:
                 return path
         raise PageIndexAPIError(
             f"{error_prefix}: Folder not found: {folder_id!r}.", status_code=404)
@@ -836,11 +823,8 @@ class LocalAPI:
             if path in self._store.folders():
                 raise PageIndexAPIError(
                     f"{prefix}: {path!r} already exists.", status_code=400)
-            self._store.create_folder(path)
             folder_id = "fld-" + uuid.uuid4().hex
-            self._store.save_folder_details({
-                **self._store.folder_details(),
-                path: {"id": folder_id, "description": description}})
+            self._store.create_folder(path, {"id": folder_id, "description": description})
         return {"folder": next(folder for folder in self.list_folders()["folders"]
                                if folder["id"] == folder_id)}
 
@@ -869,26 +853,16 @@ class LocalAPI:
             target = source if name is parent_folder_id is None else self._folder_named(
                 old_name if name is None else name,
                 id_of(parent) if parent_folder_id is None else parent_folder_id, prefix)
-            details = self._store.folder_details()
-            rows = {target + path[len(source):]: {**details.get(path, {}), "id": id_of(path)}
-                    for path in self._store.folders() if _in_folder(path, source, True)}
-            if description is not None:
-                rows[target]["description"] = description
+            row = self._store.folders()[source]
             if target != source:
-                self._check_folder_move(source, target, "fields" in rows[target], prefix)
-                # Under both paths until it has moved: no interruption loses them.
-                self._store.save_folder_details({**details, **rows})
-                try:
-                    self._store.move_folder(source, target)
-                except BaseException:
-                    self._store.save_folder_details(details)
-                    raise
-            self._store.save_folder_details({
-                **{path: row for path, row in details.items()
-                   if not _in_folder(path, source, True)}, **rows})
+                self._check_folder_move(source, target, "fields" in row, prefix)
+                self._store.move_folder(source, target)
+            if description is not None:
+                row = {**row, "description": description}
+                self._store.save_folder(target, row)
         return {"folder": {
             "id": folder_id, "name": target.rpartition("/")[2],
-            "description": rows[target].get("description"),
+            "description": row.get("description"),
             "parent_folder_id": id_of(parent) if parent_folder_id is None else (
                 None if parent_folder_id == "root" else parent_folder_id)}}
 
@@ -939,21 +913,20 @@ class LocalAPI:
 
     def list_folders(self, parent_folder_id: str | None = None) -> dict[str, Any]:
         parent = self._folder_path(parent_folder_id, "Failed to list folders")
-        paths = self._store.folders()
-        details = self._store.folder_details()
+        rows = self._store.folders()
         files = Counter(meta.get("folderId") for meta in self._store.list_metas())
-        children = Counter(path.rpartition("/")[0] for path in paths)
+        children = Counter(path.rpartition("/")[0] for path in rows)
         id_of = self._folder_ids()
         folders = [{
-            "id": id_of(path),
+            "id": row["id"],
             "name": path.rpartition("/")[2],
-            "description": details.get(path, {}).get("description"),
+            "description": row.get("description"),
             "parent_folder_id": id_of(path.rpartition("/")[0]),
             "created_at": None,
             "updated_at": None,
             "file_count": files[path],
             "children_count": children[path],
-        } for path in paths
+        } for path, row in rows.items()
             if parent_folder_id is None or path.rpartition("/")[0] == parent]
         return {"folders": folders, "total": len(folders)}
 
@@ -978,11 +951,6 @@ class LocalAPI:
                             for meta in self._store.list_metas())
             folders = sum(_in_folder(path, folder, True) for path in self._store.folders())
             self._store.delete_folder(folder)
-            details = self._store.folder_details()
-            left = {path: row for path, row in details.items()
-                    if not _in_folder(path, folder, True)}
-            if left != details:
-                self._store.save_folder_details(left)
         return {"folder_id": folder_id, "deleted": True, "deleted_documents": documents,
                 "deleted_folders": folders, "surviving_folders": 0}
 
@@ -1097,16 +1065,16 @@ class LocalAPI:
         """The fields declared for the documents of a folder or a collection."""
         if collection_id is not None:
             return self._store.collections()[collection_id].get("fields")
-        details = self._store.folder_details()
-        own = details.get((folder or "").partition("/")[0], {})
-        return own.get("fields", details.get("", {}).get("fields"))
+        own = self._store.folders().get((folder or "").partition("/")[0], {})
+        return own["fields"] if "fields" in own else self._store.details().get("fields")
 
     def field_descriptions(self, collection_id: str | None = None) -> dict[str, str]:
         """What declared fields mean, by name: the collection's, or the whole library's
         that are described in one way everywhere."""
         collections = self._store.collections()
         said: dict[str, set[str]] = {}
-        for row in ([*collections.values(), *self._store.folder_details().values()]
+        for row in ([*collections.values(), *self._store.folders().values(),
+                     self._store.details()]
                     if collection_id is None else [collections[collection_id]]):
             for key, field in row.get("fields", {}).items():
                 if field.get("description"):
@@ -1127,9 +1095,9 @@ class LocalAPI:
                 raise PageIndexAPIError(
                     f"{error_prefix}: only a top-level folder has fields of its own.",
                     status_code=400)
-            details = self._store.folder_details()
-            row = details.get(folder, {})
-            others = [path for path in details if path and "fields" in details[path]]
+            folders = self._store.folders()
+            row = folders[folder] if folder else self._store.details()
+            others = [path for path in folders if "fields" in folders[path]]
             documents = [
                 meta for meta in self._store.list_metas() if not meta.get("collectionId")
                 and (_in_folder(meta.get("folderId"), folder, True) if folder else
@@ -1143,8 +1111,10 @@ class LocalAPI:
             row["fields"] = fields
         if collection_id is not None:
             self._store.save_collection(collection_id, row)
+        elif folder:
+            self._store.save_folder(folder, row)
         else:
-            self._store.save_folder_details({**details, folder: row})
+            self._store.save_details(row)
         return documents
 
     def create_metadata_schema(self, folder_id: str | None = None,
@@ -1180,7 +1150,7 @@ class LocalAPI:
         fields = self._declared(folder, None)
         return {**owner, "workspace_id": self._folder_ids()(top) or "root",
                 "inherited": folder != top or bool(top) and (
-                    "fields" not in self._store.folder_details().get(top, {})),
+                    "fields" not in self._store.folders()[top]),
                 "schema": None if fields is None else {"fields": fields}}
 
     def delete_metadata_schema(self, folder_id: str | None = None,
