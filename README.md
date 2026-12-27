@@ -280,6 +280,12 @@ client.list_folders(collection_id=papers)                     # 2024 and 2024/Q3
 
 A path that ends in `/` is a folder, which the file goes in under its own name, numbered when that name is taken. A collection's path may also name the document, as here; that name must be free. A collection's folders are the ones its documents' paths name, so you never create them.
 
+A collection learns its metadata fields from its documents. To allow only the fields you name, declare them. This also removes any other metadata its documents have:
+
+```python
+client.create_metadata_schema(collection_id=papers, fields={"year": {"type": "number"}})
+```
+
 **Use them from an MCP client.** `pageindex mcp` lets Claude Code, Codex and other MCP clients read your indexed documents. It runs on your machine over stdio and needs no API key. `pageindex add` indexes PDFs from the command line:
 
 ```bash

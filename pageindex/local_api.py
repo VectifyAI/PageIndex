@@ -196,7 +196,7 @@ class LocalAPI:
                 "Failed to submit document: the PDF has no text. All pages are "
                 "blank or scans, and scans need PageIndex Cloud."
             )
-        self._check_collection(collection_id, metadata, "Failed to submit document")
+        self._check_fields(metadata, folder, collection_id, "Failed to submit document")
         if collection_id is None:
             self._unique_doc_name(doc_name)
         else:
@@ -253,7 +253,10 @@ class LocalAPI:
         # Check-then-write under the store lock; the early pre-checks in
         # submit_document are advisory only.
         with self._store.lock():
-            self._check_collection(collection_id, metadata, "Failed to submit document")
+            # At the library root if its folder was deleted meanwhile.
+            folder = folder if folder and folder in self._store.folders() else ""
+            self._check_fields(
+                metadata, folder, collection_id, "Failed to submit document")
             placed = {}
             if collection_id is None:
                 doc_name = self._unique_doc_name(doc_name)
@@ -268,8 +271,7 @@ class LocalAPI:
                 "status": "completed",
                 "createdAt": _now_iso(),
                 "pageNum": len(page_texts),
-                # At the library root if its folder was deleted meanwhile.
-                "folderId": folder if folder and folder in self._store.folders() else None,
+                "folderId": folder or None,
                 "collectionId": collection_id,
                 "metadata": metadata,
                 "mode": mode,
@@ -628,10 +630,10 @@ class LocalAPI:
                     key: value for key, value in
                     {**(meta.get("metadata") or {}), **metadata}.items()
                     if value is not None}
-                self._check_collection(
-                    meta.get("collectionId"), changes["metadata"], prefix)
+            meta = {**meta, **changes}
+            self._check_fields(meta.get("metadata"), meta.get("folderId"),
+                               meta.get("collectionId"), prefix)
             self._store.update_meta(doc_id, **changes)
-        meta = {**meta, **changes}
         return {"doc_id": doc_id, "metadata": meta.get("metadata"),
                 "folderId": meta.get("folderId")}
 
@@ -718,9 +720,6 @@ class LocalAPI:
     def create_folder(self, name: str, description: str | None = None,
                       parent_folder_id: str | None = None) -> dict[str, Any]:
         prefix = "Failed to create folder"
-        if description is not None:
-            raise PageIndexAPIError(
-                f"{prefix}: description is not supported in local mode.")
         try:
             name = validate_folder_name(name)
         except ValueError as e:
@@ -735,18 +734,22 @@ class LocalAPI:
                 raise PageIndexAPIError(
                     f"{prefix}: {path!r} already exists.", status_code=400)
             self._store.create_folder(path)
+            if description is not None:
+                self._store.save_folder_details(
+                    {**self._store.folder_details(), path: {"description": description}})
         return {"folder": next(folder for folder in self.list_folders()["folders"]
                                if folder["id"] == path)}
 
     def list_folders(self, parent_folder_id: str | None = None) -> dict[str, Any]:
         parent = self._folder_path(parent_folder_id, "Failed to list folders")
         paths = self._store.folders()
+        details = self._store.folder_details()
         files = Counter(meta.get("folderId") for meta in self._store.list_metas())
         children = Counter(path.rpartition("/")[0] for path in paths)
         folders = [{
             "id": path,
             "name": path.rpartition("/")[2],
-            "description": None,
+            "description": details.get(path, {}).get("description"),
             "parent_folder_id": path.rpartition("/")[0] or None,
             "created_at": None,
             "updated_at": None,
@@ -777,6 +780,11 @@ class LocalAPI:
                             for meta in self._store.list_metas())
             folders = sum(_in_folder(path, folder, True) for path in self._store.folders())
             self._store.delete_folder(folder)
+            details = self._store.folder_details()
+            left = {path: row for path, row in details.items()
+                    if not _in_folder(path, folder, True)}
+            if left != details:
+                self._store.save_folder_details(left)
         return {"folder_id": folder, "deleted": True, "deleted_documents": documents,
                 "deleted_folders": folders, "surviving_folders": 0}
 
@@ -788,15 +796,23 @@ class LocalAPI:
                 f"{error_prefix}: Collection not found: {collection_id!r}.",
                 status_code=404)
 
-    def _check_collection(self, collection_id: str | None, metadata: dict | None,
-                          error_prefix: str) -> None:
-        """That a document's collection is there, and that each value of its metadata
-        is of the type which the documents there have it in."""
-        if collection_id is None:
+    def _check_fields(self, metadata: dict | None, folder: str | None,
+                      collection_id: str | None, error_prefix: str) -> None:
+        """That a document's collection is there, and that its metadata has only the
+        fields declared for its place, of their types. In a collection with none
+        declared, each value is of the type which the documents there have it in."""
+        if collection_id is not None:
+            self._require_collection(collection_id, error_prefix)
+        declared = self._declared(folder, collection_id)
+        if declared is None and collection_id is None:
             return
-        self._require_collection(collection_id, error_prefix)
-        fields = _fields(self._documents_in(collection_id))
+        fields = (_fields(self._documents_in(collection_id)) if declared is None
+                  else declared)
         for key, value in (metadata or {}).items():
+            if declared is not None and key not in declared:
+                raise PageIndexAPIError(
+                    f"{error_prefix}: unknown metadata field {key!r} (not in schema)",
+                    status_code=400)
             kind = _type(value)
             wanted = fields[key]["type"] if key in fields else kind
             if kind is None or kind != wanted:
@@ -823,7 +839,7 @@ class LocalAPI:
                     status_code=409)
             collection_id = "col-" + uuid.uuid4().hex
             row = {"name": name, "description": description}
-            self._store.create_collection(collection_id, {**row, "createdAt": _now_iso()})
+            self._store.save_collection(collection_id, {**row, "createdAt": _now_iso()})
         return {"collection": {"id": collection_id, **row}}
 
     def collection_names(self) -> dict[str, str]:
@@ -840,7 +856,7 @@ class LocalAPI:
             "id": collection_id,
             "name": row["name"],
             "description": row["description"],
-            "metadata_schema": _learned({
+            "metadata_schema": {"fields": row["fields"]} if "fields" in row else _learned({
                 key: {"type": field["type"]}
                 for key, field in _fields(documents[collection_id]).items()}),
             "created_at": row["createdAt"],
@@ -856,16 +872,106 @@ class LocalAPI:
         return {"collection_id": collection_id, "deleted": True,
                 "deleted_documents": documents}
 
+    # ── metadata fields: a collection's, a top-level folder's, or, by the path "",
+    # those of the library root and of the folders that declare none ──
+
+    def _declared(self, folder: str | None, collection_id: str | None) -> dict | None:
+        """The fields declared for the documents of a folder or a collection."""
+        if collection_id is not None:
+            return self._store.collections()[collection_id].get("fields")
+        details = self._store.folder_details()
+        own = details.get((folder or "").partition("/")[0], {})
+        return own.get("fields", details.get("", {}).get("fields"))
+
+    def field_descriptions(self, collection_id: str | None = None) -> dict[str, str]:
+        """What declared fields mean, by name: the collection's, or the whole library's
+        that are described in one way everywhere."""
+        collections = self._store.collections()
+        said: dict[str, set[str]] = {}
+        for row in ([*collections.values(), *self._store.folder_details().values()]
+                    if collection_id is None else [collections[collection_id]]):
+            for key, field in row.get("fields", {}).items():
+                if field.get("description"):
+                    said.setdefault(key, set()).add(field["description"])
+        return {key: texts.pop() for key, texts in said.items() if len(texts) == 1}
+
+    def _declare(self, folder_id: str | None, collection_id: str | None,
+                 fields: dict | None, error_prefix: str) -> list[dict]:
+        """Keeps the fields, or with None drops those there are; the documents the
+        fields apply to."""
+        if collection_id is not None:
+            self._require_collection(collection_id, error_prefix)
+            row, documents = (self._store.collections()[collection_id],
+                              self._documents_in(collection_id))
+        else:
+            folder = self._folder_path(folder_id, error_prefix)
+            if "/" in folder:
+                raise PageIndexAPIError(
+                    f"{error_prefix}: only a top-level folder has fields of its own.",
+                    status_code=400)
+            details = self._store.folder_details()
+            row = details.get(folder, {})
+            others = [path for path in details if path and "fields" in details[path]]
+            documents = [
+                meta for meta in self._store.list_metas() if not meta.get("collectionId")
+                and (_in_folder(meta.get("folderId"), folder, True) if folder else
+                     (meta.get("folderId") or "").partition("/")[0] not in others)]
+        if fields is not None and "fields" in row:
+            raise PageIndexAPIError(
+                f"{error_prefix}: it has fields already; to replace them, call "
+                "delete_metadata_schema() first.", status_code=409)
+        row = {key: value for key, value in row.items() if key != "fields"}
+        if fields is not None:
+            row["fields"] = fields
+        if collection_id is not None:
+            self._store.save_collection(collection_id, row)
+        else:
+            self._store.save_folder_details({**details, folder: row})
+        return documents
+
+    def create_metadata_schema(self, folder_id: str | None = None,
+                               fields: dict | None = None,
+                               collection_id: str | None = None) -> dict[str, Any]:
+        prefix = "Failed to create metadata schema"
+        owner = _schema_owner(folder_id, collection_id)
+        _check_declaration(fields, prefix)
+        with self._store.lock():
+            for meta in self._declare(folder_id, collection_id, fields, prefix):
+                metadata = meta.get("metadata") or {}
+                fitting = {key: value for key, value in metadata.items()
+                           if key in fields and _type(value) == fields[key]["type"]}
+                if fitting != metadata:
+                    self._store.update_meta(meta["id"], metadata=fitting)
+        return {**owner, "schema": {"fields": fields}}
+
     def get_metadata_schema(self, folder_id: str | None = None,
                             collection_id: str | None = None) -> dict[str, Any]:
-        if folder_id is not None or collection_id is None:
-            raise PageIndexAPIError(
-                "get_metadata_schema(folder_id) is cloud-only — in local mode, the "
-                "documents of a collection have metadata fields: pass collection_id.")
-        self._require_collection(collection_id, "Failed to get metadata schema")
-        documents = self._documents_in(collection_id)
-        return {"collection_id": collection_id, "documents": len(documents),
-                "schema": _learned(_fields(documents))}
+        prefix = "Failed to get metadata schema"
+        owner = _schema_owner(folder_id, collection_id)
+        if collection_id is not None:
+            self._require_collection(collection_id, prefix)
+            documents = self._documents_in(collection_id)
+            declared, fields = self._declared(None, collection_id), _fields(documents)
+            nothing = {"number": {"min": None, "max": None}, "string": {"values": []}}
+            return {**owner, "documents": len(documents), "schema": (
+                _learned(fields) if declared is None else {"fields": {
+                    key: {**field, "documents": 0, **nothing.get(field["type"], {}),
+                          **fields.get(key, {})} for key, field in declared.items()}})}
+        folder = self._folder_path(folder_id, prefix)
+        top = folder.partition("/")[0]
+        fields = self._declared(folder, None)
+        return {**owner, "workspace_id": top or "root",
+                "inherited": folder != top or bool(top) and (
+                    "fields" not in self._store.folder_details().get(top, {})),
+                "schema": None if fields is None else {"fields": fields}}
+
+    def delete_metadata_schema(self, folder_id: str | None = None,
+                               collection_id: str | None = None) -> dict[str, Any]:
+        owner = _schema_owner(folder_id, collection_id)
+        with self._store.lock():
+            self._declare(
+                folder_id, collection_id, None, "Failed to delete metadata schema")
+        return {**owner, "deleted": True}
 
 
 def _usage() -> dict[str, Any]:
@@ -935,6 +1041,31 @@ def _fields(documents: list[dict], most: int | None = 20,
             field["values"] = [{"value": value, count: having}
                                for value, having in commonest[:most]]
     return fields
+
+
+def _schema_owner(folder_id: str | None, collection_id: str | None) -> dict[str, str]:
+    """Whose metadata fields are meant, as the answers name it."""
+    if (folder_id is None) == (collection_id is None):
+        raise PageIndexAPIError(
+            "A metadata schema belongs to a folder or to a collection: "
+            "pass exactly one of folder_id and collection_id.")
+    return ({"folder_id": folder_id} if collection_id is None
+            else {"collection_id": collection_id})
+
+
+def _check_declaration(fields, error_prefix: str) -> None:
+    if fields is None:
+        raise PageIndexAPIError(f"{error_prefix}: fields is required.")
+    if not isinstance(fields, dict):
+        raise PageIndexAPIError(f"{error_prefix}: fields must be a dict.")
+    for name, field in fields.items():
+        if not (isinstance(name, str) and name and isinstance(field, dict)
+                and field.keys() <= {"type", "description"}
+                and field.get("type") in ("string", "number", "boolean")
+                and isinstance(field.get("description", ""), str)):
+            raise PageIndexAPIError(
+                f'{error_prefix}: field {name!r} must be {{"type": "string", "number" or '
+                '"boolean"}, and may have a "description", a string.', status_code=400)
 
 
 def _learned(fields: dict) -> dict | None:
