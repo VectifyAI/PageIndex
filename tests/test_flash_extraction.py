@@ -1563,10 +1563,11 @@ def test_flash_cli_summary_reasoning_effort_reaches_the_indexer(monkeypatch, tmp
     assert captured["summary_reasoning_effort"] == "low"
 
 
-def test_flash_cli_summary_flags_refuse_standard_mode(monkeypatch, tmp_path):
-    for flag in ("--summary-concurrency", "--summary-max-words", "--summary-reasoning-effort"):
-        with pytest.raises(ValueError, match=f"{flag} requires Flash mode"):
-            _run_flash_cli(monkeypatch, tmp_path, ["--mode", "standard", flag, "8"], [])
+def test_cli_has_no_mode_but_flash(monkeypatch, tmp_path):
+    tree = [{"title": "A", "start_index": 1, "end_index": 1}]
+    _run_flash_cli(monkeypatch, tmp_path, ["--mode", "flash"], tree)
+    with pytest.raises(SystemExit):
+        _run_flash_cli(monkeypatch, tmp_path, ["--mode", "standard"], tree)
 
 
 def _fields(value):

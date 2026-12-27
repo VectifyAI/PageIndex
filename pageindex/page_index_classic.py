@@ -1254,11 +1254,11 @@ def page_index_main(doc, opt=None, logger=None, page_list=None):
         # it continues truncated replies through chat_history, which a
         # Claude Code run cannot take: refused before any run is spent
         raise ValueError("claude-code/ models index in flash mode only; "
-                         "standard mode needs an API model.")
+                         "page_index() and page_index_main() need an API model.")
     warnings.warn(
-        'Standard mode (mode="standard", page_index(), page_index_main()) is deprecated '
-        "and will be removed in a future release. Use Flash, the default, or "
-        'submit_document(outline="cloud") to have the PageIndex API make the outline.',
+        "page_index() and page_index_main() are deprecated and will be removed in a "
+        "future release. Use PageIndexClient().submit_document(), or "
+        "page_index_flash() for the tree alone.",
         FutureWarning, stacklevel=2)
     logger = logger or JsonLogger(doc)
 

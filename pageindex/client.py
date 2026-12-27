@@ -959,7 +959,6 @@ class PageIndexClient:
             from .local_api import LocalAPI
             self._api = LocalAPI(
                 storage_path=self.storage_path,
-                model=self.model,
                 summary_model=self.summary_model,
                 index_backend=index_conf.get("index_backend"),
                 summary_max_words=index_conf.get("summary_max_words"),
@@ -1108,9 +1107,8 @@ class PageIndexClient:
 
         Args:
             file_path (str): Path to the PDF file.
-            mode (str, optional): Local: "flash" (default), which does not go
-                with ``outline="cloud"``. "standard", a full LLM-built tree, is
-                deprecated and will be removed in a future release.
+            mode (str, optional): Local: "flash", the default and only one,
+                which does not go with ``outline="cloud"``.
                 Cloud: None (default), the default cloud pipeline, or
                 "flash".
             beta_headers (list[str], optional): Cloud-only beta feature headers.
