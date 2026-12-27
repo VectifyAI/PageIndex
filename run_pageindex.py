@@ -2,6 +2,7 @@ import argparse
 import os
 import json
 from pageindex import *
+from pageindex.client import _uses_index_model
 from pageindex.page_index_md import md_to_tree
 from pageindex.utils import (ConfigLoader, SUMMARY_CONCURRENCY, SUMMARY_MAX_WORDS,
                              SUMMARY_EFFORT_LADDER)
@@ -19,11 +20,12 @@ if __name__ == "__main__":
     parser.add_argument('--embedded-toc', action=argparse.BooleanOptionalAction, default=None,
                       help='Use the PDF\'s embedded bookmarks when trustworthy (default: on)')
     parser.add_argument('--summary', action=argparse.BooleanOptionalAction, default=None,
-                      help='Generate node summaries with an LLM (default: on)')
+                      help='Generate node summaries with an LLM (default: only when a model, or a setting of one, is given)')
     parser.add_argument('--optimize', nargs='?', const='full', choices=['full', 'merge', 'off'],
                       default=None,
-                      help='Refine the tree for search cost (default: full). '
-                           '`merge` for deterministic merge only; `off` to disable')
+                      help='Refine the tree for search cost: `full`, the default with a model, asks it to '
+                           'split long sections; `merge` only merges, without one; `off`, the default '
+                           'without a model, leaves the tree as it is')
 
     parser.add_argument('--index-model', type=str, default=None,
                       help='Model used to index the document (overrides config.yaml)')
@@ -69,8 +71,6 @@ if __name__ == "__main__":
                         ('--summary-reasoning-effort', args.summary_reasoning_effort)):
         if value is not None and not args.pdf_path:
             raise ValueError(f"{flag} requires --pdf_path")
-    if args.optimize is None:
-        args.optimize = 'full'
     if args.pdf_path:
         for flag, value in (('--if-add-node-id', args.if_add_node_id),
                             ('--if-add-node-summary', args.if_add_node_summary),
@@ -88,15 +88,25 @@ if __name__ == "__main__":
             
         from pageindex.flash import page_index_flash
         from pageindex.flash.api import flash_rejection_reason
-        summary_model = ConfigLoader().load({k: v for k, v in {
+        loader = ConfigLoader()
+        models = {k: v for k, v in {
             'summary_model': args.summary_model,
             'index_model': args.index_model,
             'model': args.model,
-        }.items() if v is not None}).summary_model
-        will_summarize = args.summary if args.summary is not None else True
+        }.items() if v is not None}
+        summary_model = loader.load(models).summary_model
+        # As in the client: a model is used only when it, or a setting of one, is given.
+        uses_model = args.summary or _uses_index_model(loader, {k: v for k, v in {
+            'optimize': args.optimize,
+            'summary_max_words': args.summary_max_words,
+            'summary_concurrency': args.summary_concurrency,
+            'summary_reasoning_effort': args.summary_reasoning_effort,
+        }.items() if v is not None}, models)
+        will_summarize = args.summary if args.summary is not None else uses_model
+        optimize = args.optimize or ('full' if uses_model else 'off')
         toc_with_page_number = page_index_flash(
             args.pdf_path,
-            optimize=args.optimize if args.optimize != 'off' else False,
+            optimize=optimize if optimize != 'off' else False,
             optimize_model=summary_model,
             summary_model=summary_model,
             use_embedded_toc=args.embedded_toc if args.embedded_toc is not None else True,

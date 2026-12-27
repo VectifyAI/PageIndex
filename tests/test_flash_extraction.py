@@ -852,6 +852,19 @@ def test_flash_cli_summary_model_follows_config_chain(monkeypatch, tmp_path):
     assert captured["optimize_model"] == "yaml-summary"
 
 
+@pytest.mark.parametrize("argv, summary, optimize", [
+    ([], False, False),
+    (["--optimize", "merge"], False, "merge"),
+    (["--summary"], True, "full"),
+    (["--index-model", "m"], True, "full"),
+    (["--summary-max-words", "80"], True, "full"),
+    (["--index-model", "m", "--no-summary"], False, "full")])
+def test_flash_cli_uses_a_model_only_when_asked(monkeypatch, tmp_path, argv, summary, optimize):
+    captured = _run_flash_cli(monkeypatch, tmp_path, argv,
+                              [{"title": "T", "start_index": 1, "end_index": 1}])
+    assert (captured["summary"], captured["optimize"]) == (summary, optimize)
+
+
 def test_flash_cli_rejects_empty_structure(monkeypatch, tmp_path):
     """A PDF flash cannot structure must error like the SDK does, not write
     "structure": [] and exit 0 with a success message."""

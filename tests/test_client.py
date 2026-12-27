@@ -108,11 +108,13 @@ def test_model_resolution_covers_every_generation(tmp_path):
     role, and the built-in defaults close each chain. One row per released
     surface: 0.2.8 (model only), 0.3.0.dev (model + retrieve_model),
     0.2.10.dev (all three legacy names), the current pair, plus the
-    umbrella and mixed forms."""
+    umbrella and mixed forms. An index model that is not used is not named."""
     from pageindex.utils import DEFAULT_CHAT_MODEL, DEFAULT_INDEX_MODEL
     cases = [
-        ({}, DEFAULT_INDEX_MODEL, None, DEFAULT_CHAT_MODEL),
-        ({"chat_model": "c"}, DEFAULT_INDEX_MODEL, None, "c"),
+        ({}, None, None, DEFAULT_CHAT_MODEL),
+        ({"chat_model": "c"}, None, None, "c"),
+        ({"optimize": "full"},
+         DEFAULT_INDEX_MODEL, DEFAULT_INDEX_MODEL, DEFAULT_CHAT_MODEL),
         ({"model": "m"}, "m", "m", "m"),
         ({"model": "m", "retrieve_model": "r"}, "m", "m", "r"),
         ({"model": "m", "summary_model": "s", "retrieve_model": "r"},

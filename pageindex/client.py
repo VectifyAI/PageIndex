@@ -513,7 +513,9 @@ class PageIndexClient:
             ``"./cloud"`` or ``"./local"``. A new folder is kept in PageDB,
             or as JSON files on a machine pagedb has no package for; one that
             has JSON documents goes on as JSON.
-        index (str | dict, optional): The index side, grouped —
+        index (str | dict, optional): Usually left out: a local document's
+            outline is then made without a model, and has no summaries.
+            Name a model only to have node summaries. The index side, grouped —
             ``"cloud"`` / ``"pageindex-cloud"`` (cloud, key from the
             environment), ``"local"``, a local index model name, or a
             dict: ``{"api_key": ...}`` for cloud, ``{"model",
@@ -538,10 +540,10 @@ class PageIndexClient:
             against the other arguments. ``mode="cloud"`` alone
             reads the key from the ``PAGEINDEX_API_KEY`` environment variable. Always
             optional: the arguments themselves already carry the mode.
-        index_model (str, optional): Local mode only — LLM used to index
-            documents: it writes node summaries and a description, and
-            splits large nodes. With none named, flash indexing calls no
-            model. A setting only an index model has (``index_backend``,
+        index_model (str, optional): Local mode only — usually left out:
+            with none named, flash indexing calls no model. The LLM named
+            here writes node summaries and a description, and splits
+            large nodes. A setting only an index model has (``index_backend``,
             ``summary_max_words``, ``summary_concurrency``,
             ``summary_reasoning_effort``, ``optimize="full"``) then uses
             the SDK default (fast and cheap). ``claude-code/<model>`` (e.g.
@@ -957,11 +959,9 @@ class PageIndexClient:
                          and value}
             loader = ConfigLoader()
             opt = loader.load(overrides or None)
-            self.model = opt.model
-            self.index_model = opt.index_model
-            self.summary_model = (
-                opt.summary_model
-                if _uses_index_model(loader, index_conf, overrides) else None)
+            uses_model = _uses_index_model(loader, index_conf, overrides)
+            self.model = self.index_model = opt.index_model if uses_model else None
+            self.summary_model = opt.summary_model if uses_model else None
             self._chat_model = opt.chat_model
             self._chat_model_stock = (not (overrides.get("chat_model")
                                            or overrides.get("retrieve_model")
@@ -4110,8 +4110,8 @@ class PageIndexCloudClient(PageIndexClient):
 
 
 class PageIndexLocalClient(PageIndexClient):
-    """Local mode — documents stay on this machine. ``api_key`` is only for
-    Relevance Search and ``outline="cloud"``."""
+    """Local mode — documents stay on this machine. ``api_key`` is for Relevance
+    Search and for outlines made in the cloud."""
 
     _pin = "local"
 
