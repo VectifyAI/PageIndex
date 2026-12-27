@@ -474,6 +474,18 @@ def test_the_collections_another_program_made(kind, tmp_path):
     assert theirs.metadata["owner"] == "Li" and theirs.description == "What we read"
 
 
+def test_a_folder_is_found_by_the_name_it_was_created_with(client, submit):
+    """A folder's name is kept with its brackets, quotes and spaces in one form."""
+    for given, kept in [("合同（2024）", "合同(2024)"), ("Ray’s  notes", "Ray's notes")]:
+        assert client.create_folder(given)["folder"]["name"] == kept
+        inner = client.create_folder(f"{given}/Q1")["folder"]
+        doc_id = submit("a.pdf", path=f"{given}/Q1/")
+        for path in (given, kept):
+            listing = client.list_documents(path=f"/{path}/", recursive=True)
+            assert [row["id"] for row in listing["documents"]] == [doc_id]
+            assert client.get_folder_id(f"{path}/Q1") == inner["id"]
+
+
 def test_a_folder_of_the_library_by_its_path(client, submit):
     inner = client.create_folder(" 2024\\Q3/")["folder"]  # its parent too
     year = client.get_folder_id("2024")
