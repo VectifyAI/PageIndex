@@ -13,6 +13,7 @@ from typing import (TYPE_CHECKING, Any, Callable, Iterator, Literal, Mapping,
 
 from .chat_stream import ChatStream, MessagesStream, ChatObject
 from .errors import PageIndexAPIError
+from .naming import normalize_filename
 
 
 _litellm_preload_started = False
@@ -3688,8 +3689,11 @@ class PageIndexClient:
                      for row in self._api.list_folders()["folders"]} if above else {}
             for parent in above:
                 inside = None if parent_folder_id == "root" else parent_folder_id
-                parent_folder_id = there.get((inside, parent)) or self._api.create_folder(
-                    name=parent, parent_folder_id=inside)["folder"]["id"]
+                parent_folder_id = (
+                    there.get((inside, parent))
+                    or there.get((inside, normalize_filename(parent)))
+                    or self._api.create_folder(
+                        name=parent, parent_folder_id=inside)["folder"]["id"])
         return self._api.create_folder(
             name=name, description=description, parent_folder_id=parent_folder_id,
         )
@@ -4019,7 +4023,11 @@ class PageIndexClient:
         paths = self._folder_paths()
         ids = [fid for fid, p in paths.items() if p == path]
         if not ids and isinstance(path, str):
-            ids = [fid for fid, p in paths.items() if p == path.strip("/")]
+            bare = path.strip("/")
+            # Creating a folder normalizes its name.
+            named = "/".join(map(normalize_filename, bare.split("/")))
+            ids = [fid for fid, p in paths.items() if p == bare] or [
+                fid for fid, p in paths.items() if p == named]
         if not ids:
             raise PageIndexAPIError(
                 f"No folder at path {path!r}.", status_code=404)
