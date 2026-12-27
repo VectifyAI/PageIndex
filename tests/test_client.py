@@ -370,7 +370,7 @@ def test_storage_refuses_what_disagrees_with_it(monkeypatch):
 
 
 def _search_key(client):
-    """The key a local client's Page Search has; None is Keyword Search."""
+    """The key a local client's Relevance Search has; None is Keyword Search."""
     api = client._api._search_api
     return api and api.api_key
 
@@ -380,7 +380,7 @@ def _search_key(client):
     {"storage_path": "./x"}, {"storage_path": "./x", "index_model": "i"},
     {"mode": "local"}, {"mode": " Local ", "index_model": "i"}, {"index": "local"},
     {"index": {"mode": "local"}}, {"index": {"storage_path": "./x", "model": "i"}}])
-def test_a_key_beside_any_word_of_local_is_only_for_page_search(local):
+def test_a_key_beside_any_word_of_local_is_only_for_relevance_search(local):
     client = PageIndexClient("k", **local)
     assert _search_key(client) == "k" and not hasattr(client, "api_key")
     without = PageIndexClient(**local)
@@ -396,15 +396,15 @@ def test_which_search_a_local_library_gets(monkeypatch):
         monkeypatch.setenv("PAGEINDEX_API_KEY", "")
         assert _search_key(new()) is _search_key(new(search="keyword")) is None
         with pytest.raises(PageIndexAPIError, match=(
-                '^search="page" needs a PageIndex API key: pass api_key=..., or set')):
-            new(search="page")
+                '^search="relevance" needs a PageIndex API key: pass api_key=..., or set')):
+            new(search="relevance")
         monkeypatch.setenv("PAGEINDEX_API_KEY", " pi-env\n")
-        assert _search_key(new()) == _search_key(new(search="page")) == "pi-env"
+        assert _search_key(new()) == _search_key(new(search="relevance")) == "pi-env"
         given = {"api_key": "pi-given", "storage": "local"}
         assert _search_key(new(**given)) == "pi-given"
         assert _search_key(new(search="keyword")) is None
         assert _search_key(new(**given, search="keyword")) is None
-        with pytest.raises(PageIndexAPIError, match='"keyword" or "page", got "bm25"'):
+        with pytest.raises(PageIndexAPIError, match='"keyword" or "relevance", got "bm25"'):
             new(search="bm25")
 
 
@@ -416,9 +416,9 @@ def test_base_url_goes_with_a_key_from_the_environment(monkeypatch):
     assert client._api._search_api.BASE_URL == "https://api.example"
 
 
-def test_cloud_documents_have_page_search_only():
-    cloud = PageIndexClient(api_key="k", search="page")
-    assert cloud.api_key == "k" and cloud._searching_with("page") is cloud
+def test_cloud_documents_have_relevance_search_only():
+    cloud = PageIndexClient(api_key="k", search="relevance")
+    assert cloud.api_key == "k" and cloud._searching_with("relevance") is cloud
     for refused in (lambda: PageIndexClient(api_key="k", search="keyword"),
                     lambda: cloud.chat("q", search="keyword")):
         with pytest.raises(PageIndexAPIError, match="Keyword Search is for a local library"):
@@ -442,12 +442,12 @@ def test_chat_changes_the_search_for_one_call(lane, how, monkeypatch):
                               search="keyword")
     for asked in (client, keyword):
         before = _search_key(asked)
-        for search, key in (("keyword", None), ("page", "k"), (None, before)):
+        for search, key in (("keyword", None), ("relevance", "k"), (None, before)):
             asked.chat("q", search=search, **how)
             assert _search_key(seen[-1]) == key and _search_key(asked) == before
             assert seen[-1]._api._store is asked._api._store
     with pytest.raises(PageIndexAPIError, match='needs a PageIndex API key'):
-        PageIndexClient().chat("q", search="page", **how)
+        PageIndexClient().chat("q", search="relevance", **how)
 
 
 def test_storage_cloud_without_a_key_names_a_way_out(monkeypatch):

@@ -1159,7 +1159,7 @@ def _search_documents(client, questions: list[str], top_k: Optional[int] = None,
         documents = _level(documents, scope)
     ready = {doc["id"]: doc for doc in documents if doc["status"] == "completed"}
     processing = sum(doc["status"] not in ("completed", "failed") for doc in documents)
-    if client._api.page_search and ready:
+    if client._api.relevance_search and ready:
         return _judged_documents(client, asked, None if top_k is None else wanted, ready,
                                      processing, scope, collection)
 
@@ -1254,7 +1254,7 @@ def _judged_documents(client, asked: list[str], top_k: Optional[int],
                           ready: dict[str, dict[str, Any]], processing: int,
                           scope: dict[str, Any], collection: Optional[str]) -> _ToolResult:
     """What the cloud's search_documents answers, over the local documents ``ready``."""
-    from .local_page_search import MAX_DOCUMENTS, listed
+    from .local_relevance_search import MAX_DOCUMENTS, listed
     if len(ready) > MAX_DOCUMENTS:
         message = (f"This search covers {len(ready)} documents, and one search looks at "
                    f"{MAX_DOCUMENTS} at most.")
@@ -1351,7 +1351,7 @@ def _search_pages(client, path: str, questions: list[str], top_k: Optional[int] 
             "INVALID_INPUT")
 
     pictured = set(client._api.picture_pages(entry["id"]))
-    if client._api.page_search:
+    if client._api.relevance_search:
         return _judged_pages(client, entry, asked, None if top_k is None else wanted,
                                  first, last, pictured, _reference(path, collection))
     results = []
@@ -1396,7 +1396,7 @@ def _judged_pages(client, entry: dict[str, Any], asked: list[str],
                       top_k: Optional[int], first: int, last: int, pictured: set[int],
                       reference: dict[str, str]) -> _ToolResult:
     """What the cloud's search_pages answers, over a local document."""
-    from .local_page_search import listed
+    from .local_relevance_search import listed
     try:
         scores, failed = client._api.judge_pages(entry["id"], asked, first, last)
     except (PageIndexAPIError, OSError) as exc:
@@ -2201,15 +2201,15 @@ def _named_locally(text: str) -> str:
     return text
 
 
-def _local_description(name: str, page_search: bool = False) -> str:
-    if not page_search and name in _LOCAL_DESCRIPTIONS:
+def _local_description(name: str, relevance_search: bool = False) -> str:
+    if not relevance_search and name in _LOCAL_DESCRIPTIONS:
         return _LOCAL_DESCRIPTIONS[name]
     return _named_locally(_rewrite(
         _contract(name)["description"], _LOCAL_REWRITES.get(name, ()) + (
-            () if page_search else _KEYWORD_SEARCH_REWRITES.get(name, ()))))
+            () if relevance_search else _KEYWORD_SEARCH_REWRITES.get(name, ()))))
 
 
-def _local_schema(name: str, page_search: bool = False) -> dict[str, Any]:
+def _local_schema(name: str, relevance_search: bool = False) -> dict[str, Any]:
     schema = copy.deepcopy(_contract(name)["schema"])
     for param, spec in copy.deepcopy(_LOCAL_PARAMS.get(name, {})).items():
         # Over the cloud's, when it has the parameter: only what is said here changes,
@@ -2220,7 +2220,7 @@ def _local_schema(name: str, page_search: bool = False) -> dict[str, Any]:
     for param in _LOCAL_HIDDEN_PARAMS.get(name, ()):
         schema["properties"].pop(param, None)
     for (tool_name, param), rewrites in (*_LOCAL_PARAM_REWRITES.items(), *(
-            () if page_search else _KEYWORD_SEARCH_PARAM_REWRITES.items())):
+            () if relevance_search else _KEYWORD_SEARCH_PARAM_REWRITES.items())):
         if tool_name == name:
             spec = schema["properties"][param]
             spec["description"] = _rewrite(spec["description"], rewrites)
@@ -2591,8 +2591,9 @@ def _tool_specs(client, include_management: bool = False, doc_ids=None,
     if annotations is not None:
         annotations.update({name: _contract(name)["annotations"] for name in names
                             if _contract(name).get("annotations")})
-    page_search = client is not None and client._api.page_search
-    return [(name, _local_description(name, page_search), _local_schema(name, page_search),
+    relevance_search = client is not None and client._api.relevance_search
+    return [(name, _local_description(name, relevance_search),
+             _local_schema(name, relevance_search),
              local_invoke(name)) for name in names]
 
 
