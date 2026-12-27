@@ -22,8 +22,8 @@ logger = logging.getLogger(__name__)
 PAGE_SIDE = 1320
 #: The file, beside a store's documents, of its collections: {id: {name, ...}}.
 COLLECTIONS = "collections.json"
-#: The file beside it of what is said of folders: {path: {description, fields}}, the
-#: library root's path being "".
+#: The file beside it of what is said of folders: {path: {description}}, and of the
+#: library itself, at the path "": {fields}.
 FOLDER_DETAILS = "folder_details.json"
 
 
