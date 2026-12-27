@@ -3356,6 +3356,36 @@ def test_document_context_carries_user_metadata(client, store_path):
 
 # ── wait-poll resilience, document targeting ──
 
+def test_get_document_stops_polling_at_the_wait_deadline(monkeypatch):
+    now = 0.0
+    polls = []
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    clock = types.SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+    monkeypatch.setattr(agent_tools_module, "time", clock)
+    monkeypatch.setattr(agent_tools_module, "_TOOL_WAIT_TIMEOUT", 7.0)
+    monkeypatch.setattr(agent_tools_module, "_TOOL_WAIT_INTERVAL", 5.0)
+
+    class Processing:
+        def list_documents(self, limit, offset):
+            doc = {"id": "pi-x", "name": "notes.pdf", "status": "processing"}
+            return {"documents": [doc], "total": 1}
+
+        def get_document(self, doc_id):
+            polls.append(now)
+            sleep(1.0)  # The first status request leaves one second to wait.
+            return {"id": doc_id, "status": "processing"}
+
+    payload, is_error = run(Processing(), "get_document", doc_name="notes.pdf",
+                            wait_for_completion=True)
+    assert not is_error and payload["status"] == "processing"
+    assert polls == [5.0]
+    assert now == 7.0
+
+
 def test_await_completion_polls_through_transient_refetch_failure(monkeypatch):
     """A refetch that fails once must not end the wait early — the caller
     would report that 5-second exit as the full 3-minute timeout."""

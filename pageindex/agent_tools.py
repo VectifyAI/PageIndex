@@ -451,8 +451,13 @@ def _await_completion(client, entry: dict[str, Any], wait: bool) -> dict[str, An
         return entry
     deadline = time.monotonic() + _TOOL_WAIT_TIMEOUT
     current = entry
-    while time.monotonic() < deadline:
-        time.sleep(_TOOL_WAIT_INTERVAL)
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(_TOOL_WAIT_INTERVAL, remaining))
+        if time.monotonic() >= deadline:
+            break
         refreshed = _refetch_entry(client, doc_id)
         if refreshed is None:
             continue  # transient refetch failure: poll on to the deadline
