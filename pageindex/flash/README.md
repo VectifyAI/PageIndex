@@ -22,9 +22,12 @@ Summaries are on by default and need an LLM API key.
 ### Command line
 
 ```bash
-python3 run_pageindex.py --pdf_path document.pdf            # raw tree only, no LLM
+python3 run_pageindex.py --pdf_path document.pdf            # headings and their pages, no LLM
 python3 run_pageindex.py --pdf_path document.pdf --summary  # optimized tree + summaries
 ```
+
+As in a local library, the headings are all at one level; `--summary` splits
+long sections, which adds a second.
 
 Writes the tree to `results/<name>_structure.json`.
 
