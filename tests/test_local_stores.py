@@ -299,10 +299,39 @@ def test_a_path_that_ends_in_a_separator_is_a_folder_the_file_goes_in(client, su
     assert placed("report.pdf", "2025/Q1/") == "2025/Q1/report.pdf"
     assert placed("other.pdf", " \\2025//Q1\\ ") == "2025/Q1/other.pdf"
     assert placed("top.pdf", "/") == "top.pdf"
-    # Its path is then as one written out: another file is not put over it.
-    with pytest.raises(PageIndexAPIError, match="already another file") as raised:
-        submit("report.pdf", pages=("another", CHART), collection_id=filings, path="2025/Q1/")
-    assert raised.value.status_code == 409
+
+
+def test_a_file_put_in_a_folder_is_numbered_when_its_name_is_taken_there(client, submit):
+    filings = client.create_collection("Filings")["collection"]["id"]
+
+    def add(text, path, name="report.pdf"):
+        return submit(name, pages=(text, CHART), collection_id=filings, path=path)
+
+    def place(doc_id):
+        return client.get_document_path(doc_id), client.get_document(doc_id)["name"]
+
+    add("first", "2025/Q1/report.pdf")
+    with pytest.warns(UserWarning, match='stored as "report_1.pdf"'):
+        second = add("second", "2025/Q1/")
+    assert place(second) == ("2025/Q1/report_1.pdf", "report_1.pdf")
+    # The same file is the document it is there, whatever its number. In another
+    # folder it is another document, where only that folder's names count.
+    with pytest.warns(UserWarning, match='stored as "report_1.pdf"'):
+        assert add("second", "2025/Q1/") == second
+    assert place(add("second", "2025/")) == ("2025/report.pdf", "report.pdf")
+    assert place(add("second", "/")) == ("report.pdf", "report.pdf")
+    with pytest.warns(UserWarning, match='stored as "report_1.pdf"'):
+        assert place(add("third", "/")) == ("report_1.pdf", "report_1.pdf")
+    # A folder has its name in the folder it is in.
+    add("part", "2025/Q2/bundle.pdf/part.pdf")
+    with pytest.warns(UserWarning, match='stored as "bundle_1.pdf"'):
+        assert place(add("whole", "2025/Q2/", "bundle.pdf"))[0] == "2025/Q2/bundle_1.pdf"
+    # The path written out is the caller's own, and so is a folder that is a document.
+    for path, why in (("2025/Q1/report.pdf", "already another file"),
+                      ("2025/Q1/report.pdf/", "is a document")):
+        with pytest.raises(PageIndexAPIError, match=why) as raised:
+            add("fourth", path)
+        assert raised.value.status_code == 409
 
 
 def test_a_document_has_a_path_in_its_collection(client, submit):
