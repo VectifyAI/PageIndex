@@ -1059,8 +1059,8 @@ def test_submit_duplicate_name_gets_suffix(local_client, sample_pdf, monkeypatch
 
 def test_submit_duplicate_name_exhaustion(local_client, monkeypatch):
     api = local_client._api
-    metas = ([{"name": "x.pdf"}]
-             + [{"name": f"x_{num}.pdf"} for num in range(1, 100)])
+    metas = ([{"id": "0", "name": "x.pdf"}]
+             + [{"id": str(num), "name": f"x_{num}.pdf"} for num in range(1, 100)])
     monkeypatch.setattr(api._store, "list_metas", lambda: metas)
     with pytest.raises(PageIndexAPIError, match="Too many files"):
         api._unique_doc_name("x.pdf")
@@ -1070,8 +1070,8 @@ def test_submit_name_exhaustion_rejects_before_indexing(
     local_client, sample_pdf, monkeypatch,
 ):
     api = local_client._api
-    metas = ([{"name": "sample.pdf"}]
-             + [{"name": f"sample_{num}.pdf"} for num in range(1, 100)])
+    metas = ([{"id": "0", "name": "sample.pdf"}]
+             + [{"id": str(num), "name": f"sample_{num}.pdf"} for num in range(1, 100)])
     monkeypatch.setattr(api._store, "list_metas", lambda: metas)
     monkeypatch.setattr(
         page_index_module, "page_index_main",
@@ -6304,7 +6304,7 @@ def test_local_collision_stays_within_byte_budget(local_client, monkeypatch):
     contract = Path(__file__).parent / "fixtures/naming-v1.json"
     case = json.loads(contract.read_text())["suffixes"][-1]
     monkeypatch.setattr(
-        local_client._api._store, "list_metas", lambda: [{"name": case["name"]}]
+        local_client._api._store, "list_metas", lambda: [{"id": "0", "name": case["name"]}]
     )
     assert local_client._api._unique_doc_name(case["name"]) == case["expected"]
 
