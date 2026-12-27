@@ -4337,6 +4337,46 @@ def test_image_url_request_wiring(cloud):
         client.get_document_image("pi/1", "img-7.jpeg")
 
 
+def test_a_cloud_folder_goes_by_its_path(cloud, monkeypatch, sample_pdf):
+    """The path is looked up for the folder's ID, which the request carries."""
+    client, _, _ = cloud
+    folders = [{"id": "f-y", "name": "2024", "parent_folder_id": None, "file_count": 1},
+               {"id": "f-q", "name": "Q3", "parent_folder_id": "f-y", "file_count": 2}]
+    sent = []
+
+    def handler(method, url, kw):
+        if method == "GET" and url.endswith("/folders/"):
+            inside = (kw.get("params") or {}).get("parent_folder_id")
+            rows = [row for row in folders if inside in (None, row["parent_folder_id"])]
+            return FakeResponse({"folders": rows, "total": len(rows)})
+        sent.append((method, url.split("pageindex.ai")[1],
+                     kw.get("data") or kw.get("json") or kw.get("params")))
+        if url.endswith("/folder/"):
+            return FakeResponse({"folder": {"id": f"f-new-{len(sent)}"}})
+        return FakeResponse({"doc_id": "pi-1", "documents": []})
+    _patch_requests(monkeypatch, handler)
+
+    client.submit_document(sample_pdf, path="2024/Q3/")
+    client.submit_document(sample_pdf, path="/")
+    assert [data.get("folder_id") for _, _, data in sent] == ["f-q", None]
+    client.list_documents(path="2024/Q3")
+    client.list_documents(path="/", recursive=True)
+    assert [data["folder_id"] for _, _, data in sent[2:]] == ["f-q", "root"]
+    assert "path" not in sent[2][2] and sent[3][2]["recursive"]
+    client.delete_folder(path="2024/Q3/")
+    assert sent[4][:2] == ("DELETE", "/folder/f-q/")
+
+    # A path is created from the folder that is there down.
+    client.create_folder("2024/Q4/Oct", description="October")
+    assert [data for _, _, data in sent[5:]] == [
+        {"name": "Q4", "parent_folder_id": "f-y"},
+        {"name": "Oct", "description": "October", "parent_folder_id": "f-new-6"}]
+    assert [(row["path"], row["document_count"]) for row in client.list_folders()["folders"]] == [
+        ("2024", 3), ("2024/Q3", 2)]
+    assert [(row["path"], row["document_count"])
+            for row in client.list_folders("f-y")["folders"]] == [("2024/Q3", 2)]
+
+
 def test_folder_and_document_paths(cloud, monkeypatch):
     """Paths are folder names root first; get_folder_id reads one back, a
     document outside the API's folders is just its name, a path two
@@ -6060,7 +6100,7 @@ def test_submit_flash_rejects_oversized_flat_tree(local_client, sample_pdf,
         local_client.submit_document(sample_pdf, mode="flash")
 
 
-@pytest.mark.parametrize("name", ["/Research/", "CON", "bad?name", "a\nb", "中" * 61])
+@pytest.mark.parametrize("name", ["CON", "bad?name", "a\nb", "中" * 61])
 def test_cloud_folder_name_rejected_before_request(cloud, name):
     client, calls, fake = cloud
     before = len(calls)
