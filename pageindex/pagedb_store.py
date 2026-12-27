@@ -15,7 +15,7 @@ from pathlib import Path
 
 from .errors import PageIndexAPIError
 from .local_search import without_common_words
-from .local_store import (COLLECTIONS, PAGE_SIDE, _read_list, _write_json_atomic,
+from .local_store import (COLLECTIONS, FOLDER_DETAILS, PAGE_SIDE, _read_list, _write_json_atomic,
                           locked)
 
 #: The key in a PageDB document's metadata for what this SDK keeps of its own. It
@@ -43,6 +43,7 @@ class PageDBStore:
     def __init__(self, folder: Path):
         self._folder = folder
         self._collections = folder.parent / COLLECTIONS
+        self._folder_details = folder.parent / FOLDER_DETAILS
 
     def exists(self) -> bool:
         return (self._folder / "collection.db").is_file()
@@ -90,7 +91,7 @@ class PageDBStore:
         document = self._document(doc_id)
         if "metadata" in changes:
             document.update_metadata({_OURS: _encodable({
-                **document.metadata[_OURS], "metadata": changes["metadata"]})})
+                **document.metadata.get(_OURS, {}), "metadata": changes["metadata"]})})
         if "folderId" in changes:
             document.move(_path({"name": document.filename, **changes}))
 
@@ -161,11 +162,18 @@ class PageDBStore:
     def delete_folder(self, path: str) -> None:
         self._collection().delete_folder(path, recursive=True)
 
+    def folder_details(self) -> "dict[str, dict]":
+        return _read_list(self._folder_details) or {}
+
+    def save_folder_details(self, details: "dict[str, dict]") -> None:
+        self._collection()  # the library, by which a store is known to be there
+        _write_json_atomic(self._folder_details, details)
+
     # ── collections ──
     def collections(self) -> "dict[str, dict]":
         return _read_list(self._collections) or {}
 
-    def create_collection(self, collection_id: str, row: dict) -> None:
+    def save_collection(self, collection_id: str, row: dict) -> None:
         self._collection()  # the library, by which a store is known to be there
         _write_json_atomic(self._collections, {**self.collections(), collection_id: row})
 
