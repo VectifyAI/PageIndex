@@ -2427,7 +2427,7 @@ def test_browse_time_sort_uses_native_pagination(client, store_path, monkeypatch
     monkeypatch.setattr(client, "list_documents", spy)
     payload, is_error = run(client, "list_documents", limit=2)
     assert not is_error
-    assert calls == [{"limit": 2, "offset": 0, "folder_id": "root",
+    assert calls == [{"limit": 2, "offset": 0, "path": "/",
                       "recursive": False}]
     assert [d["name"] for d in payload["documents"]] == ["doc2.pdf", "doc1.pdf"]
     assert payload["has_more"] is True and payload["next_offset"] == 2

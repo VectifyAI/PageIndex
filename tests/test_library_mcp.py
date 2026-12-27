@@ -212,7 +212,7 @@ def test_pageindex_mcp_over_stdio(kind, tmp_path, monkeypatch):
     client = PageIndexClient(storage_path=str(tmp_path / "store"))
     client.create_folder("Research")
     (tmp_path / "report.pdf").write_bytes(build_pdf([LINES, "A chart of pears"]))
-    client.submit_document(str(tmp_path / "report.pdf"), folder_id="Research")
+    client.submit_document(str(tmp_path / "report.pdf"), path="Research/")
 
     about, tools, seen, wrong = anyio.run(
         _talk, "--storage-path", str(tmp_path / "store"))

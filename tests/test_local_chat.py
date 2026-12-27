@@ -6300,9 +6300,8 @@ def test_folder_id_steers_a_local_chat(client, fake_model):
     """A local folder's targeting text names it as the local tools take it,
     by its path; a folder that is not there refuses before any model call."""
     fake = fake_model([[_msg_item("Hi")]])
-    client.create_folder("Research")
-    client.create_folder("2024", parent_folder_id="Research")
-    client.chat_completions("q", folder_id="Research/2024")
+    folder = client.create_folder("Research/2024")["folder"]
+    client.chat_completions("q", folder_id=folder["id"])
     assert fake.inputs[0][0]["content"] == (
         "The user has specified folder: Research/2024\n"
         'Discover its documents with list_documents(path="Research/2024", '
@@ -6550,8 +6549,8 @@ def test_a_chat_takes_its_folder_by_path(client, monkeypatch, lane):
         raise Told((folder_id, collection_id, path))
 
     monkeypatch.setattr(local_chat, "targeting_block", targeting)
-    client.create_folder("2024/Q3")
-    for scope, told in (({"path": "2024/Q3/"}, ("2024/Q3", None, None)),
+    folder = client.create_folder("2024/Q3")["folder"]
+    for scope, told in (({"path": "2024/Q3/"}, (folder["id"], None, None)),
                         ({"path": "/"}, ("root", None, None)),
                         ({"collection_id": "c-1", "path": "2024"}, (None, "c-1", "2024"))):
         with pytest.raises(Told) as raised:

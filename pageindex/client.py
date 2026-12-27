@@ -3783,8 +3783,7 @@ class PageIndexClient:
     ) -> dict[str, Any]:
         """
         Create a folder (workspace). A name another folder in the same place
-        has raises PageIndexAPIError (HTTP 400). In local mode a folder's ID
-        is its path, ``"Research/2024"``.
+        has raises PageIndexAPIError (HTTP 400).
 
         Args:
             name (str): The folder's name, or its path, ``"Research/2024"``:
