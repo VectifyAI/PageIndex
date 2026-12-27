@@ -127,6 +127,100 @@ def test_a_library_from_before_pdfs_were_kept(kind, client, tmp_path, caplog):
         client.page_image("pi-old", 1)
 
 
+# ── from JSON files to PageDB ──
+
+@pytest.fixture
+def json_client(tmp_path, monkeypatch):
+    """A client of a library in JSON files, on a machine that has PageDB by now."""
+    pytest.importorskip("pagedb")
+    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (
+        json.loads(json.dumps(TREE)), "A test document."))
+    monkeypatch.setattr(pagedb_store, "installed", lambda: False)
+    client = PageIndexClient(storage_path=str(tmp_path / "store"))
+    client.create_folder("Empty")
+    monkeypatch.setattr(pagedb_store, "installed", lambda: True)
+    return client
+
+
+def _library(client):
+    """What a library holds, but its pages' texts, which each store reads itself."""
+    documents = client.list_documents()["documents"]
+    return (documents, [client._api._store.get_tree(document["id"])
+                        for document in documents],
+            client.list_folders(), client.list_collections(),
+            client._api._store.folder_details())
+
+
+def test_a_json_library_is_converted_whole(json_client, tmp_path):
+    client, pdf = json_client, tmp_path / "report.pdf"
+    pdf.write_bytes(build_pdf([TEXT, CHART]))
+    client.create_folder("2024/Q3")
+    client.create_metadata_schema("2024", fields={"year": {"type": "number"}})
+    papers = client.create_collection("Papers", "What we read")["collection"]["id"]
+    first = client.submit_document(str(pdf), path="2024/Q3/", metadata={"year": 2024})
+    client.submit_document(str(pdf))
+    client.submit_document(str(pdf), collection_id=papers, path="fruit/apples.pdf")
+    before, files = _library(client), sorted((tmp_path / "store").rglob("*.json"))
+    contents = [file.read_bytes() for file in files]
+    assert before[0][0]["name"] == "apples.pdf"
+
+    assert client.convert_to_pagedb() == {"document_count": 3}
+
+    again = PageIndexClient(storage_path=str(tmp_path / "store"))
+    for each in (client, again):  # the client that converted it, and a new one
+        assert isinstance(each._api._store, pagedb_store.PageDBStore)
+        assert _library(each) == before
+    found = _run(again, "search_pages", path="2024/Q3/report.pdf", questions=["pears"])
+    assert found["results"][0]["pages"][0]["page"] == 2
+    assert again.page_image(first["doc_id"], 2)
+    again.submit_document(str(pdf))
+    assert [file.read_bytes() for file in files] == contents
+    assert again.convert_to_pagedb() == {"document_count": 0}
+    assert len(again.list_documents()["documents"]) == 4
+
+
+def test_documents_without_a_pdf_are_converted_with_those_given(json_client, tmp_path):
+    client, given = json_client, tmp_path / "given"
+    (given / "older").mkdir(parents=True)
+    (given / "report.pdf").write_bytes(build_pdf([TEXT, CHART]))
+    for name in ("one", "two"):  # the second is report_1.pdf in the library
+        client.submit_document(str(given / "report.pdf"))
+    for kept in (tmp_path / "store").rglob("document.pdf"):
+        kept.unlink()
+    before = _library(client)
+    with pytest.raises(PageIndexAPIError, match=r"2 of its documents.*pdfs=.*report"):
+        client.convert_to_pagedb()
+    # Another PDF of that name, and one that is none, are not the one submitted.
+    (given / "report.pdf").rename(given / "older" / "report.pdf")
+    (given / "report.pdf").write_bytes(build_pdf([CHART, TEXT]))
+    (given / "report_1.pdf").write_text("no PDF")
+    (given / "older" / "report.pdf").rename(tmp_path / "aside.pdf")
+    with pytest.raises(PageIndexAPIError, match="2 of its documents"):
+        client.convert_to_pagedb(pdfs=given)
+    with pytest.raises(PageIndexAPIError, match="no folder at"):
+        client.convert_to_pagedb(pdfs=given / "missing")
+    assert _library(client) == before and not list((tmp_path / "store").glob("pagedb*"))
+
+    (tmp_path / "aside.pdf").rename(given / "older" / "report.pdf")
+    assert client.convert_to_pagedb(pdfs=given) == {"document_count": 2}
+    assert _library(client) == before
+    assert client.page_image(before[0][0]["id"], 2)
+
+
+def test_a_conversion_that_fails_leaves_the_library_as_it_was(
+        json_client, tmp_path, monkeypatch):
+    client = json_client
+    for name in ("a.pdf", "b.pdf"):
+        (tmp_path / name).write_bytes(build_pdf([TEXT, CHART]))
+        last = client.submit_document(str(tmp_path / name))["doc_id"]
+    before = _library(client)
+    (tmp_path / "store" / "docs" / last / "document.pdf").write_bytes(build_pdf([TEXT]))
+    with pytest.raises(PageIndexAPIError, match="b.pdf: PageDB reads 1 page"):
+        client.convert_to_pagedb()
+    assert not list((tmp_path / "store").glob("pagedb*"))
+    assert _library(PageIndexClient(storage_path=str(tmp_path / "store"))) == before
+
+
 # ── submitting ──
 
 def test_a_submission_that_fails_leaves_nothing(kind, client, submit, tmp_path, monkeypatch):

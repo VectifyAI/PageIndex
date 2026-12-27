@@ -511,7 +511,7 @@ class PageIndexClient:
             ``chat=``. A folder that is itself named cloud or local is
             ``"./cloud"`` or ``"./local"``. A new folder is kept in PageDB,
             or as JSON files on a machine pagedb has no package for; one that
-            has JSON documents goes on as JSON.
+            has JSON documents goes on as JSON until ``convert_to_pagedb()``.
         index (str | dict, optional): Usually left out: a local document's
             outline is then made without a model, and has no summaries.
             Name a model only to have node summaries. The index side, grouped —
@@ -3698,6 +3698,36 @@ class PageIndexClient:
             "citations": [{"anchor": f"pageindex-citation-{i:02d}", "index": i,
                            **entry} for i, entry in enumerate(entries, 1)],
         }
+
+    def convert_to_pagedb(self, pdfs: Optional[Union[str, os.PathLike]] = None,
+                          ) -> dict[str, Any]:
+        """
+        Local-only: move a library kept in JSON files to PageDB, whose Keyword
+        Search stays fast however large the library grows. Documents keep
+        their IDs, places, metadata, outlines and summaries; no model is
+        called, and nothing is charged. The library is converted whole or,
+        when this raises, left as it was. One that is in PageDB already is
+        left alone, so an app can call this each time it starts.
+
+        The JSON files stay beside the new library and are not read again:
+        ``manifest.json``, ``folders.json``, ``collections.json``,
+        ``folder_details.json`` and one folder a document in ``docs``. They are
+        yours to delete, and still have the documents you delete later. Stop
+        other programs that use the library first: what they add to the JSON
+        files afterwards is not in it.
+
+        Args:
+            pdfs (str or os.PathLike, optional): A folder, searched with its
+                sub-folders, that has the PDFs of documents submitted with
+                0.8.13 or earlier, which kept no PDF. Each is found by the
+                name and the pages it was submitted with.
+
+        Returns:
+            dict: {'document_count': N}, the documents converted.
+        """
+        if getattr(self, "api_key", None):
+            raise PageIndexAPIError("convert_to_pagedb() is local-only.")
+        return cast(Any, self._api).convert_to_pagedb(pdfs)
 
     def library_context(self) -> str:
         """
