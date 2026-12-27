@@ -205,7 +205,6 @@ def test_folders(client, submit):
     client.create_folder("Research 2")
     for name, options, said in (("2024", {"parent_folder_id": "Research"}, "already exists"),
                                 ("x", {"parent_folder_id": "Nowhere"}, "Folder not found"),
-                                ("a/b", {}, "Failed to create folder"),
                                 ("root", {}, "library root"),
                                 ("x", {"description": "d"}, "not supported in local mode")):
         with pytest.raises(PageIndexAPIError, match=said):
@@ -238,6 +237,107 @@ def test_folders(client, submit):
     assert listed() == {beside}
     with pytest.raises(PageIndexAPIError, match="Folder not found"):
         client.delete_folder("Research")
+
+
+def test_a_folder_of_the_library_by_its_path(client, submit):
+    inner = client.create_folder(" 2024\\Q3/")["folder"]  # its parent too
+    assert (inner["id"], inner["parent_folder_id"]) == ("2024/Q3", "2024")
+    assert client.create_folder("Q4/Oct", parent_folder_id="2024")["folder"]["id"] == (
+        "2024/Q4/Oct")
+    with pytest.raises(PageIndexAPIError, match="already exists"):
+        client.create_folder("2024/Q3")
+
+    top = submit("top.pdf", path="/")
+    year = submit("year.pdf", path="2024/")
+    q3 = submit("q3.pdf", path="/2024//Q3/")
+    assert [client.get_document_path(one) for one in (top, year, q3)] == [
+        "top.pdf", "2024/year.pdf", "2024/Q3/q3.pdf"]
+
+    def listed(**scope):
+        return {row["id"] for row in client.list_documents(**scope)["documents"]}
+    assert listed(path="/") == {top}
+    assert listed(path="2024") == {year} and listed(path="2024", recursive=True) == {year, q3}
+    assert listed(path="/", recursive=True) == {top, year, q3}
+    assert {row["path"]: (row["document_count"], row["file_count"])
+            for row in client.list_folders()["folders"]} == {
+        "2024": (2, 1), "2024/Q3": (1, 1), "2024/Q4": (0, 0), "2024/Q4/Oct": (0, 0)}
+    assert [(row["path"], row["document_count"])
+            for row in client.list_folders("2024")["folders"]] == [
+        ("2024/Q3", 1), ("2024/Q4", 0)]
+
+    for call, status, said in (
+            (lambda: submit("a.pdf", path="2024"), 400, 'ends in "/": "2024/"'),
+            (lambda: submit("a.pdf", path="2024/b.pdf"), 400, 'ends in "/"'),
+            (lambda: submit("a.pdf", path="2025/"), 404, "No folder at path '2025'"),
+            (lambda: client.list_documents(path="2025"), 404, "No folder at path '2025'"),
+            (lambda: client.list_documents(path="2024", folder_id="2024"), 400, "one of them"),
+            (lambda: client.delete_folder(path="/"), 400, "the library itself"),
+            (lambda: client.delete_folder(), 400, "the library itself")):
+        with pytest.raises(PageIndexAPIError, match=said) as raised:
+            call()
+        assert raised.value.status_code == status
+    assert client.delete_folder(path="2024/")["deleted_documents"] == 2
+    assert listed() == {top}
+
+
+def test_a_file_sent_again_is_stored_again(client, submit):
+    papers = client.create_collection("Papers")["collection"]["id"]
+    for name, scope in (("a", {}), ("b", {"collection_id": papers}),
+                        ("c", {"collection_id": papers, "path": "2024/"})):
+        first = submit(f"{name}.pdf", ("the same", CHART), **scope)
+        with pytest.warns(UserWarning, match=f'stored as "{name}_1.pdf"'):
+            again = submit(f"{name}.pdf", ("the same", CHART), **scope)
+        assert again != first and client.get_document(again)["name"] == f"{name}_1.pdf"
+
+
+def test_the_folders_of_a_collection(client, submit):
+    papers = client.create_collection("Papers")["collection"]["id"]
+    assert client.list_folders(collection_id=papers) == {"folders": [], "total": 0}
+    ids = {path: submit(path.rpartition("/")[2], (path, CHART), collection_id=papers, path=path)
+           for path in ("top.pdf", "2024/a.pdf", "2024/Q3/a.pdf", "2024/Q3/b.pdf")}
+
+    def paths(**scope):
+        return sorted(d["path"] for d in client.list_documents(
+            collection_id=papers, **scope)["documents"])
+    assert paths() == paths(path="/", recursive=True) == sorted(ids)
+    assert paths(path="/") == ["top.pdf"]
+    assert paths(path="2024") == ["2024/a.pdf"]
+    assert paths(path="2024", recursive=True) == ["2024/Q3/a.pdf", "2024/Q3/b.pdf", "2024/a.pdf"]
+    assert client.list_folders(collection_id=papers) == {"folders": [
+        {"path": "2024", "document_count": 3}, {"path": "2024/Q3", "document_count": 2}],
+        "total": 2}
+
+    other = client.create_collection("Other")["collection"]["id"]
+    there = submit("a.pdf", ("elsewhere", CHART), collection_id=other, path="2024/a.pdf")
+    with pytest.raises(PageIndexAPIError, match=there):
+        client.get_document_id("2024/a.pdf")
+    assert client.get_document_id("2024/a.pdf", collection_id=other) == there
+    assert client.get_document_id("2024/a.pdf", collection_id=papers) == ids["2024/a.pdf"]
+
+    for call, status in ((lambda: client.list_folders("root", papers), 400),
+                         (lambda: client.delete_folder(path="/", collection_id=papers), 400),
+                         (lambda: client.delete_folder(collection_id=papers), 400),
+                         (lambda: client.delete_folder(path="top.pdf", collection_id=papers), 404),
+                         (lambda: client.delete_folder(path="2023", collection_id=papers), 404)):
+        with pytest.raises(PageIndexAPIError) as raised:
+            call()
+        assert raised.value.status_code == status
+    assert client.delete_folder(path="2024/Q3", collection_id=papers) == {
+        "collection_id": papers, "path": "2024/Q3", "deleted": True, "deleted_documents": 2}
+    assert paths() == ["2024/a.pdf", "top.pdf"]
+    assert client.get_document_id("2024/a.pdf", collection_id=other) == there
+
+
+def test_a_chat_is_told_of_its_folder(client, submit):
+    from pageindex.agent_tools import targeting_block
+    papers = client.create_collection("Papers")["collection"]["id"]
+    submit("a.pdf", collection_id=papers, path="2024/a.pdf")
+    text, held_to = targeting_block(client, None, None, papers, "2024/")
+    assert held_to == "Papers" and "folder: 2024, in collection: Papers" in text
+    assert ('list_documents(collection="Papers", path="2024", recursive=true) or '
+            'search_documents(questions, collection="Papers", path="2024")') in text
+    with pytest.raises(PageIndexAPIError, match="Folder not found in this collection"):
+        targeting_block(client, None, None, papers, "2025")
 
 
 def test_collections(client, submit):
@@ -314,10 +414,7 @@ def test_a_file_put_in_a_folder_is_numbered_when_its_name_is_taken_there(client,
     with pytest.warns(UserWarning, match='stored as "report_1.pdf"'):
         second = add("second", "2025/Q1/")
     assert place(second) == ("2025/Q1/report_1.pdf", "report_1.pdf")
-    # The same file is the document it is there, whatever its number. In another
-    # folder it is another document, where only that folder's names count.
-    with pytest.warns(UserWarning, match='stored as "report_1.pdf"'):
-        assert add("second", "2025/Q1/") == second
+    # Only the names in that folder count.
     assert place(add("second", "2025/")) == ("2025/report.pdf", "report.pdf")
     assert place(add("second", "/")) == ("report.pdf", "report.pdf")
     with pytest.warns(UserWarning, match='stored as "report_1.pdf"'):
@@ -327,7 +424,7 @@ def test_a_file_put_in_a_folder_is_numbered_when_its_name_is_taken_there(client,
     with pytest.warns(UserWarning, match='stored as "bundle_1.pdf"'):
         assert place(add("whole", "2025/Q2/", "bundle.pdf"))[0] == "2025/Q2/bundle_1.pdf"
     # The path written out is the caller's own, and so is a folder that is a document.
-    for path, why in (("2025/Q1/report.pdf", "already another file"),
+    for path, why in (("2025/Q1/report.pdf", "already a document"),
                       ("2025/Q1/report.pdf/", "is a document")):
         with pytest.raises(PageIndexAPIError, match=why) as raised:
             add("fourth", path)
@@ -361,16 +458,15 @@ def test_a_document_has_a_path_in_its_collection(client, submit):
     for path in ("2024/../x.pdf", "./x.pdf", "a\tb.pdf", "../", " ", ""):
         refused(400, "path", path=path)
 
-    # The same file is the document it is already: at its path, or, without one,
-    # anywhere in the collection. At another path it is another document.
-    assert add("q3", path="2024/Q3/report.pdf") == add("q3", "b.pdf") == q3
     q4 = add("q3", path="2024/Q4/report.pdf")
     assert q4 != q3 and client.get_document(q4)["name"] == "report.pdf"
     assert add("q3", collection_id=other, path="2024/Q3/report.pdf") not in (q3, q4)
 
     # A path is one file's, and a folder or a document, not both.
-    refused(409, "already another file", path="2024/Q3/report.pdf")
-    refused(409, "is a folder", path="2024/Q3")
+    refused(409, "already a document", path="2024/Q3/report.pdf")
+    add("a folder named as a file", path="2024/set.pdf/part.pdf")
+    refused(409, "is a folder", path="2024/set.pdf")
+    refused(400, 'write path="2025/"', path="2025")  # a folder, by what it looks like
     refused(409, "is a document", path="plain.pdf/inside.pdf")
     # Without a path a file takes no name a folder has.
     add("in a folder named as a file", path="bundle.pdf/part.pdf")
@@ -378,22 +474,20 @@ def test_a_document_has_a_path_in_its_collection(client, submit):
 
     old = add("old", path="2024-old/report.pdf")
     assert paths() == ["2024-old/report.pdf", "2024/Q3/report.pdf", "2024/Q4/report.pdf",
-                       "bundle.pdf/part.pdf", "bundle_1.pdf", "plain.pdf"]
-    # A folder's documents and those below it, by whole parts as written, or one document.
-    assert paths(path="2024") == ["2024/Q3/report.pdf", "2024/Q4/report.pdf"]
+                       "2024/set.pdf/part.pdf", "bundle.pdf/part.pdf", "bundle_1.pdf",
+                       "plain.pdf"]
+    # A folder's documents, by whole parts as written, or one document.
+    assert paths(path="2024", recursive=True) == [
+        "2024/Q3/report.pdf", "2024/Q4/report.pdf", "2024/set.pdf/part.pdf"]
     assert paths(path="/2024/Q3/") == paths(path="2024/Q3/report.pdf") == [
         "2024/Q3/report.pdf"]
     assert paths(path="2024/q3") == paths(path="202") == []
-    assert paths(path="") == paths()
-    for call in (lambda: client.list_documents(path="2024"),
-                 lambda: add("in no collection", collection_id=None, path="2024/x.pdf")):
-        with pytest.raises(PageIndexAPIError, match="collection_id") as raised:
-            call()
-        assert raised.value.status_code == 400
+    assert paths(path="", recursive=True) == paths()
 
     # A folder is there while a document is in it: once empty, its path is free.
     client.delete_document(old)
-    assert client.get_document_path(add("new", path="2024-old")) == "2024-old"
+    client.delete_document(client.get_document_id("bundle.pdf/part.pdf"))
+    assert client.get_document_path(add("new", path="bundle.pdf")) == "bundle.pdf"
     assert client.delete_collection(filings)["deleted_documents"] == 6
     assert client.list_documents()["total"] == 1
 

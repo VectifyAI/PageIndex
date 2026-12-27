@@ -35,7 +35,6 @@ import re
 import threading
 import time
 import weakref
-from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -377,14 +376,12 @@ def _resolve_folder(client, path, allowed_ids: Optional[frozenset] = None,
         folder = str(path).strip("/")
         if folder in ("", "root"):
             return "", None
-        paths = [row["id"] for row in client.list_folders()["folders"]]
     else:
         from .local_api import _collection_path
         folder = _collection_path(path, "path")
         if not folder:
             return "", None
-        paths = [row["id"] for row in _folders(
-            client, _all_documents(client, **(scope or {})))]
+    paths = [row["path"] for row in client.list_folders(**(scope or {}))["folders"]]
     if folder in paths:
         return folder, None
     inside = f'collection="{collection}"' if collection is not None else ""
@@ -442,11 +439,19 @@ def _resolve_scope(client, path: str, recursive: bool, collection: Optional[str]
             )
         scope = {"collection_id": collection_id}
         folder, error = _resolve_folder(client, path, allowed_ids, collection, scope)
-        return {**scope, **({"path": folder} if folder else {})}, error
+        if folder or not recursive:
+            scope.update(path=folder or "/", recursive=recursive)
+        return scope, error
     folder, error = _resolve_folder(client, path, allowed_ids)
     if not folder and (recursive or allowed_ids is not None):
         return {}, error
     return {"folder_id": folder or "root", "recursive": recursive}, error
+
+
+def _in_a_folder(scope: dict[str, Any]) -> bool:
+    """Whether the scope is one folder, not the top of the library or a collection."""
+    return (scope.get("path", "/") != "/"
+            or scope.get("folder_id", "root") != "root")
 
 
 def _as_filter(client, text: Any, collection: Optional[str],
@@ -520,31 +525,6 @@ def _beginning(client, doc: dict[str, Any]) -> dict[str, str]:
     return {"preview": text} if text else {}
 
 
-def _folders(client, documents: Optional[list[dict[str, Any]]] = None,
-             ) -> list[dict[str, Any]]:
-    """Every folder, with how many documents are in it and under it as `file_count`: by
-    those directly in it alone, one that only holds folders would seem empty. Of a
-    collection's ``documents``, the folders their paths name."""
-    if documents is None:
-        rows = client.list_folders()["folders"]
-    else:
-        files = Counter(doc["path"].rpartition("/")[0] for doc in documents)
-        paths = set()
-        for path in files:
-            while path:
-                paths.add(path)
-                path = path.rpartition("/")[0]
-        rows = [{"id": path, "parent_folder_id": path.rpartition("/")[0] or None,
-                 "file_count": files[path]} for path in sorted(paths)]
-    counts: Counter = Counter()
-    for row in rows:
-        path = row["id"]
-        while path:
-            counts[path] += row["file_count"]
-            path = path.rpartition("/")[0]
-    return [{**row, "file_count": counts[row["id"]]} for row in rows]
-
-
 def _place(client, doc: dict[str, Any]) -> dict[str, str]:
     """What the tools take a listed document by: its path, and in a collection the
     collection's name with it."""
@@ -552,12 +532,6 @@ def _place(client, doc: dict[str, Any]) -> dict[str, str]:
         return {"path": doc["path"]}
     return {"collection": client._api.collection_names()[doc["collectionId"]],
             "path": doc["path"]}
-
-
-def _level(documents: list[dict[str, Any]], scope: dict[str, Any]) -> list[dict[str, Any]]:
-    """Those of a collection's documents that are in the scope's folder itself."""
-    return [doc for doc in documents
-            if doc["path"].rpartition("/")[0] == scope.get("path", "")]
 
 
 def _reference(path: str, collection: Optional[str]) -> dict[str, str]:
@@ -894,24 +868,22 @@ def _list_documents(client, path: str = "", folder_id: str = "root",
     folders, collections = [], []
     if filter not in (None, ""):
         scope["filter"] = _as_filter(client, filter, collection, _allowed_ids)
-    level = collection is not None and not recursive  # list_documents() gives all below
-    if _allowed_ids is None and not order_by and not level:
+    # The folder's path, "" for the top.
+    here = scope.get("path", scope.get("folder_id", "root")).strip("/")
+    here = "" if collection is None and here == "root" else here
+    if _allowed_ids is None and not order_by:
         listing = client.list_documents(limit=limit, offset=offset, **scope)
         window, total = listing["documents"], listing["total"]
     else:
         documents = _scope_documents(_all_documents(client, **scope), _allowed_ids)
-        if level:
-            documents = _level(documents, scope)
         if order_by:
             documents = _ordered(client, documents, order_by, _allowed_ids)
         window, total = documents[offset:offset + limit], len(documents)
     if not recursive and not offset:  # the cloud gives them with every page
-        here = (scope.get("path", "") if collection is not None
-                else "" if scope["folder_id"] == "root" else scope["folder_id"])
-        folders = [{"path": row["id"], "document_count": row["file_count"]}
-                   for row in (_folders(client) if collection is None else _folders(
-                       client, _all_documents(client, collection_id=scope["collection_id"])))
-                   if (row["parent_folder_id"] or "") == here]
+        folders = [{"path": row["path"], "document_count": row["document_count"]}
+                   for row in client.list_folders(
+                       collection_id=scope.get("collection_id"))["folders"]
+                   if row["path"].rpartition("/")[0] == here]
         if collection is None and not here:
             collections = _collections(client)
     window_end = offset + len(window)
@@ -955,10 +927,10 @@ def _list_documents(client, path: str = "", folder_id: str = "root",
         elif collection is not None:
             empty = ("This collection is empty. See the other collections with "
                      "list_collections(), or the folder tree with list_documents()"
-                     if "path" not in scope else
+                     if not here else
                      "No document is in this folder of the collection. List the "
                      f'collection\'s top with list_documents(collection="{collection}")')
-        elif scope.get("folder_id", "root") != "root":
+        elif here:
             empty = ("This folder is empty. List another folder, or the library "
                      "root with list_documents()")
         else:
@@ -1028,11 +1000,9 @@ def _get_folder_structure(client, path: str = "", depth: Optional[int] = None,
         folder = scope.get("path", "")
     if error is not None:
         return error
-    inside = None if collection is None else _all_documents(  # a collection's documents
-        client, collection_id=scope["collection_id"])
     children: dict[str, list] = {}
-    for row in _folders(client, inside):
-        children.setdefault(row["parent_folder_id"] or "", []).append(row)
+    for row in client.list_folders(collection_id=scope.get("collection_id"))["folders"]:
+        children.setdefault(row["path"].rpartition("/")[0], []).append(row)
     shown: list[dict] = []
     truncated = False
 
@@ -1045,7 +1015,7 @@ def _get_folder_structure(client, path: str = "", depth: Optional[int] = None,
                 out["truncated"] = truncated = True
                 break
             shown.append(row)
-            folders.append(node(row["id"], row["file_count"], levels - 1))
+            folders.append(node(row["path"], row["document_count"], levels - 1))
         if folders:
             out["folders"] = folders
         return out
@@ -1155,8 +1125,6 @@ def _search_documents(client, questions: list[str], top_k: Optional[int] = None,
     if filter not in (None, ""):
         scope["filter"] = _as_filter(client, filter, collection, _allowed_ids)
     documents = _scope_documents(_all_documents(client, **scope), _allowed_ids)
-    if collection is not None and not recursive:
-        documents = _level(documents, scope)
     ready = {doc["id"]: doc for doc in documents if doc["status"] == "completed"}
     processing = sum(doc["status"] not in ("completed", "failed") for doc in documents)
     if client._api.relevance_search and ready:
@@ -1227,8 +1195,7 @@ def _search_documents(client, questions: list[str], top_k: Optional[int] = None,
     elif ready:
         options += ["Ask in other words: the ones a document would use, as this search "
                     "matches words, not meaning",
-                    *([_WIDER] if scope.get("path")
-                      or scope.get("folder_id", "root") != "root" else []),
+                    *([_WIDER] if _in_a_folder(scope) else []),
                     "List what is here with list_documents("
                     + (f'collection="{collection}")' if collection is not None else ")")]
         summary = (f"Searched {len(ready)} document(s): none has these words in its text, "
@@ -1299,7 +1266,7 @@ def _judged_documents(client, asked: list[str], top_k: Optional[int],
                            "searching again")
     else:
         summary = f"Searched {len(ready)} document(s): none looks likely to answer."
-        if scope.get("path") or scope.get("folder_id", "root") != "root":
+        if _in_a_folder(scope):
             options.append(_WIDER)
         options.append("Ask in other words, or list what is here with list_documents()")
     if processing:
@@ -2745,7 +2712,7 @@ def library_block(client) -> str:
     of a local library, as text for an agent's prompt."""
     from .local_api import _fields
     documents = _all_documents(client)
-    folders = _folders(client)
+    folders = client.list_folders()["folders"]
     lines = [f"The library holds {len(documents)} document(s)."]
 
     def section(title: str, rows: list[str]) -> None:
@@ -2755,7 +2722,7 @@ def library_block(client) -> str:
             lines.append(f"- and {len(rows) - _CONTEXT_ROWS} more")
 
     section("Its folders, each with how many documents are in it and under it:",
-            [f"- {row['id']} ({row['file_count']})" for row in folders])
+            [f"- {row['path']} ({row['document_count']})" for row in folders])
     section("Its collections, each with how many documents it has:",
             [f"- {row['name']} ({row['document_count']})"
              + (f": {row['description']}" if row["description"] else "")
@@ -2808,10 +2775,11 @@ def folder_targeting_block(client, folder_id) -> Optional[str]:
     )
 
 
-def collection_targeting_block(client, collection_id,
+def collection_targeting_block(client, collection_id, path=None,
                                ) -> tuple[Optional[str], Optional[str]]:
-    """The collection_id targeting text, in the folder block's shape, and
-    the collection's name, which the tools address it by."""
+    """The collection_id targeting text, in the folder block's shape, for its folder
+    at path when one is given, and the collection's name, which the tools address
+    it by."""
     if collection_id is None:
         return None, None
     if not isinstance(collection_id, str) or not collection_id:
@@ -2825,15 +2793,26 @@ def collection_targeting_block(client, collection_id,
     metadata = {key: collection[key] for key in ("id", "name", "description")
                 if collection.get(key)}
     name = json.dumps(collection.get("name"), ensure_ascii=False)
+    from .local_api import _collection_path
+    folder = _collection_path(path or "", "path")
+    said, place, all_of_it = f"collection: {collection.get('name')}", f"collection={name}", ""
+    if folder:
+        if folder not in [row["path"] for row in client.list_folders(
+                collection_id=collection_id)["folders"]]:
+            raise PageIndexAPIError(
+                f"Folder not found in this collection: {folder}", status_code=404)
+        said = f"folder: {folder}, in " + said
+        place += f", path={json.dumps(folder, ensure_ascii=False)}"
+        all_of_it = ", recursive=true"
     return (
-        f"The user has specified collection: {collection.get('name')}\n"
+        f"The user has specified {said}\n"
         f"Collection metadata: {json.dumps(metadata, ensure_ascii=False)}\n"
-        f"Discover its documents with list_documents(collection={name}) "
-        f"or search_documents(questions, collection={name})."
+        f"Discover its documents with list_documents({place}{all_of_it}) "
+        f"or search_documents(questions, {place})."
     ), collection.get("name")
 
 
-def targeting_block(client, doc_id, folder_id=None, collection_id=None,
+def targeting_block(client, doc_id, folder_id=None, collection_id=None, path=None,
                     ) -> tuple[Optional[str], Optional[str]]:
     """The chat lanes' leading user message: the folder or collection
     block, then the document block, joined as the managed chat joins them,
@@ -2845,7 +2824,7 @@ def targeting_block(client, doc_id, folder_id=None, collection_id=None,
             "collection_id scopes the chat to one collection — pass it "
             "without doc_id and folder_id.")
     collection_block, collection = collection_targeting_block(
-        client, collection_id)
+        client, collection_id, path)
     blocks = [folder_targeting_block(client, folder_id), collection_block,
               doc_targeting_block(client, doc_id)]
     return "\n\n".join(block for block in blocks if block) or None, collection

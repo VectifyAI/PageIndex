@@ -83,7 +83,7 @@ class PageDBStore:
         document.move(_path(meta))
         document.update_metadata({_OURS: _encodable({
             key: meta[key] for key in ("description", "createdAt", "metadata", "mode",
-                                       "collectionId", "fileHash") if key in meta})})
+                                       "collectionId") if key in meta})})
 
     def update_meta(self, doc_id: str, **changes) -> None:
         document = self._document(doc_id)
