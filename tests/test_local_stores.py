@@ -978,6 +978,12 @@ def test_the_tools_pick_documents_by_metadata(client, submit):
             assert refused.get("errorCode") == "INVALID_INPUT", (tool, wrong)
 
 
+def test_a_field_whose_lists_are_all_empty_is_one_to_filter_by(client, submit):
+    submit("a.pdf", metadata={"tags": []})
+    without = _run(client, "list_documents", filter='{"tags": {"$ne": "archived"}}')
+    assert _paths(without) == ["a.pdf"]
+
+
 def test_library_context(client, submit):
     assert client.library_context() == "The library holds 0 document(s)."
     client.create_folder("Research")
