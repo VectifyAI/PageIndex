@@ -93,7 +93,7 @@ def _detect_numbering(line: Line) -> None:
             return
     text = raw_text_of_line(line)
     measure_item = _NUMBERING_PREFIX_RE.match(text)
-    if measure_item and measure_item.group(1) and "1" <= measure_item.group(1)[0] <= "9":
+    if measure_item and measure_item.group(1) and measure_item.group(1)[0].isdecimal():
         line.state_slot = 1
         line.style_slot = measure_item.group(1)
         return

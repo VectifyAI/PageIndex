@@ -1621,3 +1621,16 @@ def test_tounicode_parser_gets_past_a_stray_delimiter(stray):
     res = subprocess.run([sys.executable, "-c", code], capture_output=True,
                          cwd=Path(__file__).parent.parent, timeout=15)
     assert res.stdout.strip() == b"{1: 'A', 2: 'B'}", res.stderr.decode()
+
+
+@pytest.mark.parametrize("prefix", ["12", "\uff11\uff12"])
+def test_flash_recognizes_decimal_section_numbers_in_both_widths(prefix):
+    from pageindex.flash.model.numbering import numbering_kind, numbering_text, numbering_value
+    from pageindex.flash.model.rects import Rect
+    from pageindex.flash.model.span_line import Line, Span, append_span
+
+    line = Line()
+    append_span(line, Span(Rect(0, 0, 100, 12), prefix + ". Overview", "Arial", 12, False, False))
+    assert numbering_kind(line) == 1
+    assert numbering_text(line) == prefix
+    assert numbering_value(line) == 12
