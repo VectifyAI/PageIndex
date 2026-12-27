@@ -149,7 +149,7 @@ def _library(client):
     return (documents, [client._api._store.get_tree(document["id"])
                         for document in documents],
             client.list_folders(), client.list_collections(),
-            client._api._store.folder_details())
+            client._api._store.folders(), client._api._store.details())
 
 
 def test_a_json_library_is_converted_whole(json_client, tmp_path):
@@ -461,7 +461,7 @@ def test_the_folders_another_program_made_have_ids(kind, tmp_path):
     if kind == "json":
         pytest.skip("only PageDB libraries are shared")
     import pagedb
-    theirs = pagedb.PageDB(tmp_path / "store" / "pagedb").create_collection("documents")
+    theirs = pagedb.PageDB(tmp_path / "store" / "pagedb").create_library("documents")
     theirs.create_folder("Research/2024")
     client = PageIndexClient(storage_path=str(tmp_path / "store"))
     research, year = (client.get_folder_id(path) for path in ("Research", "Research/2024"))
@@ -471,6 +471,25 @@ def test_the_folders_another_program_made_have_ids(kind, tmp_path):
     assert client.get_folder_path(year) == "Archive/2024"
     ids = [row["id"] for row in client.list_folders()["folders"]]
     assert len(set(ids)) == 4 and research in ids
+
+
+def test_the_collections_another_program_made(kind, tmp_path):
+    if kind == "json":
+        pytest.skip("only PageDB libraries are shared")
+    import pagedb
+    (tmp_path / "report.pdf").write_bytes(build_pdf([TEXT]))
+    library = pagedb.PageDB(tmp_path / "store" / "pagedb").create_library("documents")
+    library.create_collection("Papers", metadata={"owner": "Li"}).add_document(
+        tmp_path / "report.pdf", path="2024/report.pdf")
+    client = PageIndexClient(storage_path=str(tmp_path / "store"))
+    listed, = client.list_collections()["collections"]
+    assert (listed["name"], listed["document_count"]) == ("Papers", 1) and listed["created_at"]
+    client.update_collection(listed["id"], description="What we read")
+    inside = client.get_document_id("2024/report.pdf", collection_id=listed["id"])
+    client.update_document(inside, collection_id=listed["id"], path="2025/")
+    theirs, = library.list_collections()
+    assert theirs.list_documents()[0].path == "2025/report.pdf"
+    assert theirs.metadata["owner"] == "Li" and theirs.description == "What we read"
 
 
 def test_a_folder_of_the_library_by_its_path(client, submit):
@@ -957,7 +976,7 @@ def test_the_metadata_of_a_document_another_program_added(kind, tmp_path):
     import pagedb
     path = tmp_path / "theirs.pdf"
     path.write_bytes(build_pdf([TEXT]))
-    pagedb.PageDB(tmp_path / "store" / "pagedb").create_collection(
+    pagedb.PageDB(tmp_path / "store" / "pagedb").create_library(
         "documents").add_document(path, metadata={"team": "x", "size": 3})
     client = PageIndexClient(storage_path=str(tmp_path / "store"))
     theirs = client.get_document_id("theirs.pdf")
@@ -1009,9 +1028,11 @@ def test_a_library_may_begin_with_a_collection(client, tmp_path):
 
 def test_a_list_of_collections_that_cannot_be_read_is_not_written_over(
         kind, client, submit, tmp_path):
+    if kind == "pagedb":
+        pytest.skip("PageDB keeps its collections itself")
     papers = client.create_collection("Papers")["collection"]["id"]
     inside = submit(collection_id=papers)
-    collections = tmp_path / "store" / ("pagedb" if kind == "pagedb" else "") / "collections.json"
+    collections = tmp_path / "store" / "collections.json"
     whole = collections.read_bytes()
     collections.write_bytes(whole[:-3])
     for change in (lambda: client.create_collection("New"), client.list_collections,
@@ -1498,12 +1519,10 @@ def test_a_list_of_folders_that_cannot_be_read_is_not_written_over(
     before = folders.read_bytes()
     for change in (lambda: client.create_folder("New"), client.list_folders,
                    lambda: client.delete_folder(path="Research"),
-                   lambda: submit("in.pdf", path="Research/")):
+                   lambda: submit("in.pdf", path="Research/"), submit):
         with pytest.raises(PageIndexAPIError, match="folders.json"):
             change()
     assert folders.read_bytes() == before
-    # Told only once the document is indexed, it would have cost the model calls.
-    assert client.get_document(submit())["folderId"] is None
 
 
 def test_update_document(client, submit):
