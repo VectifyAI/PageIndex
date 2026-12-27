@@ -439,6 +439,32 @@ def test_a_folder_move_that_fails_midway_is_undone(json_client, tmp_path, monkey
             path="New", **scope)["documents"]] == ["New/report_1.pdf", "New/report.pdf"]
 
 
+def test_what_pagedb_has_no_room_for_is_an_error_of_this_package(kind, client, submit):
+    if kind == "json":
+        pytest.skip("a JSON library keeps a folder and a document of one path")
+    client.create_folder("2024")
+    client.create_folder("taken.pdf")
+    submit("a.pdf", path="2024/")
+    moved = submit("b.pdf", path="2024/")
+    accent, letters = "Caf\u00e9", "Cafe\u0301"
+    client.create_collection(accent)
+    papers = client.create_collection("Papers")["collection"]["id"]
+    before = client.list_folders(), client.list_collections(), client.list_documents()
+    for refused, said in (
+            (lambda: client.create_folder("2024/a.pdf"), "2024/a.pdf is a document"),
+            (lambda: client.update_folder(path="taken.pdf", new_path="2024/a.pdf"),
+             "2024/a.pdf is a document"),
+            (lambda: submit("taken.pdf"), "taken.pdf is a folder"),
+            (lambda: client.create_collection(letters), "a collection named"),
+            (lambda: client.update_collection(papers, name=letters), "a collection named")):
+        with pytest.raises(PageIndexAPIError, match=said) as raised:
+            refused()
+        assert raised.value.status_code == 409
+    assert before == (
+        client.list_folders(), client.list_collections(), client.list_documents())
+    assert client.get_document_path(moved) == "2024/b.pdf"
+
+
 def test_the_folders_another_program_made_have_ids(kind, tmp_path):
     if kind == "json":
         pytest.skip("only PageDB libraries are shared")
