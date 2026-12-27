@@ -585,6 +585,40 @@ class CloudAPI:
                 status_code=response.status_code)
         return response.json()
 
+    def update_document(self, doc_id: str, metadata: Optional[Dict[str, Any]] = None,
+                        folder_id: Optional[str] = None, collection_id: Optional[str] = None,
+                        path: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Move a document, and change its metadata in the same request.
+
+        Args:
+            doc_id (str): Document ID.
+            metadata (dict, optional): Keys to set; None removes one.
+            folder_id (str, optional): The folder to move it to; "root" for none.
+            collection_id (str, optional): The collection to move it to.
+            path (str, optional): With collection_id, its path there, or a folder of it ending in "/".
+
+        Returns:
+            dict: {"doc_id", "metadata", "folderId", "collectionId", "path"}, as it now stands.
+        """
+        _no_empty_ids("update document", folder_id=folder_id, collection_id=collection_id)
+        changes = {"metadata": metadata, "folder_id": folder_id,
+                   "collection_id": collection_id, "path": path}
+        response = self._http.patch(
+            f"{self.BASE_URL}/doc/{_enc(doc_id)}/",
+            headers=self._headers(),
+            json={key: value for key, value in changes.items() if value is not None},
+            timeout=30
+        )
+        if response.status_code != 200:
+            raise PageIndexAPIError(
+                f"Failed to update document: {response.text}",
+                status_code=response.status_code)
+        changed = response.json()
+        return {"doc_id": changed["doc_id"], "metadata": changed["metadata"],
+                "folderId": changed["folder_id"], "collectionId": changed["collection_id"],
+                "path": changed["path"]}
+
     def delete_document(self, doc_id: str) -> Dict[str, Any]:
         """
         Delete a PageIndex document and all its associated data.

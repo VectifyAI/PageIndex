@@ -1243,17 +1243,22 @@ class PageIndexClient:
         place = _collection_path(path, "path")
         return self.get_folder_id(place) if place else None
 
+    def _folder_for_file(self, path: str, folder_id: Optional[str],
+                         prefix: str) -> Optional[str]:
+        """As ``_folder_at``, of the folder that ``path`` puts a file in."""
+        if not str(path).rstrip().endswith(("/", "\\")):
+            raise PageIndexAPIError(
+                f"{prefix}: path is the folder of the library the file goes in under "
+                f'its own name, and ends in "/": "{path}/". For a path in a collection, '
+                "pass collection_id too.", status_code=400)
+        return self._folder_at(path, folder_id)
+
     def _upload(self, file_path: str, wait: bool, timeout: float = 1800.0,
                 *, stacklevel: int = 3, **options) -> dict[str, Any]:
         path = options.get("path")
         if path is not None and options.get("collection_id") is None:
-            if not str(path).rstrip().endswith(("/", "\\")):
-                raise PageIndexAPIError(
-                    "Failed to submit document: path is the folder of the library the "
-                    f'file goes in under its own name, and ends in "/": "{path}/".',
-                    status_code=400)
-            options["folder_id"] = self._folder_at(
-                options.pop("path"), options.get("folder_id"))
+            options["folder_id"] = self._folder_for_file(
+                options.pop("path"), options.get("folder_id"), "Failed to submit document")
         result = self._api.submit_document(file_path=file_path, **options)
         # With the name in the path, the document is at the path asked.
         if str(options.get("path") or "/").rstrip().endswith(("/", "\\")):
@@ -2983,38 +2988,67 @@ class PageIndexClient:
 
     def update_document(self, doc_id: str, *,
                         metadata: Optional[dict[str, Any]] = None,
-                        folder_id: Optional[str] = None) -> dict[str, Any]:
+                        folder_id: Optional[str] = None,
+                        path: Optional[str] = None,
+                        collection_id: Optional[str] = None) -> dict[str, Any]:
         """
-        Set metadata keys on a document: a key set to None is removed, and
-        the keys not named stay. The metadata rules of ``submit_document()``
-        apply: a breach raises PageIndexAPIError (HTTP 400). Local: in a
+        Change a document's metadata, move it, or both at once.
+
+            client.update_document(doc_id, metadata={"year": 2025, "draft": None})
+            client.update_document(doc_id, path="2024/Q3/")    # to a folder of the library
+            client.update_document(doc_id, collection_id=papers, path="2024/Q3/")
+            client.update_document(doc_id, collection_id=papers, path="2024/Q3/new-name.pdf")
+
+        ``metadata`` sets keys: a key set to None is removed, and the keys
+        not named stay. The metadata rules of ``submit_document()`` apply,
+        those of the place the document is moved to: a breach raises
+        PageIndexAPIError (HTTP 400), and nothing is changed. Local: in a
         collection, the document's own value counts for a key's type too;
         when no other document has the key, remove it first to set another
         type.
 
-            client.update_document(doc_id, metadata={"year": 2025, "draft": None})
+        ``path`` and ``collection_id`` name the whole place, as in
+        ``submit_document()``: ``path`` alone is a folder of the library, so
+        it takes a document out of its collection. A document keeps its ID,
+        its outline and its name; a name that is taken where it goes is
+        numbered.
 
-        On the cloud the client reads the document's metadata, then writes
-        the whole of it back, so of two writers at once the later one wins.
+        On the cloud a document's metadata is read, then written back as a
+        whole, so of two writers at once the later one wins.
 
         Args:
             doc_id (str): Document ID.
-            metadata (dict, optional): The keys to set. The cloud needs it.
-            folder_id (str, optional): Local-only: the folder to move the
-                document to; "root" is the library root. The cloud API
-                moves no document, so there it raises PageIndexAPIError.
+            metadata (dict, optional): The keys to set. The cloud needs it
+                when the document is not moved.
+            folder_id (str, optional): The ID of the library's folder to move
+                the document to, as ``path`` does by its path; "root" is the
+                library itself.
+            path (str, optional): Where to move the document. In the library,
+                a folder there is, ``"2024/Q3/"``, or ``"/"``, the library
+                itself. With ``collection_id``, a folder of the collection, or
+                the document's path there, ``"2024/Q3/new-name.pdf"``, whose
+                last part becomes its name (cloud: 'name' is still the
+                file's); one that is taken raises PageIndexAPIError (HTTP 409).
+            collection_id (str, optional): The ID of the collection to move
+                the document to. Without ``path`` it goes to the top, or
+                stays where it is when it is in that collection already.
 
         Returns:
             dict: {'doc_id', 'metadata'}: the metadata as it now stands;
-            in local mode also 'folderId'.
+            in local mode, or when the document is moved, also 'folderId',
+            'collectionId' and 'path'.
         """
-        if not getattr(self, "api_key", None):
-            return self._api.update_document(doc_id, metadata, folder_id)
-        if folder_id is not None or metadata is None:
-            raise PageIndexAPIError(
-                "update_document changes a cloud document's metadata: pass "
-                "metadata=, and no folder_id, which is local-only.")
+        if path is not None and collection_id is None:
+            folder_id, path = self._folder_for_file(
+                path, folder_id, "Failed to update document") or "root", None
         api = self._api
+        if not getattr(self, "api_key", None) or not (
+                folder_id is collection_id is path is None):
+            return api.update_document(doc_id, metadata, folder_id, collection_id, path)
+        if metadata is None:
+            raise PageIndexAPIError(
+                "update_document: pass the metadata to set, or where to move the "
+                "document.")
         current = api.get_document(doc_id).get("metadata") or {}
         return api.set_document_metadata(doc_id, {
             key: value for key, value in {**current, **metadata}.items()

@@ -89,11 +89,15 @@ class PageDBStore:
 
     def update_meta(self, doc_id: str, **changes) -> None:
         document = self._document(doc_id)
-        if "metadata" in changes:
-            document.update_metadata({_OURS: _encodable({
-                **document.metadata.get(_OURS, {}), "metadata": changes["metadata"]})})
+        meta = {**_meta(document), **changes}
         if "folderId" in changes:
-            document.move(_path({"name": document.filename, **changes}))
+            left = document.path.rpartition("/")[0]
+            document.move(_path(meta))
+            self._drop_emptied(left)
+        if "metadata" in changes or "collectionId" in changes:
+            document.update_metadata({_OURS: _encodable({
+                **document.metadata.get(_OURS, {}), "metadata": meta.get("metadata"),
+                "collectionId": meta.get("collectionId")})})
 
     def get_meta(self, doc_id: str) -> "dict | None":
         document = self._document(doc_id)
@@ -134,16 +138,20 @@ class PageDBStore:
         except pagedb.NotFoundError:
             return False
         deleted = collection.delete_document(doc_id)
-        # One of the SDK's collections has the folders its documents' paths name and no
-        # other: PageDB keeps a folder that was emptied, where a document could not go.
+        self._drop_emptied(folder)
+        return deleted
+
+    def _drop_emptied(self, folder: str) -> None:
+        """One of the SDK's collections has the folders its documents' paths name and no
+        other: PageDB keeps a folder that was emptied, where a document could not go."""
+        import pagedb
         if folder.partition("/")[0] in self.collections():
             try:
                 while "/" in folder:
-                    collection.delete_folder(folder, recursive=False)
+                    self._collection().delete_folder(folder, recursive=False)
                     folder = folder.rpartition("/")[0]
             except (pagedb.ConflictError, pagedb.NotFoundError):
                 pass  # it has documents still, or another program took it away
-        return deleted
 
     # ── folders ──
     def folders(self) -> "list[str]":
