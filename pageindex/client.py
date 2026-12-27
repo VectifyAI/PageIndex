@@ -533,9 +533,9 @@ class PageIndexClient:
             same meaning everywhere, cloud clients included.
         storage_path (str or os.PathLike, optional): Local mode only —
             directory where indexed documents are stored. Defaults to
-            ``./.pageindex``. A new one is kept in PageDB when pagedb is
-            installed (``pip install "pageindex[pagedb]"``), else as JSON
-            files; one that has JSON documents goes on as JSON.
+            ``./.pageindex``. A new one is kept in PageDB, or as JSON
+            files on a machine pagedb has no package for; one that has
+            JSON documents goes on as JSON.
         index_backend (dict, optional): Local mode only — connection
             overrides for the indexing lane's LLM calls. Keys are
             LiteLLM's own connection params — ``api_key``, ``api_base``,
