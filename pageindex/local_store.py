@@ -204,7 +204,8 @@ class DocStore:
         self._write_manifest(manifest)
 
     def update_meta(self, doc_id: str, **changes) -> None:
-        """Changes a document's ``folderId`` or ``metadata``."""
+        """Changes a document's ``metadata``, or its place: ``folderId``, or
+        ``collectionId`` with ``path`` and ``name``."""
         self._write_meta(doc_id, {**self.get_meta(doc_id), **changes})
 
     def _read_doc_file(self, doc_id: str, name: str):

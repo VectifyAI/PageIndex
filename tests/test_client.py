@@ -2172,7 +2172,7 @@ class FakeResponse:
 def _patch_requests(monkeypatch, handler):
     """Replace cloud_api's session verbs with per-verb fakes."""
     import requests
-    for verb in ("get", "post", "put", "delete"):
+    for verb in ("get", "post", "put", "patch", "delete"):
         monkeypatch.setattr(requests.Session, verb,
                             lambda self, url, _verb=verb.upper(), **kw: handler(_verb, url, kw))
 
@@ -3803,6 +3803,37 @@ def test_update_document_changes_only_the_keys_named(served):
     stored(None)
     client.update_document("pi/1", metadata={"year": 2025, "draft": None})
     assert calls[-1]["json"] == {"year": 2025}
+
+
+def test_update_document_moves_a_cloud_document(served):
+    client, calls, answers = served
+    answers.to = lambda method, path, kw: (
+        {"folders": [{"id": "folder-1", "name": "Research", "parent_folder_id": None},
+                     {"id": "folder-2", "name": "2024", "parent_folder_id": "folder-1"}]}
+        if method == "GET" else
+        {"doc_id": "pi/1", "name": "a.pdf", "metadata": {"year": 2024}, "folder_id": None,
+         "collection_id": "col-1", "path": "2024/a.pdf"})
+
+    assert client.update_document(
+        "pi/1", collection_id="col-1", path="2024/", metadata={"draft": None}) == {
+        "doc_id": "pi/1", "metadata": {"year": 2024}, "folderId": None,
+        "collectionId": "col-1", "path": "2024/a.pdf"}
+    assert (calls[-1]["method"], calls[-1]["path"]) == ("PATCH", "/doc/pi%2F1/")
+    assert calls[-1]["json"] == {
+        "collection_id": "col-1", "path": "2024/", "metadata": {"draft": None}}
+
+    # The library's folder at a path goes by its ID.
+    for place, folder in (({"path": "Research/2024/"}, "folder-2"), ({"path": "/"}, "root"),
+                          ({"folder_id": "folder-1"}, "folder-1")):
+        client.update_document("pi/1", **place)
+        assert calls[-1]["json"] == {"folder_id": folder}
+
+    sent = len(calls)
+    for refused in ({"path": "Research/2024/a.pdf"}, {"path": "/", "folder_id": "root"},
+                    {"collection_id": ""}, {}):
+        with pytest.raises(PageIndexAPIError):
+            client.update_document("pi/1", **refused)
+    assert not [call for call in calls[sent:] if call["method"] != "GET"]
 
 
 def test_a_path_in_a_collection_goes_to_the_cloud(searching, sample_pdf):

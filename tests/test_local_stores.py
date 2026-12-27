@@ -366,8 +366,6 @@ def test_collections(client, submit):
     assert client.get_collection(filings["id"])["metadata_schema"] == {
         "fields": {"year": {"type": "number"}}, "learned": True}
 
-    with pytest.raises(PageIndexAPIError, match="cannot be moved to a folder"):
-        client.update_document(inside, folder_id="Research")
     for call in (lambda: submit(folder_id="Research", collection_id=papers),
                  lambda: client.list_documents(folder_id="root", collection_id=papers)):
         with pytest.raises(PageIndexAPIError, match="cannot be combined") as raised:
@@ -489,6 +487,84 @@ def test_a_document_has_a_path_in_its_collection(client, submit):
     assert client.get_document_path(add("new", path="bundle.pdf")) == "bundle.pdf"
     assert client.delete_collection(filings)["deleted_documents"] == 6
     assert client.list_documents()["total"] == 1
+
+
+def test_a_document_is_moved_to_any_place(client, submit):
+    papers, filings = (client.create_collection(name)["collection"]["id"]
+                       for name in ("Papers", "Filings"))
+    client.create_folder("Research/2024")
+    moved = submit("a.pdf", metadata={"year": 2024})
+
+    def move(doc_id=moved, **place):
+        client.update_document(doc_id, **place)
+        document = client.get_document(doc_id)
+        assert client.get_document_path(doc_id) == document["path"]
+        assert document["path"].endswith(document["name"])
+        return document["collectionId"], document["folderId"], document["path"]
+
+    def folders():
+        return [row["path"] for row in client.list_folders(collection_id=papers)["folders"]]
+
+    # In the library, and into a collection and about it.
+    assert move(path="Research/2024/") == (None, "Research/2024", "Research/2024/a.pdf")
+    assert move(path="/") == (None, None, "a.pdf")
+    assert move(collection_id=papers) == (papers, None, "a.pdf")
+    assert move(collection_id=papers, path="2024/Q1/") == (papers, None, "2024/Q1/a.pdf")
+    assert move(collection_id=papers, path="2024/Q2/b.pdf") == (papers, None, "2024/Q2/b.pdf")
+    assert folders() == ["2024", "2024/Q2"]
+    assert move(collection_id=papers) == (papers, None, "2024/Q2/b.pdf")  # there already
+    assert move(collection_id=papers, path="2024/Q2/") == (papers, None, "2024/Q2/b.pdf")
+    assert client.get_document_id("2024/Q2/b.pdf", collection_id=papers) == moved
+    assert client.get_tree(moved)["result"] and client.page_image(moved, 1)
+
+    # To another collection, and out of it.
+    assert move(collection_id=filings, path="/") == (filings, None, "b.pdf")
+    assert folders() == []
+    assert client.update_document(moved, path="Research/") == {
+        "doc_id": moved, "metadata": {"year": 2024}, "folderId": "Research",
+        "collectionId": None, "path": "Research/b.pdf"}
+    assert client.list_documents(collection_id=filings)["total"] == 0
+    assert [d["id"] for d in client.list_documents(path="Research")["documents"]] == [moved]
+
+
+def test_a_document_is_not_moved_onto_another(client, submit):
+    papers = client.create_collection("Papers")["collection"]["id"]
+    submit("a.pdf", collection_id=papers, path="2024/a.pdf")
+    moved = submit("a.pdf", collection_id=papers, path="2025/a.pdf")
+    before = client.get_document(moved)
+    for place, status in (({"path": "2024/a.pdf"}, 409), ({"path": "2024/a.pdf/b.pdf"}, 409),
+                          ({"path": "2025/a.pdf/b.pdf"}, 409), ({"path": "2024"}, 400),
+                          ({"path": "../a.pdf"}, 400),
+                          ({"path": "2024/", "folder_id": "root"}, 400)):
+        with pytest.raises(PageIndexAPIError, match="^Failed to update document") as raised:
+            client.update_document(moved, collection_id=papers, **place)
+        assert raised.value.status_code == status
+    for place, status in (({"path": "2024/b.pdf"}, 400), ({"path": "none/"}, 404),
+                          ({"collection_id": "col-none"}, 404), ({"folder_id": "none"}, 404)):
+        with pytest.raises(PageIndexAPIError) as raised:
+            client.update_document(moved, **place)
+        assert raised.value.status_code == status
+    assert client.get_document(moved) == before
+
+    # A name it brings along is numbered, as an upload's is.
+    assert client.update_document(moved, collection_id=papers, path="2024/")["path"] == (
+        "2024/a_1.pdf")
+    other = submit("b.pdf", collection_id=papers, path="2025/a_1.pdf")
+    assert client.update_document(other, path="/")["path"] == "a_1_1.pdf"
+
+
+def test_a_moved_documents_metadata_fits_the_place_it_goes_to(client, submit):
+    papers = client.create_collection("Papers")["collection"]["id"]
+    client.create_metadata_schema(collection_id=papers, fields={"year": {"type": "number"}})
+    moved = submit("a.pdf", metadata={"period": "Q1"})
+    with pytest.raises(PageIndexAPIError, match="unknown metadata field 'period'") as raised:
+        client.update_document(moved, collection_id=papers)
+    assert raised.value.status_code == 400
+    assert client.get_document(moved)["collectionId"] is None
+    assert client.update_document(
+        moved, collection_id=papers, metadata={"period": None, "year": 2024}) == {
+        "doc_id": moved, "metadata": {"year": 2024}, "folderId": None,
+        "collectionId": papers, "path": "a.pdf"}
 
 
 def test_a_folder_keeps_its_description(client):
@@ -1172,7 +1248,8 @@ def test_update_document(client, submit):
     client.create_folder("Archive")
     assert client.update_document(
         doc_id, metadata={"draft": None, "team": "a"}, folder_id="Archive") == {
-        "doc_id": doc_id, "metadata": {"year": 2025, "team": "a"}, "folderId": "Archive"}
+        "doc_id": doc_id, "metadata": {"year": 2025, "team": "a"}, "folderId": "Archive",
+        "collectionId": None, "path": "Archive/report.pdf"}
     document = client.get_document(doc_id)
     assert document["metadata"] == {"year": 2025, "team": "a"}
     assert document["description"] == "A test document."
