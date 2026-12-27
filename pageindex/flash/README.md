@@ -22,8 +22,8 @@ Summaries are on by default and need an LLM API key.
 ### Command line
 
 ```bash
-python3 run_pageindex.py --pdf_path document.pdf                             # optimized tree + summaries
-python3 run_pageindex.py --pdf_path document.pdf --no-summary --optimize off # raw tree only, no LLM
+python3 run_pageindex.py --pdf_path document.pdf            # raw tree only, no LLM
+python3 run_pageindex.py --pdf_path document.pdf --summary  # optimized tree + summaries
 ```
 
 Writes the tree to `results/<name>_structure.json`.

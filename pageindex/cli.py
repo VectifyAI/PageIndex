@@ -62,8 +62,8 @@ def main(argv: "list[str] | None" = None) -> int:
     add.add_argument("--storage-path", default=".pageindex", metavar="DIR",
                      help="where to keep the documents (default: %(default)s)")
     add.add_argument("--index-model", metavar="MODEL",
-                     help="also summarize and refine each outline with this model, "
-                          "by its LiteLLM name")
+                     help="only if you want summaries: write them, and refine each "
+                          "outline, with this model, by its LiteLLM name")
     add.add_argument("--outline", choices=("local", "cloud"), default="local",
                      help="local: make outlines on this machine. cloud: send each PDF to "
                           "the PageIndex API, which charges by the page, for its outline, "
