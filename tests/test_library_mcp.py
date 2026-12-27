@@ -152,9 +152,9 @@ def test_a_folder_that_is_no_library(tmp_path):
         pagedb_store.open_library(tmp_path)
 
 
-def test_page_search_needs_a_key(tmp_path, capsys):
-    assert cli.main(["mcp", "--search", "page", "--storage-path", str(tmp_path)]) == 1
-    assert "--search page needs a PageIndex API key: set PAGEINDEX_API_KEY." in (
+def test_relevance_search_needs_a_key(tmp_path, capsys):
+    assert cli.main(["mcp", "--search", "relevance", "--storage-path", str(tmp_path)]) == 1
+    assert "--search relevance needs a PageIndex API key: set PAGEINDEX_API_KEY." in (
         capsys.readouterr().err)
 
 
@@ -167,12 +167,12 @@ def test_which_search_the_command_gets(monkeypatch):
     assert keys == [None, None]
     # Without its newline: requests refuses a header with one, and its error quotes it.
     monkeypatch.setenv("PAGEINDEX_API_KEY", " search-key\n")
-    for options in ([], ["--search", "page"], ["--search", "keyword"]):
+    for options in ([], ["--search", "relevance"], ["--search", "keyword"]):
         assert cli.main(["mcp", *options]) == 0
     assert keys[2:] == ["search-key", "search-key", None]
 
 
-def test_a_refused_page_search_names_the_command_s_way_out(monkeypatch, tmp_path):
+def test_a_refused_relevance_search_names_the_command_s_way_out(monkeypatch, tmp_path):
     monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (TREE, None))
     client = PageIndexClient(storage_path=str(tmp_path / "store"))
     (tmp_path / "report.pdf").write_bytes(build_pdf([LINES, "A chart of pears"]))
