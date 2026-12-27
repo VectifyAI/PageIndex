@@ -1557,7 +1557,7 @@ def test_a_document_or_its_client_says_where_its_outline_is_made(cloud, tmp_path
     del cloud.asked[:]
     for refused, message in (
             (lambda: here.submit_document(path, tier="pro"), 'pass outline="cloud"'),
-            (lambda: there.submit_document(path, mode="standard"), 'pass outline="local"'),
+            (lambda: there.submit_document(path, mode="flash"), 'pass outline="local"'),
             (lambda: here.submit_document(path, outline="hosted"), '"local" or "cloud"'),
             (lambda: PageIndexClient("k", outline="local"), "made in the cloud"),
             (lambda: PageIndexClient(storage="local", outline="cloud"), "needs a PageIndex"),

@@ -4,7 +4,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import logging
 import multiprocessing
 import operator
 import os
@@ -23,7 +22,6 @@ from .local_search import passages
 from .local_store import open_store
 from .naming import sanitize_filename, truncate_filename, validate_folder_name
 
-logger = logging.getLogger(__name__)
 
 _SURROGATES = re.compile("[\ud800-\udfff]")
 
@@ -69,8 +67,7 @@ class LocalAPI:
     ``storage_path`` has. ``search_api``, a CloudAPI, is for Relevance Search; without one
     it is Keyword Search."""
 
-    def __init__(self, storage_path: str, model: str | None = None,
-                 summary_model: str | None = None,
+    def __init__(self, storage_path: str, summary_model: str | None = None,
                  index_backend: dict | None = None,
                  summary_max_words: int | None = None,
                  summary_concurrency: int | None = None,
@@ -80,7 +77,6 @@ class LocalAPI:
                  store=None, search_api=None):
         self._store = store or open_store(storage_path)
         self._search_api = search_api
-        self._model = model
         self._summary_model = summary_model
         self._index_backend = index_backend
         self._summary_max_words = summary_max_words
@@ -166,10 +162,11 @@ class LocalAPI:
                 )
         if metadata is not None:
             _check_metadata(metadata, "Failed to submit document")
-        if mode not in (None, "standard", "flash"):
+        if mode not in (None, "flash"):
             raise PageIndexAPIError(
-                f"Failed to submit document: unknown local processing mode {mode!r}. "
-                "Supported: 'flash' (default)."
+                f"Failed to submit document: a local document has no mode {mode!r}. "
+                "Leave mode out for Flash, or pass outline=\"cloud\" to have the "
+                "PageIndex API make the outline."
             )
         if headings is not None:
             if mode is not None:
@@ -180,13 +177,6 @@ class LocalAPI:
             mode = "cloud"
         if mode is None:
             mode = "flash"
-        if mode == "standard" and (self._summary_max_words is not None
-                                   or self._summary_concurrency is not None
-                                   or self._summary_reasoning_effort is not None):
-            raise PageIndexAPIError(
-                "Failed to submit document: summary_max_words, "
-                "summary_concurrency and summary_reasoning_effort are "
-                "flash-only; mode='standard' does not support them.")
         file_path = os.path.abspath(os.path.expanduser(str(file_path)))
         if not os.path.isfile(file_path):
             raise FileNotFoundError(f"No such file: {file_path}")
@@ -251,12 +241,12 @@ class LocalAPI:
 
         usage = _usage()
         try:
-            if mode == "flash":
+            if headings is None:
                 structure, description = run_off_loop(
                     self._with_backend, usage, (self._summary_model,),
                     self._index_flash, file_path
                 )
-            elif headings is not None:
+            else:
                 from .flash.embedded_toc import bookmarks_to_structure
                 outline = bookmarks_to_structure(
                     [{"level": 1, **heading} for heading in headings(file_path)],
@@ -265,11 +255,6 @@ class LocalAPI:
                     self._with_backend, usage, (self._summary_model,),
                     self._index_flash, file_path,
                     {"structure": outline, "page_texts": stored_texts or page_texts}
-                )
-            else:
-                structure, description = run_off_loop(
-                    self._with_backend, usage, (self._model, self._summary_model),
-                    self._index_standard, file_path, page_texts
                 )
         except PageIndexAPIError:
             raise
@@ -403,26 +388,6 @@ class LocalAPI:
             # surrogates would crash every utf-8 JSON save downstream.
             return [_scrub_surrogates(page.extract_text() or "")
                     for page in reader.pages]
-
-    def _index_standard(self, file_path: str, page_texts: list[str]) -> tuple[list, str | None]:
-        from .page_index_classic import page_index_main
-        from .utils import ConfigLoader, count_tokens
-        page_list = [(text, count_tokens(text, model=self._model)) for text in page_texts]
-        opt = ConfigLoader().load({
-            "model": self._model,
-            "summary_model": self._summary_model,
-            "if_add_node_id": "yes",
-            "if_add_node_summary": "yes",
-            "if_add_node_text": "no",
-            "if_add_doc_description": "yes",
-        })
-        result = page_index_main(file_path, opt, logger=logger, page_list=page_list)
-        structure = result.get("structure") or []
-        if not structure:
-            raise PageIndexAPIError(
-                "Failed to submit document: standard indexing produced no structure."
-            )
-        return structure, result.get("doc_description")
 
     def _index_flash(self, file_path: str,
                      outline: dict | None = None) -> tuple[list, str | None]:
