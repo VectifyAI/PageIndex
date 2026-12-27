@@ -1356,14 +1356,14 @@ def test_a_stale_manifest_does_not_take_a_document_back(local_client, indexed_do
     """Another process may write back the manifest it read before the document moved."""
     for name in ("old", "new"):
         local_client.create_folder(name)
-    local_client.update_document(indexed_doc, folder_id="old")
+    local_client.update_document(indexed_doc, path="old/")
     manifest_path = tmp_path / "store" / "manifest.json"
     before = manifest_path.read_text()
-    local_client.update_document(indexed_doc, folder_id="new")
+    local_client.update_document(indexed_doc, path="new/")
     manifest_path.write_text(before)
 
     assert local_client.list_documents()["documents"][0]["path"] == "new/sample.pdf"
-    local_client.delete_folder("old")
+    local_client.delete_folder(path="old")
     assert local_client.get_document(indexed_doc)["name"] == "sample.pdf"
 
 
