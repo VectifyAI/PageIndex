@@ -28,6 +28,7 @@ TREE = [{"title": "Fruit", "node_id": "0000", "start_index": 1, "end_index": 2,
          "summary": "About fruit.",
          "nodes": [{"title": "Pears", "node_id": "0001", "start_index": 2,
                     "end_index": 2, "nodes": []}]}]
+_INDEX_FLASH = LocalAPI._index_flash
 
 
 @pytest.fixture(params=["json", "pagedb"])
@@ -1491,3 +1492,124 @@ def test_a_search_is_described_as_it_is_done(client, judge, tmp_path):
     for name in ("search_pages", "search_documents"):
         assert "relevance" in by_page_search[name] and "not meaning" in by_keyword_search[name]
     assert "which is priced" in by_page_search["list_documents"]
+
+
+# ── outlines made in the cloud ──
+
+HEADINGS = [{"title": "Fruit", "level": 1, "page": 1},
+            {"title": "Pears", "level": 2, "page": 2},
+            {"title": "Prices", "level": 1, "page": 3}]
+
+
+@pytest.fixture
+def cloud(kind, monkeypatch, tmp_path):
+    """The PageIndex API that makes outlines: ``asked``, each request; ``headings``,
+    those it finds. ``client()`` is one of the same library."""
+    import requests
+    monkeypatch.setattr(LocalAPI, "_index_flash", _INDEX_FLASH)
+    cloud = SimpleNamespace(asked=[], headings=HEADINGS, client=lambda **options: (
+        PageIndexClient("k", storage=str(tmp_path / "store"), search="keyword", **options)))
+    job = {"id": "otl_1", "status": "pending"}
+
+    def answer(method, status, body):
+        def request(self, url, **sent):
+            cloud.asked.append((method, url.removeprefix("https://api.pageindex.ai"),
+                                sent.get("data")))
+            return SimpleNamespace(status_code=status, json=body, text="")
+        return request
+    monkeypatch.setattr(requests.Session, "post", answer("POST", 202, lambda: job))
+    monkeypatch.setattr(requests.Session, "get", answer("GET", 200, lambda: {
+        **job, "status": "completed", "result": {"pages": 3, "outline": cloud.headings}}))
+    monkeypatch.setattr(requests.Session, "delete", answer("DELETE", 200, dict))
+    monkeypatch.setattr("pageindex.page_outline.time.sleep", lambda s: None)
+    return cloud
+
+
+def test_a_document_is_kept_here_with_the_outline_the_cloud_makes(cloud, tmp_path):
+    client = cloud.client(outline="cloud")
+    path = tmp_path / "report.pdf"
+    path.write_bytes(build_pdf([TEXT, CHART, TEXT]))
+    kept = client.submit_document(path, tier="pro", outline_structure="hierarchical",
+                                  wait=True)
+    assert kept["status"] == "completed"
+    assert cloud.asked == [
+        ("POST", "/outline/", {"outline_structure": "hierarchical", "tier": "pro"}),
+        ("GET", "/outline/otl_1/", None), ("DELETE", "/outline/otl_1/", None)]
+    outline = client.get_outline(kept["doc_id"], format="json")
+    assert outline["result"] == {"pages": 3, "outline": HEADINGS}
+    fruit, prices = client.get_tree(kept["doc_id"])["result"]
+    assert (fruit["start_index"], fruit["end_index"]) == (1, 3)
+    assert "harvest costs" in fruit["text"] and CHART in fruit["nodes"][0]["text"]
+    assert (prices["start_index"], prices["end_index"]) == (3, 3)
+    assert "Pears" in _run(client, "get_outline", path="report.pdf")["structure"]
+
+
+def test_a_document_or_its_client_says_where_its_outline_is_made(cloud, tmp_path):
+    path = tmp_path / "report.pdf"
+    path.write_bytes(build_pdf([TEXT, CHART, TEXT]))
+    here, there = cloud.client(), cloud.client(outline="cloud")
+    here.submit_document(path)
+    there.submit_document(path, outline="local", mode="flash")
+    assert cloud.asked == []
+    here.submit_document(path, outline="cloud")
+    assert cloud.asked[0] == ("POST", "/outline/", {})
+
+    del cloud.asked[:]
+    for refused, message in (
+            (lambda: here.submit_document(path, tier="pro"), 'pass outline="cloud"'),
+            (lambda: there.submit_document(path, mode="standard"), 'pass outline="local"'),
+            (lambda: here.submit_document(path, outline="hosted"), '"local" or "cloud"'),
+            (lambda: PageIndexClient("k", outline="local"), "made in the cloud"),
+            (lambda: PageIndexClient(storage="local", outline="cloud"), "needs a PageIndex"),
+            (lambda: PageIndexClient(storage="local").submit_document(path, outline="cloud"),
+             "needs a PageIndex")):
+        with pytest.raises(PageIndexAPIError, match=message):
+            refused()
+    assert cloud.asked == [] and len(here.list_documents()["documents"]) == 3
+
+
+def test_an_outline_made_in_the_cloud_is_summarized_here_as_it_is(cloud, tmp_path,
+                                                                  monkeypatch):
+    from pageindex import utils
+    prompts = []
+
+    async def summarize(model, prompt, **options):
+        prompts.append(prompt)
+        return "A summary."
+    monkeypatch.setattr(utils, "llm_acompletion", summarize)
+    monkeypatch.setattr(utils, "llm_completion", lambda *a, **k: "A description.")
+    client = cloud.client(outline="cloud", index_model="gpt-4o")
+    path = tmp_path / "report.pdf"
+    path.write_bytes(build_pdf([TEXT, CHART, TEXT]))
+    doc_id = client.submit_document(path, outline_structure="hierarchical")["doc_id"]
+    fruit, prices = client.get_document_structure(doc_id)
+    assert [fruit["title"], fruit["nodes"][0]["title"], prices["title"]] == [
+        "Fruit", "Pears", "Prices"]
+    assert fruit["summary"] == prices["summary"] == "A summary."
+    assert any("harvest costs" in prompt for prompt in prompts)
+    assert client.get_document(doc_id)["description"] == "A description."
+
+    cloud.headings = []  # a letter, say
+    doc_id = client.submit_document(path)["doc_id"]
+    assert client.get_document_structure(doc_id) == []
+    assert _run(client, "get_outline", path="report_1.pdf")["outline_status"] == "none"
+
+
+def test_an_outline_stays_in_the_cloud_until_its_document_is_kept(cloud, tmp_path,
+                                                                  monkeypatch):
+    client = cloud.client(outline="cloud")
+    path = tmp_path / "report.pdf"
+    path.write_bytes(build_pdf([TEXT, CHART, TEXT]))
+    with monkeypatch.context() as broken:
+        broken.setattr(type(client._api._store), "save_document",
+                       lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+        with pytest.raises(OSError):
+            client.submit_document(path)
+    assert [method for method, *_ in cloud.asked] == ["POST", "GET"]
+    assert client.list_documents()["documents"] == []
+
+    del cloud.asked[:]
+    collection = client.create_collection("Fruit")["collection"]["id"]
+    first = client.submit_document(path, collection_id=collection)["doc_id"]
+    assert client.submit_document(path, collection_id=collection)["doc_id"] == first
+    assert [method for method, *_ in cloud.asked] == ["POST", "GET", "DELETE"]

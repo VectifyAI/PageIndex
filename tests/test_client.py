@@ -2745,7 +2745,7 @@ def test_outlines_are_built_in_the_cloud(local_client, sample_pdf):
     with pytest.raises(PageIndexAPIError, match="wait_outline is cloud-only"):
         local_client.wait_outline("d")
     for name, value in (("outline_structure", "flat"), ("tier", "lite")):
-        with pytest.raises(PageIndexAPIError, match=f"{name} is not supported"):
+        with pytest.raises(PageIndexAPIError, match=f'{name} is for .*outline="cloud"'):
             local_client.submit_document(sample_pdf, **{name: value})
 
 

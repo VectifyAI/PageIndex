@@ -308,6 +308,18 @@ For an MCP client, set the key in the server's environment, and choose with `pag
 claude mcp add pageindex-local -e PAGEINDEX_API_KEY=YOUR_API_KEY -- pageindex mcp --storage-path "$PWD/.pageindex"
 ```
 
+<a id="local-outline"></a>
+**Choose where outlines are made.** A local library's outlines are made on your machine. `outline="cloud"` has [PageIndex Cloud](https://pageindex.ai/docs/outline/quick-start) make them instead, for the client or for one document, and still keeps the document on your machine:
+
+```python
+client = PageIndexClient(storage="local", api_key="YOUR_API_KEY", outline="cloud")
+client.submit_document("report.pdf")
+client.submit_document("contract.pdf", tier="pro")     # our most accurate model
+client.submit_document("notes.pdf", outline="local")   # this document only
+```
+
+The PDF is sent to the PageIndex API, and deleted there once the document is kept on your machine. It costs from $0.50 to $5 per 1,000 pages by `tier=` and `outline_structure=`, $1 by default.
+
 A PageIndex tree looks like a table of contents optimized for LLMs and agents. With an index model, each node has a summary too:
 
 ```jsonc

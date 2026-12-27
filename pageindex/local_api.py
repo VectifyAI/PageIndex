@@ -127,7 +127,9 @@ class LocalAPI:
         outline_structure: str | None = None,
         tier: str | None = None,
         path: str | None = None,
+        headings: Callable[[str], list[dict]] | None = None,
     ) -> dict[str, Any]:
+        """``headings`` makes the outline in the cloud, given the PDF's path."""
         if getattr(multiprocessing.current_process(), "_inheriting", False):
             raise PageIndexAPIError(
                 "Failed to submit document: called again while a spawned worker "
@@ -159,7 +161,8 @@ class LocalAPI:
         for name, value in (("outline_structure", outline_structure), ("tier", tier)):
             if value is not None:
                 raise PageIndexAPIError(
-                    f"Failed to submit document: {name} is not supported in local mode."
+                    f"Failed to submit document: {name} is for an outline made in the "
+                    'cloud: pass outline="cloud" too.'
                 )
         if metadata is not None:
             _check_metadata(metadata, "Failed to submit document")
@@ -168,6 +171,13 @@ class LocalAPI:
                 f"Failed to submit document: unknown local processing mode {mode!r}. "
                 "Supported: 'flash' (default) or 'standard'."
             )
+        if headings is not None:
+            if mode is not None:
+                raise PageIndexAPIError(
+                    f"Failed to submit document: mode={mode!r} makes the outline on this "
+                    'machine, and outline="cloud" in the cloud. Drop mode, or pass '
+                    'outline="local".')
+            mode = "cloud"
         if mode is None:
             mode = "flash"
         if mode == "standard" and (self._summary_max_words is not None
@@ -216,7 +226,8 @@ class LocalAPI:
         doc_id = "pi-" + uuid.uuid4().hex
         try:
             return self._index(doc_id, file_path, doc_name, page_texts, mode,
-                               folder, metadata, collection_id, path, file_hash)
+                               folder, metadata, collection_id, path, file_hash,
+                               headings)
         except BaseException:
             self._store.delete_document(doc_id)
             raise
@@ -224,7 +235,8 @@ class LocalAPI:
     def _index(self, doc_id: str, file_path: str, doc_name: str,
                page_texts: list[str], mode: str, folder: str,
                metadata: dict | None, collection_id: str | None,
-               path: str | None, file_hash: str | None) -> dict[str, Any]:
+               path: str | None, file_hash: str | None,
+               headings: Callable[[str], list[dict]] | None) -> dict[str, Any]:
         from .utils import LLMRetriesExhausted, remove_fields, run_off_loop
         try:
             # Before the model calls: a PDF the store cannot keep costs none.
@@ -243,6 +255,16 @@ class LocalAPI:
                 structure, description = run_off_loop(
                     self._with_backend, usage, (self._summary_model,),
                     self._index_flash, file_path
+                )
+            elif headings is not None:
+                from .flash.embedded_toc import bookmarks_to_structure
+                outline = bookmarks_to_structure(
+                    [{"level": 1, **heading} for heading in headings(file_path)],
+                    len(page_texts))
+                structure, description = run_off_loop(
+                    self._with_backend, usage, (self._summary_model,),
+                    self._index_flash, file_path,
+                    {"structure": outline, "page_texts": stored_texts or page_texts}
                 )
             else:
                 structure, description = run_off_loop(
@@ -402,25 +424,29 @@ class LocalAPI:
             )
         return structure, result.get("doc_description")
 
-    def _index_flash(self, file_path: str) -> tuple[list, str | None]:
+    def _index_flash(self, file_path: str,
+                     outline: dict | None = None) -> tuple[list, str | None]:
+        """Flash's tree, or the ``outline`` given as it is, with its summaries."""
         from .flash import page_index_flash
         from .flash.api import flash_rejection_reason
         from .utils import (create_clean_structure_for_description,
                             generate_doc_description, write_node_id)
         result = page_index_flash(file_path, summary=self._summary_model is not None,
                                   summary_model=self._summary_model,
-                                  optimize=False if self._optimize == "off" else self._optimize,
+                                  optimize=False if outline or self._optimize == "off"
+                                  else self._optimize,
                                   optimize_model=self._summary_model,
                                   summary_concurrency=self._summary_concurrency,
                                   summary_max_words=self._summary_max_words,
                                   summary_reasoning_effort=self._summary_reasoning_effort,
-                                  use_embedded_toc=self._use_embedded_toc)
+                                  use_embedded_toc=self._use_embedded_toc,
+                                  outline=outline)
         structure = result.get("structure", [])
-        reason = flash_rejection_reason(result)
+        reason = flash_rejection_reason(result) if outline is None else None
         if reason:
             raise PageIndexAPIError(f"Failed to submit document: {reason}")
         write_node_id(structure)
-        if self._summary_model is None:
+        if self._summary_model is None or not structure:
             return structure, None
         description = generate_doc_description(
             create_clean_structure_for_description(structure, top_level_only=True),
