@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from PyPDF2 import PdfWriter
+from PyPDF2 import PdfReader, PdfWriter
 
 from conftest import build_pdf, exit_code_in_forked_child
 from pageindex import PageIndexAPIError, PageIndexClient, agent_tools, pagedb_store
@@ -1622,6 +1622,36 @@ def test_a_search_is_described_as_it_is_done(client, judge, tmp_path):
 HEADINGS = [{"title": "Fruit", "level": 1, "page": 1},
             {"title": "Pears", "level": 2, "page": 2},
             {"title": "Prices", "level": 1, "page": 3}]
+
+
+def test_a_locally_made_outline_has_no_levels(kind, monkeypatch, tmp_path):
+    monkeypatch.setattr(LocalAPI, "_index_flash", _INDEX_FLASH)
+    fruit, pears, prices = ([(40, 740, 20, title), *TEXT[4:]]
+                            for title in ("Fruit", "Pears", "Prices"))
+    writer = PdfWriter()
+    writer.append_pages_from_reader(
+        PdfReader(BytesIO(build_pdf([fruit, TEXT, pears, prices]))))
+    chapter = writer.add_outline_item("Fruit", 0)
+    writer.add_outline_item("Pears", 2, parent=chapter)
+    writer.add_outline_item("Prices", 3)
+    path = tmp_path / "report.pdf"
+    with path.open("wb") as file:
+        writer.write(file)
+    client = PageIndexClient(storage_path=str(tmp_path / "store"))
+    doc_id = client.submit_document(path)["doc_id"]
+
+    assert [(node["title"], node["node_id"], node["start_index"], node["end_index"])
+            for node in client.get_document_structure(doc_id)] == [
+        ("Fruit", "0000", 1, 2), ("Pears", "0001", 3, 4), ("Prices", "0002", 4, 4)]
+    outline = client.get_outline(doc_id, format="json")
+    assert outline["outline_structure"] == "flat"
+    assert outline["result"]["outline"] == [
+        {"title": "Fruit", "page": 1}, {"title": "Pears", "page": 3},
+        {"title": "Prices", "page": 4}]
+    assert client.get_outline(doc_id)["result"]["outline"] == (
+        "p.1 Fruit\np.3 Pears\np.4 Prices")
+    with pytest.raises(PageIndexAPIError, match='outline="cloud"'):
+        client.get_outline(doc_id, outline_structure="hierarchical")
 
 
 @pytest.fixture
