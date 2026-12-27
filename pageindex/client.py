@@ -1203,7 +1203,9 @@ class PageIndexClient:
                 made, "local" or "cloud", in place of the client's
                 ``outline``. When it was made in the cloud and the document
                 could then not be kept, submitting the same PDF again within
-                7 days is not charged again.
+                7 days is not charged again. One not made within ``timeout``
+                is still being made in the cloud: submitted again before it is
+                done, the PDF is charged twice.
 
         Local mode stores each file it is sent, the same file again too. On
         the cloud a file that is there already is not stored or charged again:
