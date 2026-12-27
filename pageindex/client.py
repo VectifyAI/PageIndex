@@ -1137,9 +1137,8 @@ class PageIndexClient:
         Returns:
             dict: {'doc_id': ..., 'name': ...}. 'name' is the stored document
                 name: a taken name gains a numeric suffix (name_1..name_99)
-                and a UserWarning is emitted. With a name in ``path`` there
-                is no warning: local, the name is the path's last part;
-                cloud, the name is still the file's, and the path is as given.
+                and a UserWarning is emitted. A name in ``path`` is the
+                document's, and there is no warning.
                 Older cloud servers omit 'name'.
                 Cloud also returns 'status': "queued". With ``wait=True``,
                 the document as ``wait_document()`` gives it, with 'doc_id'
@@ -2935,8 +2934,8 @@ class PageIndexClient:
                 a folder there is, ``"2024/Q3/"``, or ``"/"``, the library
                 itself. With ``collection_id``, a folder of the collection, or
                 the document's path there, ``"2024/Q3/new-name.pdf"``, whose
-                last part becomes its name (cloud: 'name' is still the
-                file's); one that is taken raises PageIndexAPIError (HTTP 409).
+                last part becomes its name; one that is taken raises
+                PageIndexAPIError (HTTP 409).
             collection_id (str, optional): The ID of the collection to move
                 the document to. Without ``path`` it goes to the top, or
                 stays where it is when it is in that collection already.
