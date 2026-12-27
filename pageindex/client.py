@@ -3714,9 +3714,9 @@ class PageIndexClient:
         The JSON files stay beside the new library and are not read again:
         ``manifest.json``, ``folders.json``, ``collections.json``,
         ``folder_details.json`` and one folder a document in ``docs``. They are
-        yours to delete, and still have the documents you delete later. Stop
-        other programs that use the library first: what they add to the JSON
-        files afterwards is not in it.
+        yours to delete, and still have the documents you delete later. Submit
+        nothing while this runs, and stop other programs that use the library
+        first: what is added to the JSON files meanwhile or later is not in it.
 
         Args:
             files_dir (str or os.PathLike, optional): The folder on your disk,
