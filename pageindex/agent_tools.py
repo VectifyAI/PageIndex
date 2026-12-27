@@ -1028,7 +1028,10 @@ def _get_metadata_schema(client, collection: Optional[str] = None,
         return error
     documents = _scope_documents(_all_documents(client, **scope), _allowed_ids)
     fields = _fields(documents, count="document_count")
-    for field in fields.values():
+    said = client._api.field_descriptions(scope.get("collection_id"))
+    for key, field in fields.items():
+        if key in said:
+            field["description"] = said[key]
         if "values" in field:
             values = field["values"]
             field["values"] = [row for row in values
@@ -2485,19 +2488,23 @@ def library_block(client) -> str:
             lines.append(f"- and {len(rows) - _CONTEXT_ROWS} more")
 
     section("Its folders, each with how many documents are in it and under it:",
-            [f"- {row['id']} ({row['file_count']})" for row in folders])
+            [f"- {row['id']} ({row['file_count']})"
+             + (f": {row['description']}" if row["description"] else "")
+             for row in folders])
     section("Its collections, each with how many documents it has:",
             [f"- {row['name']} ({row['document_count']})"
              + (f": {row['description']}" if row["description"] else "")
              for row in _collections(client)])
     rows = []
+    said = client._api.field_descriptions()
     for key, field in _fields(documents).items():
         known = [json.dumps(row["value"], ensure_ascii=False)
                  for row in field.get("values", ())
                  if len(row["value"]) <= _VALUE_CHARACTERS]
         kind = f"list of {field['items']['type']}" if "items" in field else field["type"]
         rows.append(
-            f"- {json.dumps(key, ensure_ascii=False)} ({kind}, in {field['documents']})"
+            f"- {json.dumps(key, ensure_ascii=False)} ({kind}, in {field['documents']}"
+            + (f"; {said[key]}" if key in said else "") + ")"
             + (f": {field['min']} to {field['max']}" if "min" in field else
                f": {', '.join(known[:5])}{', …' if len(known) > 5 else ''}" if known
                else ""))
@@ -2523,8 +2530,11 @@ def folder_targeting_block(client, folder_id) -> Optional[str]:
             f"Folder not found or access denied: {folder_id}")
     if not getattr(client, "api_key", None):
         path = json.dumps(folder_id, ensure_ascii=False)  # a local id is the path
+        described = {key: folder[key] for key in ("description",) if folder[key]}
         return (
             f"The user has specified folder: {folder_id}\n"
+            + (f"Folder metadata: {json.dumps(described, ensure_ascii=False)}\n"
+               if described else "") +
             f"Discover its documents with list_documents(path={path}, "
             f"recursive=true) or search_documents(questions, path={path})."
         )

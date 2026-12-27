@@ -751,6 +751,18 @@ class LocalAPI:
         own = details.get((folder or "").partition("/")[0], {})
         return own.get("fields", details.get("", {}).get("fields"))
 
+    def field_descriptions(self, collection_id: str | None = None) -> dict[str, str]:
+        """What declared fields mean, by name: the collection's, or the whole library's
+        that are described in one way everywhere."""
+        collections = self._store.collections()
+        said: dict[str, set[str]] = {}
+        for row in ([*collections.values(), *self._store.folder_details().values()]
+                    if collection_id is None else [collections[collection_id]]):
+            for key, field in row.get("fields", {}).items():
+                if field.get("description"):
+                    said.setdefault(key, set()).add(field["description"])
+        return {key: texts.pop() for key, texts in said.items() if len(texts) == 1}
+
     def _declare(self, folder_id: str | None, collection_id: str | None,
                  fields: dict | None, error_prefix: str) -> list[dict]:
         """Keeps the fields, or with None drops those there are; the documents the

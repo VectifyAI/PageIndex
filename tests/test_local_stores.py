@@ -425,6 +425,30 @@ def test_the_metadata_of_a_document_another_program_added(kind, tmp_path):
     assert client.get_document(theirs)["metadata"] == {"year": 2024}
 
 
+def test_the_model_is_told_what_fields_and_folders_hold(client, submit):
+    client.create_folder("Research", "Papers to read")
+    client.create_folder("Old")
+    papers = client.create_collection("Papers")["collection"]["id"]
+    client.create_metadata_schema("Research", {
+        "year": {"type": "number", "description": "Fiscal year"},
+        "day": {"type": "string", "description": "Signed on"}})
+    client.create_metadata_schema(collection_id=papers, fields={
+        "day": {"type": "string", "description": "Expires on"}, "by": {"type": "string"}})
+    submit("a.pdf", folder_id="Research", metadata={"year": 2024, "day": "3 May"})
+    submit("b.pdf", collection_id=papers, metadata={"day": "4 May", "by": "Li"})
+
+    def told(**scope):
+        return {key: field.get("description") for key, field in
+                _run(client, "get_metadata_schema", **scope)["fields"].items()}
+    # In the whole library "day" means two things.
+    assert told() == {"year": "Fiscal year", "day": None, "by": None}
+    assert told(collection="Papers") == {"day": "Expires on", "by": None}
+    said = agent_tools.library_block(client)
+    assert "Fiscal year" in said and "Papers to read" in said
+    assert "Papers to read" in agent_tools.folder_targeting_block(client, "Research")
+    assert "metadata" not in agent_tools.folder_targeting_block(client, "Old")
+
+
 def test_a_library_may_begin_with_declared_fields(client, submit, tmp_path):
     client.create_metadata_schema("root", YEAR)
     again = PageIndexClient(storage_path=str(tmp_path / "store"))
