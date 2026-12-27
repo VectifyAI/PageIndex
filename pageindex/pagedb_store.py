@@ -10,6 +10,7 @@ import os
 import shutil
 import sys
 import uuid
+from contextlib import contextmanager
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -65,8 +66,17 @@ class PageDBStore:
             return None
         return None if document.metadata.get(_OURS) == {} else document
 
+    @contextmanager
     def lock(self):
-        return locked(self._folder.parent)
+        """Every change is made under it: one that PageDB refuses, as a folder where a
+        document is, is an error of this package here."""
+        import pagedb
+        with locked(self._folder.parent):
+            try:
+                yield
+            except pagedb.ConflictError as e:
+                raise PageIndexAPIError(
+                    f"Failed to change the library: {e}", status_code=409) from e
 
     # ── documents ──
     def add_pdf(self, doc_id: str, pdf: str) -> "list[str] | None":
