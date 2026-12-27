@@ -1568,6 +1568,24 @@ def test_a_document_or_its_client_says_where_its_outline_is_made(cloud, tmp_path
     assert cloud.asked == [] and len(here.list_documents()["documents"]) == 3
 
 
+def test_pageindex_add_has_outlines_made_in_the_cloud(cloud, tmp_path, monkeypatch,
+                                                      capsys):
+    from pageindex import cli
+    path = tmp_path / "report.pdf"
+    path.write_bytes(build_pdf([TEXT, CHART, TEXT]))
+    add = ["add", str(path), "--storage-path", str(tmp_path / "store")]
+    monkeypatch.setenv("PAGEINDEX_API_KEY", "")
+    assert cli.main([*add, "--outline", "cloud"]) == 1
+    assert "PAGEINDEX_API_KEY" in capsys.readouterr().err
+    monkeypatch.setenv("PAGEINDEX_API_KEY", "k")
+    assert cli.main(add) == 0 and cloud.asked == []
+    assert cli.main([*add, "--outline", "cloud"]) == 0
+    assert [method for method, *_ in cloud.asked] == ["POST", "GET", "DELETE"]
+    outline = cloud.client().get_outline(
+        cloud.client().get_document_id("report_1.pdf"), format="json")
+    assert outline["result"]["outline"] == HEADINGS
+
+
 def test_an_outline_made_in_the_cloud_is_summarized_here_as_it_is(cloud, tmp_path,
                                                                   monkeypatch):
     from pageindex import utils
