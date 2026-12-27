@@ -2544,6 +2544,41 @@ def test_delete_folder(served):
     assert raised.value.status_code == 409
 
 
+def test_folders_and_collections_are_changed_in_the_cloud(served):
+    client, calls, answers = served
+    folders = {"folders": [{"id": "f-1", "name": "2024", "parent_folder_id": None},
+                           {"id": "f/2", "name": "Q3", "parent_folder_id": "f-1"},
+                           {"id": "f-3", "name": "Archive", "parent_folder_id": None}]}
+    changed = {"changed": True}
+    answers.to = lambda method, path, kw: folders if method == "GET" else changed
+
+    for call, path, sent in (
+            (lambda: client.update_folder(path="2024/Q3", new_path="Archive/2024-Q3"),
+             "/folder/f%2F2/", {"name": "2024-Q3", "parent_folder_id": "f-3"}),
+            (lambda: client.update_folder("f/2", new_path="Q3"),
+             "/folder/f%2F2/", {"name": "Q3", "parent_folder_id": "root"}),
+            (lambda: client.update_folder("f/2", description=""),
+             "/folder/f%2F2/", {"description": ""}),
+            (lambda: client.update_folder(path="2024", new_path="2023", collection_id="c/1"),
+             "/collection/c%2F1/folders/", {"path": "2024", "new_path": "2023"}),
+            (lambda: client.update_collection("c/1", name="Papers"),
+             "/collection/c%2F1/", {"name": "Papers"})):
+        assert call() == changed
+        assert (calls[-1]["method"], calls[-1]["path"], calls[-1]["json"]) == (
+            "PATCH", path, sent)
+
+    sent = len(calls)
+    for call in (lambda: client.update_folder("", description="x"),
+                 lambda: client.update_collection("", name="x")):
+        with pytest.raises(PageIndexAPIError, match="is empty"):
+            call()
+    assert len(calls) == sent
+    answers.to = lambda method, path, kw: (409, {"detail": "already exists"})
+    with pytest.raises(PageIndexAPIError, match="already exists") as raised:
+        client.update_collection("c/1", name="Papers")
+    assert raised.value.status_code == 409
+
+
 def test_a_folder_or_collection_delete_sent_again_after_a_server_error_adds_up_its_counts(
         served, monkeypatch):
     client, calls, answers = served

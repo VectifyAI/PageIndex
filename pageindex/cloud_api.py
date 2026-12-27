@@ -738,6 +738,50 @@ class CloudAPI:
                 status_code=response.status_code)
         return response.json()
 
+    def _changed(self, what: str, url: str, changes: Dict[str, Any]) -> Dict[str, Any]:
+        response = self._http.patch(
+            f"{self.BASE_URL}{url}",
+            headers=self._headers(),
+            json={key: value for key, value in changes.items() if value is not None},
+            timeout=30
+        )
+        if response.status_code != 200:
+            raise PageIndexAPIError(
+                f"Failed to update {what}: {response.text}",
+                status_code=response.status_code)
+        return response.json()
+
+    def update_folder(self, folder_id: str, name: Optional[str] = None,
+                      description: Optional[str] = None,
+                      parent_folder_id: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Rename a folder, move it to another, or change its description.
+
+        Args:
+            folder_id (str): Folder ID.
+            name (str, optional): Its new name.
+            description (str, optional): Its new description.
+            parent_folder_id (str, optional): The folder to move it to; "root" for none.
+
+        Returns:
+            dict: {"folder": {"id", "name", "description", "parent_folder_id"}}, as it now stands.
+        """
+        _no_empty_ids("update folder", folder_id=folder_id, parent_folder_id=parent_folder_id)
+        return self._changed("folder", f"/folder/{_enc(folder_id)}/", {
+            "name": name, "description": description, "parent_folder_id": parent_folder_id})
+
+    def move_collection_folder(self, collection_id: str, path: str,
+                               new_path: str) -> Dict[str, Any]:
+        """
+        Rename or move a folder of a collection, with every document in it.
+
+        Returns:
+            dict: {"collection_id", "path", "document_count"}, its new path and the documents in it.
+        """
+        _no_empty_ids("update folder", collection_id=collection_id)
+        return self._changed("folder", f"/collection/{_enc(collection_id)}/folders/", {
+            "path": path, "new_path": new_path})
+
     def list_folders(self, parent_folder_id: Optional[str] = None) -> Dict[str, Any]:
         """
         List folders.
@@ -857,6 +901,18 @@ class CloudAPI:
                 f"Failed to create collection: {response.text}",
                 status_code=response.status_code)
         return response.json()
+
+    def update_collection(self, collection_id: str, name: Optional[str] = None,
+                          description: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Rename a collection, or change its description.
+
+        Returns:
+            dict: {"collection": {"id", "name", "description"}}, as it now stands.
+        """
+        _no_empty_ids("update collection", collection_id=collection_id)
+        return self._changed("collection", f"/collection/{_enc(collection_id)}/", {
+            "name": name, "description": description})
 
     def list_collections(self) -> Dict[str, Any]:
         """
