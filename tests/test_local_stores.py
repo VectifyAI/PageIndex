@@ -156,7 +156,7 @@ def test_a_json_library_is_converted_whole(json_client, tmp_path):
     client, pdf = json_client, tmp_path / "report.pdf"
     pdf.write_bytes(build_pdf([TEXT, CHART]))
     client.create_folder("2024/Q3")
-    client.create_metadata_schema(client.get_folder_id("2024"), fields={"year": {"type": "number"}})
+    client.create_metadata_schema("root", fields={"year": {"type": "number"}})
     papers = client.create_collection("Papers", "What we read")["collection"]["id"]
     first = client.submit_document(str(pdf), path="2024/Q3/", metadata={"year": 2024})
     client.submit_document(str(pdf))
@@ -376,24 +376,6 @@ def test_a_folder_is_renamed_and_moved_with_what_is_in_it(client, submit, tmp_pa
 
     # What is made where it was is another folder.
     assert client.create_folder("Research/2024")["folder"]["id"] != year["id"]
-
-
-def test_a_folder_goes_where_its_documents_metadata_fits(client, submit):
-    a = client.create_folder("A")["folder"]["id"]
-    client.create_folder("B/in")
-    client.create_metadata_schema(a, {"year": {"type": "number"}})
-    submit("b.pdf", path="B/in/", metadata={"by": "Li"})
-    submit("a.pdf", path="A/", metadata={"year": 2024})
-    for path, new_path, said in (("B/in", "A/in", "B/in/b.pdf: unknown metadata field 'by'"),
-                                 ("A", "B/A", "fields of its own")):
-        with pytest.raises(PageIndexAPIError, match=said) as raised:
-            client.update_folder(path=path, new_path=new_path)
-        assert raised.value.status_code == 400
-    # A top-level folder has the same fields under another name.
-    client.update_folder(a, new_path="C")
-    assert client.get_metadata_schema(a)["schema"] == {"fields": {"year": {"type": "number"}}}
-    with pytest.raises(PageIndexAPIError, match="unknown metadata field"):
-        submit("c.pdf", path="C/", metadata={"by": "Li"})
 
 
 def test_a_folder_of_a_collection_is_renamed_and_moved(client, submit):
@@ -896,78 +878,63 @@ def test_a_collection_takes_only_the_fields_declared_for_it(client, submit):
     assert client.get_document(first)["metadata"] == {}
 
 
-def test_folders_take_only_the_fields_declared_for_them(client, submit, tmp_path):
+def test_documents_in_no_collection_take_only_the_librarys_fields(client, submit, tmp_path):
     a = client.create_folder("A", "The A's")["folder"]["id"]
     inner = client.create_folder("A/in")["folder"]["id"]
-    b = client.create_folder("B")["folder"]["id"]
     papers = client.create_collection("Papers")["collection"]["id"]
     metadata = {"year": 2023, "other": "x"}
     docs = {place: submit(f"{place[-1:] or 'top'}.pdf", path=f"{place}/",
-                          metadata=metadata) for place in ("", "A", "A/in", "B")}
+                          metadata=metadata) for place in ("", "A", "A/in")}
     docs["col"] = submit("col.pdf", collection_id=papers, metadata=metadata)
+    assert client.get_metadata_schema("root") == {
+        "folder_id": "root", "workspace_id": "root", "inherited": False, "schema": None}
+    # As a cloud folder can have: here a folder only keeps documents in order.
+    for folder in (a, inner):
+        for call in (lambda: client.create_metadata_schema(folder, YEAR),
+                     lambda: client.delete_metadata_schema(folder)):
+            with pytest.raises(PageIndexAPIError, match="no metadata fields of its own") as raised:
+                call()
+            assert raised.value.status_code == 400
 
-    def kept():
-        return [place for place, doc in docs.items()
-                if "other" in client.get_document(doc)["metadata"]]
-    assert client.get_metadata_schema(inner) == {
-        "folder_id": inner, "workspace_id": a, "inherited": True, "schema": None}
-    assert client.create_metadata_schema(a, YEAR) == {
-        "folder_id": a, "schema": {"fields": YEAR}}
-    assert kept() == ["", "B", "col"]
+    assert client.create_metadata_schema("root", YEAR) == {
+        "folder_id": "root", "schema": {"fields": YEAR}}
+    assert [place for place, doc in docs.items()
+            if "other" in client.get_document(doc)["metadata"]] == ["col"]
     assert client.get_metadata_schema(inner) == {
         "folder_id": inner, "workspace_id": a, "inherited": True,
         "schema": {"fields": YEAR}}
-    assert client.get_metadata_schema(a)["inherited"] is False
-    assert client.get_metadata_schema("root") == {
-        "folder_id": "root", "workspace_id": "root", "inherited": False, "schema": None}
     assert client.list_folders()["folders"][0]["description"] == "The A's"
-
-    # The library's own are for the root and the folders that have none.
-    client.update_document(docs["B"], metadata={"open": True})
-    client.create_metadata_schema("root", {"open": {"type": "boolean"}})
-    assert client.get_document(docs["B"])["metadata"] == {"open": True}
-    assert client.get_document(docs["A/in"])["metadata"] == {"year": 2023}
-    assert kept() == ["col"]
     again = PageIndexClient(storage_path=str(tmp_path / "store"))
     for call, said in (
-            (lambda: submit("n.pdf", metadata={"year": 1}), "unknown metadata field"),
+            (lambda: submit("n.pdf", metadata={"open": True}), "unknown metadata field"),
             (lambda: submit("n.pdf", folder_id=inner, metadata={"open": True}), "unknown"),
-            (lambda: again.update_document(docs["A"], metadata={"year": "x"}), "expected"),
-            (lambda: client.update_document(docs["A"], folder_id=b), "unknown"),
-            (lambda: client.create_metadata_schema(inner, {}), "top-level folder"),
-            (lambda: client.delete_metadata_schema(inner), "top-level folder")):
+            (lambda: again.update_document(docs["A"], metadata={"year": "x"}), "expected")):
         with pytest.raises(PageIndexAPIError, match=said) as raised:
             call()
         assert raised.value.status_code == 400
-    assert client.update_document(docs["A"], metadata={"year": None}, folder_id=b)[
-        "folderId"] == b
+    # From folder to folder the fields are the same.
+    assert client.update_document(docs["A"], folder_id=inner)["folderId"] == inner
 
-    assert client.delete_metadata_schema(a) == {"folder_id": a, "deleted": True}
-    assert client.get_metadata_schema(a)["inherited"] is True
+    assert client.delete_metadata_schema("root") == {"folder_id": "root", "deleted": True}
     assert client.get_document(docs["A/in"])["metadata"] == {"year": 2023}
-    client.delete_metadata_schema("root")
-    client.create_metadata_schema(a, YEAR)
-    client.delete_folder(a)
-    client.create_folder("A")
     submit("n.pdf", path="A/", metadata=metadata)
 
 
 def test_what_declares_no_fields(client):
-    a = client.create_folder("A")["folder"]["id"]
     for options, said in (
-            ({"folder_id": a}, "fields is required"),
+            ({"folder_id": "root"}, "fields is required"),
             ({"fields": {}}, "exactly one"),
-            ({"folder_id": a, "collection_id": "c", "fields": {}}, "exactly one"),
+            ({"folder_id": "root", "collection_id": "c", "fields": {}}, "exactly one"),
             ({"folder_id": "no", "fields": {}}, "Folder not found"),
             ({"collection_id": "no", "fields": {}}, "Collection not found"),
-            ({"folder_id": a, "fields": {"year": "number"}}, "'year'"),
-            ({"folder_id": a, "fields": {"year": {"type": "date"}}}, "'year'"),
-            ({"folder_id": a, "fields": {"year": {"type": "number", "min": 1}}}, "'year'"),
-            ({"folder_id": a, "fields": {"year": {"type": "number", "description": 1}}},
+            ({"folder_id": "root", "fields": {"year": "number"}}, "'year'"),
+            ({"folder_id": "root", "fields": {"year": {"type": "date"}}}, "'year'"),
+            ({"folder_id": "root", "fields": {"year": {"type": "number", "min": 1}}}, "'year'"),
+            ({"folder_id": "root", "fields": {"year": {"type": "number", "description": 1}}},
              "'year'")):
         with pytest.raises(PageIndexAPIError, match=said):
             client.create_metadata_schema(**options)
-    assert client.get_metadata_schema(a)["schema"] is None
+    assert client.get_metadata_schema("root")["schema"] is None
 
 
 def test_the_metadata_of_a_document_another_program_added(kind, tmp_path):
@@ -990,7 +957,7 @@ def test_the_model_is_told_what_fields_and_folders_hold(client, submit):
     client.create_folder("Research", "Papers to read")
     client.create_folder("Old")
     papers = client.create_collection("Papers")["collection"]["id"]
-    client.create_metadata_schema(client.get_folder_id("Research"), {
+    client.create_metadata_schema("root", {
         "year": {"type": "number", "description": "Fiscal year"},
         "day": {"type": "string", "description": "Signed on"}})
     client.create_metadata_schema(collection_id=papers, fields={

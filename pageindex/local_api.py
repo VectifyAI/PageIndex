@@ -137,7 +137,7 @@ class LocalAPI:
             raise PageIndexAPIError(
                 "Failed to submit document: beta_headers is not supported in local mode."
             )
-        folder = self._folder_path(folder_id, "Failed to submit document")
+        self._folder_path(folder_id, "Failed to submit document")
         if collection_id is not None and folder_id is not None:
             raise PageIndexAPIError(
                 "Failed to submit document: collection_id cannot be combined with "
@@ -189,7 +189,7 @@ class LocalAPI:
                 "Failed to submit document: the PDF has no text. All pages are "
                 "blank or scans, and scans need PageIndex Cloud."
             )
-        self._check_fields(metadata, folder, collection_id, "Failed to submit document")
+        self._check_fields(metadata, collection_id, "Failed to submit document")
         if collection_id is None:
             self._unique_doc_name(doc_name)
         else:
@@ -234,8 +234,7 @@ class LocalAPI:
                 folder = self._folder_path(folder_id, "")
             except PageIndexAPIError:  # or deleted
                 folder = ""
-            self._check_fields(
-                metadata, folder, collection_id, "Failed to submit document")
+            self._check_fields(metadata, collection_id, "Failed to submit document")
             placed = {}
             if collection_id is None:
                 doc_name = self._unique_doc_name(doc_name)
@@ -670,8 +669,7 @@ class LocalAPI:
                     {**(meta.get("metadata") or {}), **metadata}.items()
                     if value is not None}
             meta = {**meta, **changes}
-            self._check_fields(meta.get("metadata"), meta.get("folderId"),
-                               meta.get("collectionId"), prefix)
+            self._check_fields(meta.get("metadata"), meta.get("collectionId"), prefix)
             self._store.update_meta(doc_id, **changes)
         return {"doc_id": doc_id, "metadata": meta.get("metadata"),
                 "folderId": self._folder_ids()(meta.get("folderId")),
@@ -855,7 +853,12 @@ class LocalAPI:
                 id_of(parent) if parent_folder_id is None else parent_folder_id, prefix)
             row = self._store.folders()[source]
             if target != source:
-                self._check_folder_move(source, target, "fields" in row, prefix)
+                if _in_folder(target, source, True):
+                    raise PageIndexAPIError(
+                        f"{prefix}: a folder cannot be moved into itself.", status_code=400)
+                if target in self._store.folders():
+                    raise PageIndexAPIError(
+                        f"{prefix}: {target!r} already exists.", status_code=409)
                 self._store.move_folder(source, target)
             if description is not None:
                 row = {**row, "description": description}
@@ -865,27 +868,6 @@ class LocalAPI:
             "description": row.get("description"),
             "parent_folder_id": id_of(parent) if parent_folder_id is None else (
                 None if parent_folder_id == "root" else parent_folder_id)}}
-
-    def _check_folder_move(self, source: str, target: str, has_fields: bool,
-                           prefix: str) -> None:
-        """That a folder of the library can go to ``target``, with its documents'
-        metadata."""
-        if _in_folder(target, source, True):
-            raise PageIndexAPIError(
-                f"{prefix}: a folder cannot be moved into itself.", status_code=400)
-        if target in self._store.folders():
-            raise PageIndexAPIError(
-                f"{prefix}: {target!r} already exists.", status_code=409)
-        if "/" in target and has_fields:
-            raise PageIndexAPIError(
-                f"{prefix}: it has metadata fields of its own, which only a top-level "
-                "folder can have: call delete_metadata_schema() first.", status_code=400)
-        if "/" in source or "/" in target:  # else the fields for it stay the same
-            for meta in self._store.list_metas():
-                if not meta.get("collectionId") and _in_folder(
-                        meta.get("folderId"), source, True):
-                    self._check_fields(meta.get("metadata"), target, None,
-                                       f"{prefix}: {_path(meta)}")
 
     def move_collection_folder(self, collection_id: str, path: str,
                                new_path: str) -> dict[str, Any]:
@@ -962,14 +944,14 @@ class LocalAPI:
                 f"{error_prefix}: Collection not found: {collection_id!r}.",
                 status_code=404)
 
-    def _check_fields(self, metadata: dict | None, folder: str | None,
-                      collection_id: str | None, error_prefix: str) -> None:
+    def _check_fields(self, metadata: dict | None, collection_id: str | None,
+                      error_prefix: str) -> None:
         """That a document's collection is there, and that its metadata has only the
         fields declared for its place, of their types. In a collection with none
         declared, each value is of the type which the documents there have it in."""
         if collection_id is not None:
             self._require_collection(collection_id, error_prefix)
-        declared = self._declared(folder, collection_id)
+        declared = self._declared(collection_id)
         if declared is None and collection_id is None:
             return
         fields = (_fields(self._documents_in(collection_id)) if declared is None
@@ -1058,23 +1040,20 @@ class LocalAPI:
         return {"collection_id": collection_id, "deleted": True,
                 "deleted_documents": documents}
 
-    # ── metadata fields: a collection's, a top-level folder's, or, by the path "",
-    # those of the library root and of the folders that declare none ──
+    # ── metadata fields: a collection's, or the library's, for every document in none ──
 
-    def _declared(self, folder: str | None, collection_id: str | None) -> dict | None:
-        """The fields declared for the documents of a folder or a collection."""
-        if collection_id is not None:
-            return self._store.collections()[collection_id].get("fields")
-        own = self._store.folders().get((folder or "").partition("/")[0], {})
-        return own["fields"] if "fields" in own else self._store.details().get("fields")
+    def _declared(self, collection_id: str | None) -> dict | None:
+        """The fields declared for a collection, or for the library."""
+        row = (self._store.details() if collection_id is None
+               else self._store.collections()[collection_id])
+        return row.get("fields")
 
     def field_descriptions(self, collection_id: str | None = None) -> dict[str, str]:
         """What declared fields mean, by name: the collection's, or the whole library's
         that are described in one way everywhere."""
         collections = self._store.collections()
         said: dict[str, set[str]] = {}
-        for row in ([*collections.values(), *self._store.folders().values(),
-                     self._store.details()]
+        for row in ([*collections.values(), self._store.details()]
                     if collection_id is None else [collections[collection_id]]):
             for key, field in row.get("fields", {}).items():
                 if field.get("description"):
@@ -1090,18 +1069,14 @@ class LocalAPI:
             row, documents = (self._store.collections()[collection_id],
                               self._documents_in(collection_id))
         else:
-            folder = self._folder_path(folder_id, error_prefix)
-            if "/" in folder:
+            if self._folder_path(folder_id, error_prefix):
                 raise PageIndexAPIError(
-                    f"{error_prefix}: only a top-level folder has fields of its own.",
-                    status_code=400)
-            folders = self._store.folders()
-            row = folders[folder] if folder else self._store.details()
-            others = [path for path in folders if "fields" in folders[path]]
-            documents = [
-                meta for meta in self._store.list_metas() if not meta.get("collectionId")
-                and (_in_folder(meta.get("folderId"), folder, True) if folder else
-                     (meta.get("folderId") or "").partition("/")[0] not in others)]
+                    f"{error_prefix}: a local folder has no metadata fields of its own. "
+                    'Pass folder_id="root", for every document that is in no '
+                    "collection, or a collection_id.", status_code=400)
+            row = self._store.details()
+            documents = [meta for meta in self._store.list_metas()
+                         if not meta.get("collectionId")]
         if fields is not None and "fields" in row:
             raise PageIndexAPIError(
                 f"{error_prefix}: it has fields already; to replace them, call "
@@ -1111,8 +1086,6 @@ class LocalAPI:
             row["fields"] = fields
         if collection_id is not None:
             self._store.save_collection(collection_id, row)
-        elif folder:
-            self._store.save_folder(folder, row)
         else:
             self._store.save_details(row)
         return documents
@@ -1139,18 +1112,17 @@ class LocalAPI:
         if collection_id is not None:
             self._require_collection(collection_id, prefix)
             documents = self._documents_in(collection_id)
-            declared, fields = self._declared(None, collection_id), _fields(documents)
+            declared, fields = self._declared(collection_id), _fields(documents)
             nothing = {"number": {"min": None, "max": None}, "string": {"values": []}}
             return {**owner, "documents": len(documents), "schema": (
                 _learned(fields) if declared is None else {"fields": {
                     key: {**field, "documents": 0, **nothing.get(field["type"], {}),
                           **fields.get(key, {})} for key, field in declared.items()}})}
         folder = self._folder_path(folder_id, prefix)
-        top = folder.partition("/")[0]
-        fields = self._declared(folder, None)
-        return {**owner, "workspace_id": self._folder_ids()(top) or "root",
-                "inherited": folder != top or bool(top) and (
-                    "fields" not in self._store.folders()[top]),
+        fields = self._declared(None)
+        return {**owner,
+                "workspace_id": self._folder_ids()(folder.partition("/")[0]) or "root",
+                "inherited": bool(folder),
                 "schema": None if fields is None else {"fields": fields}}
 
     def delete_metadata_schema(self, folder_id: str | None = None,

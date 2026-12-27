@@ -278,7 +278,7 @@ class DocStore:
         _write_json_atomic(self._folders, dict(sorted(rows.items())))
 
     def folders(self) -> dict[str, dict]:
-        """Each folder's {"id", "description", "fields"} by its path, in order."""
+        """Each folder's {"id", "description"} by its path, in order."""
         return {path: row for path, row in self._rows().items() if path}
 
     def create_folder(self, path: str, row: dict) -> None:
