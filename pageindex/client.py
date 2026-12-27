@@ -498,8 +498,9 @@ class PageIndexClient:
             (https://developer.pageindex.ai/api-keys). Alone it means cloud
             documents. Where the other arguments say local, as
             ``storage="local"`` or ``storage_path`` does, the documents
-            stay on this machine and the key is only for Relevance Search and
-            ``outline="cloud"``.
+            stay on this machine and the key is for Relevance Search and for
+            outlines made in the cloud: ``outline="cloud"`` and
+            ``build_outline()``.
         base_url (str, optional): The PageIndex API's address, with
             ``api_key`` or the key in the environment. Defaults to
             https://api.pageindex.ai.
