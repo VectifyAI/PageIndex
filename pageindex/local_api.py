@@ -13,7 +13,7 @@ import uuid
 from collections import Counter
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 # utils, which loads the LLM libraries, is imported where it is used: reading a
 # library (`pageindex mcp`) takes none of them.
@@ -141,17 +141,18 @@ class LocalAPI:
             raise PageIndexAPIError(
                 "Failed to submit document: collection_id cannot be combined with "
                 "folder_id.", status_code=400)
-        into_folder = False
         if path is not None:
             if collection_id is None:
                 raise PageIndexAPIError(
                     "Failed to submit document: path is where a document goes in a "
                     "collection: pass collection_id too. In the library's folders it "
                     "goes by folder_id.", status_code=400)
-            # Ending in a separator, it is a folder, for the file under its own name.
+            # Ending in a separator, it is a folder, and keeps one to say so.
             into_folder = str(path).replace("\\", "/").rstrip().endswith("/")
             path = _collection_path(path, "Failed to submit document")
-            if not path and not into_folder:
+            if into_folder:
+                path += "/"
+            if not path:
                 raise PageIndexAPIError(
                     "Failed to submit document: a path needs a name.", status_code=400)
         for name, value in (("outline_structure", outline_structure), ("tier", tier)):
@@ -185,8 +186,6 @@ class LocalAPI:
             raise PageIndexAPIError(
                 "Failed to submit document: only PDF files are supported in local mode."
             )
-        if into_folder:
-            path = _collection_path(f"{path}/{doc_name}", "Failed to submit document")
 
         try:
             page_texts = self._extract_page_texts(file_path)
@@ -303,19 +302,26 @@ class LocalAPI:
     def _place(self, collection_id: str, path: str | None, name: str,
                file_hash: str | None) -> "tuple[dict | None, str]":
         """Where a file goes in a collection, as PageDB places one: the document it is
-        already, at ``path`` or, without one, anywhere in the collection; else its
-        path there, which without one is its file name, numbered when taken. Refused
-        is a path another file is at, and one that is a folder where a document is
-        or a document where a folder is."""
+        already, at ``path``, in the folder ``path`` is when it ends in "/" or, without
+        one, anywhere in the collection; else its path there. The last part of that is
+        its file name, numbered when taken, unless ``path`` has it. Refused is a path
+        another file is at, and one that is a folder where a document is or a document
+        where a folder is."""
         prefix = "Failed to submit document"
         documents = self._documents_in(collection_id)
         paths = {_path(meta): meta for meta in documents}
-        if path is None:
-            same = [meta for meta in documents if meta.get("fileHash") == file_hash]
+        if path is None or path.endswith("/"):
+            folder = (path or "").lstrip("/")
+            inside = {other[len(folder):]: meta for other, meta in paths.items()
+                      if other.startswith(folder)}
+            same = [meta for rest, meta in inside.items()
+                    if meta.get("fileHash") == file_hash and (path is None or "/" not in rest)]
             if same:
                 return min(same, key=lambda meta: meta["createdAt"]), ""
-            return None, self._unique_doc_name(
-                name, frozenset(other.partition("/")[0] for other in paths))
+            taken = {rest.partition("/")[0] for rest in inside}
+            if path is None:
+                return None, self._unique_doc_name(name, taken)
+            path = folder + self._numbered(name, taken)
         if path in paths:
             if paths[path].get("fileHash") == file_hash:
                 return paths[path], path
@@ -340,11 +346,16 @@ class LocalAPI:
             self._store.update_meta(there["id"], metadata=metadata)
         return {"doc_id": there["id"], "name": there["name"], "usage": usage}
 
-    def _unique_doc_name(self, name: str, folders: frozenset = frozenset()) -> str:
-        """Mirror the cloud upload: a taken name gets _1.._99 appended,
-        beyond that the submit is rejected. ``folders`` are the names it cannot
-        have either: those at the top of its collection."""
-        taken = {meta.get("name") for meta in self._store.list_metas()} | folders
+    def _unique_doc_name(self, name: str, others: Iterable[str] = ()) -> str:
+        """Mirror the cloud upload: a name the library has is numbered. ``others``
+        are the names it cannot have either: those at the top of its collection."""
+        return self._numbered(
+            name, {meta.get("name") for meta in self._store.list_metas()}.union(others))
+
+    @staticmethod
+    def _numbered(name: str, taken: "set[str]") -> str:
+        """``name``, with _1.._99 appended when taken; beyond that the submit is
+        rejected."""
         if name not in taken:
             return name
         for num in range(1, 100):
