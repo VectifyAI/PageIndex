@@ -173,6 +173,12 @@ class PageDBStore:
     def delete_folder(self, path: str) -> None:
         self._collection().delete_folder(path, recursive=True)
 
+    def move_folder(self, source: str, target: str,
+                    collection_id: "str | None" = None) -> None:
+        top = "" if collection_id is None else f"{collection_id}/"
+        self._collection().move_folder(top + source, top + target)
+        self._drop_emptied((top + source).rpartition("/")[0])
+
     def folder_details(self) -> "dict[str, dict]":
         return _read_list(self._folder_details) or {}
 

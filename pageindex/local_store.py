@@ -293,6 +293,28 @@ class DocStore:
                 self.delete_document(meta["id"])
         _write_json_atomic(self._folders, [f for f in self.folders() if not inside(f)])
 
+    def move_folder(self, source: str, target: str,
+                    collection_id: "str | None" = None) -> None:
+        """With everything in it, to ``target``, where no folder is; or, when a file
+        cannot be written, nothing. With ``collection_id``, a folder of the collection."""
+        key = "folderId" if collection_id is None else "path"
+        before = [meta for meta in self.list_metas()
+                  if meta.get("collectionId") == collection_id
+                  and f"{meta.get(key) or ''}/".startswith(f"{source}/")]
+
+        def write(metas):
+            for meta in metas:
+                _write_json_atomic(self._docs / meta["id"] / "doc.json", meta)
+        try:
+            write({**meta, key: target + meta[key][len(source):]} for meta in before)
+            if collection_id is None:
+                _write_json_atomic(self._folders, sorted(
+                    target + path[len(source):] if f"{path}/".startswith(f"{source}/")
+                    else path for path in self.folders()))
+        except BaseException:
+            write(before)
+            raise
+
     def folder_details(self) -> "dict[str, dict]":
         return _read_list(self._folder_details) or {}
 
