@@ -1,16 +1,21 @@
 """PageIndex SDK client: the 0.2.x cloud surface, now with a local mode."""
 from __future__ import annotations
 
+import copy
 import os
 import re
 import threading
 import time
 import warnings
+from collections import Counter
+from contextlib import contextmanager, suppress
+from functools import partial
 from typing import (TYPE_CHECKING, Any, Callable, Iterator, Literal, Mapping,
                     Optional, Sequence, Union, cast, overload)
 
 from .chat_stream import ChatStream, MessagesStream, ChatObject
 from .errors import PageIndexAPIError
+from .naming import normalize_filename
 
 
 _litellm_preload_started = False
@@ -179,6 +184,16 @@ def _yaml_names_chat(loader) -> bool:
                for key in ("chat_model", "retrieve_model", "model"))
 
 
+def _uses_index_model(loader, index_conf: dict, overrides: dict) -> bool:
+    # Named in code or in config.yaml, or implied by a setting only a model has.
+    return (any(overrides.get(key) or loader._default_dict.get(key)
+                for key in ("index_model", "summary_model", "model"))
+            or index_conf.get("optimize") == "full"
+            or any(key in index_conf for key in
+                   ("index_backend", "summary_max_words", "summary_concurrency",
+                    "summary_reasoning_effort")))
+
+
 def _needs_model(surface: str) -> PageIndexAPIError:
     # The stock chat_model default is not the user's choice: never send
     # it on an Anthropic-native surface as if it were one.
@@ -211,6 +226,12 @@ def _env_key(own: Optional[str] = None) -> Optional[str]:
     names = (_ENV_KEYS[0], own, *_ENV_KEYS[1:])
     return next((os.environ[name] for name in names
                  if name and os.environ.get(name)), None)
+
+
+def _env_search_key() -> Optional[str]:
+    """The environment's key for Relevance Search over a local library."""
+    from . import utils  # noqa: F401  (.env, as in _env_key)
+    return os.environ.get("PAGEINDEX_API_KEY", "").strip() or None
 
 
 _NO_KEY = ("{} requires a PageIndex API key — pass api_key=..., or export "
@@ -246,6 +267,73 @@ def _declared_mode(value, side: str):
         raise PageIndexAPIError(
             f'{side} "mode" must be "cloud" or "local", not {value!r}.')
     return value
+
+
+def _resolve_storage(storage) -> "tuple[str, Union[str, os.PathLike[str], None]]":
+    """``storage=`` as (mode, local folder); no folder means the default one."""
+    from .types import PAGEINDEX_CLOUD
+    if isinstance(storage, os.PathLike):
+        return "local", storage
+    if not isinstance(storage, str):
+        raise PageIndexAPIError(
+            f'storage must be "cloud" or a folder, got {type(storage).__name__}.')
+    # Normalized compare: a case/whitespace variant of "cloud" must never
+    # silently become a local folder.
+    word = storage.strip().lower()
+    if word in (PAGEINDEX_CLOUD, "cloud"):
+        return "cloud", None
+    if word == "local":
+        return "local", None
+    if not word or word in _RESERVED_MODE_WORDS or "://" in word:
+        raise PageIndexAPIError(
+            f'storage={storage!r} names no place: pass "cloud", or a local '
+            "folder such as \"./my-library\".")
+    return "local", storage
+
+
+def _says_local(pin, storage, mode, index, storage_path) -> bool:
+    """Whether the arguments say that documents are local: a key beside them is
+    then only for Relevance Search and outlines made in the cloud."""
+    if pin is not None:
+        return pin == "local"
+    if storage is not None:
+        return _resolve_storage(storage)[0] == "local"
+    mode = _declared_mode(mode, "client")
+    if mode is not None:
+        return mode == "local"
+    if isinstance(index, Mapping):
+        return (_declared_mode(index.get("mode"), "index") == "local"
+                or index.get("storage_path") is not None)
+    return storage_path is not None or (
+        isinstance(index, str) and index.strip().lower() == "local")
+
+
+def _check_search(search, cloud: bool) -> None:
+    if search not in (None, "keyword", "relevance"):
+        raise PageIndexAPIError(f'search must be "keyword" or "relevance", got "{search}".')
+    if cloud and search == "keyword":
+        raise PageIndexAPIError(
+            "Keyword Search is for a local library. Cloud documents are searched with "
+            'Relevance Search: drop search="keyword", or pass storage="local".')
+
+
+def _check_outline(outline, cloud: bool) -> None:
+    if outline not in (None, "local", "cloud"):
+        raise PageIndexAPIError(f'outline must be "local" or "cloud", got "{outline}".')
+    if cloud and outline == "local":
+        raise PageIndexAPIError(
+            "Cloud documents have their outlines made in the cloud: drop "
+            'outline="local", or pass storage="local".')
+
+
+def _serves(read: dict, tier: Optional[str], outline_structure: Optional[str]) -> bool:
+    """Whether the outline read is of the tier or a higher one, and of the structure or
+    hierarchical, where they are named."""
+    tiers = ("lite", "standard", "pro")
+    return (not outline_structure
+            or read["outline_structure"] in (outline_structure, "hierarchical")) and (
+        not tier or tier in tiers and read.get("tier") in tiers
+        and tiers.index(read["tier"]) >= tiers.index(tier))
 
 
 _CloudKey = Union[str, Callable[[], str], None]
@@ -301,8 +389,9 @@ def _resolve_index_slot(index) -> "tuple[_CloudKey, dict[str, Any]]":
         if "api_key" in conf:
             if declared == "local":
                 raise PageIndexAPIError(
-                    'index declares mode "local" but carries api_key — '
-                    "an API key means cloud documents. Drop one of them.")
+                    'index declares mode "local" but carries api_key, which '
+                    "there means cloud documents. Drop one of them; the key "
+                    "for Relevance Search and outline=\"cloud\" is api_key= beside index=.")
             if len(conf) > 1:
                 raise PageIndexAPIError(
                     "index mixes cloud and local keys — cloud documents "
@@ -374,16 +463,16 @@ class PageIndexClient:
 
     Two independent sides, each locally run or cloud-managed:
 
-    - **index** — where documents live. With an ``api_key`` they live in
-      your PageIndex cloud account, indexed by the managed pipeline,
-      exactly like the 0.2.x SDK. Without one they are indexed on your
-      machine by the open-source pipeline (your own LLM provider key,
-      e.g. ``OPENAI_API_KEY``) and stored under ``storage_path``.
-    - **chat** — who answers. With a chat model configured
-      (``chat_model=`` / ``chat=``), the document-QA agent runs in your
-      process against your own model and credentials — in both index
-      modes. On a cloud client with no chat model, the managed cloud
-      chat answers.
+    - **index** — where documents live. With ``storage="cloud"``, or an
+      ``api_key`` and nothing that says local, they live in your PageIndex cloud
+      account, indexed by the managed pipeline, exactly like the 0.2.x
+      SDK. Otherwise they are indexed on your machine, without a model or
+      a key, and stored in the folder ``storage`` names.
+    - **chat** — who answers. With a chat model configured (``chat_model=``
+      / ``chat=``), the document-QA agent runs in your process against your
+      own model and credentials (your provider's key, e.g.
+      ``OPENAI_API_KEY``) — in both index modes. On a cloud client with no
+      chat model, the managed cloud chat answers.
 
     ``api_key`` moves your documents, never your model: ``chat_model``
     always means your own model on your own keys. The fourth combination
@@ -393,23 +482,40 @@ class PageIndexClient:
     Usage:
         client = PageIndexClient()                  # local docs + your model
         client = PageIndexClient(api_key="...")     # cloud docs + managed chat
-        client = PageIndexClient(api_key="...",     # cloud docs + your model
-                                 chat_model="openai/gpt-6-sol")
+        client = PageIndexClient(storage="cloud",   # cloud docs + your model
+                                 chat="openai/gpt-6-sol")
 
     ``index=`` / ``chat=`` are the grouped spelling of the same flat
     arguments — a string as shorthand, a dict for the full config; each
-    side picks one spelling per client. ``index="cloud"`` (or the label
-    ``"pageindex-cloud"``) is the keyless cloud spelling (the key comes
-    from the ``PAGEINDEX_API_KEY`` environment variable — which is read
-    only when the code explicitly says cloud; a bare ``PageIndexClient()``
-    stays local regardless of the environment).
+    side picks one spelling per client. ``storage="cloud"`` reads the key
+    from the ``PAGEINDEX_API_KEY`` environment variable. That variable
+    never moves documents to the cloud: a bare ``PageIndexClient()`` keeps
+    them on this machine, and searches them with Relevance Search (see
+    ``search``).
 
     Args:
         api_key (str, optional): PageIndex cloud API key
-            (https://developer.pageindex.ai/api-keys). Omit for local mode.
-        base_url (str, optional): The PageIndex API's address, for a
-            cloud client. Defaults to https://api.pageindex.ai.
-        index (str | dict, optional): The index side, grouped —
+            (https://developer.pageindex.ai/api-keys). Alone it means cloud
+            documents. Where the other arguments say local, as
+            ``storage="local"`` or ``storage_path`` does, the documents
+            stay on this machine and the key is for Relevance Search and for
+            outlines made in the cloud: ``outline="cloud"`` and
+            ``build_outline()``.
+        base_url (str, optional): The PageIndex API's address, with
+            ``api_key`` or the key in the environment. Defaults to
+            https://api.pageindex.ai.
+        storage (str or os.PathLike, optional): Where documents are indexed
+            and kept: ``"cloud"``, your PageIndex cloud account, with
+            ``api_key`` or the key in the environment; or a folder on this
+            machine, such as ``"./my-library"``. Defaults to ``"local"``,
+            the folder ``./.pageindex``. Combines with ``index=`` and
+            ``chat=``. A folder that is itself named cloud or local is
+            ``"./cloud"`` or ``"./local"``. A new folder is kept in PageDB,
+            or as JSON files on a machine pagedb has no package for; one that
+            has JSON documents goes on as JSON until ``convert_to_pagedb()``.
+        index (str | dict, optional): Usually left out: a local document's
+            outline is then made without a model, and has no summaries.
+            Name a model only to have node summaries. The index side, grouped —
             ``"cloud"`` / ``"pageindex-cloud"`` (cloud, key from the
             environment), ``"local"``, a local index model name, or a
             dict: ``{"api_key": ...}`` for cloud, ``{"model",
@@ -431,13 +537,16 @@ class PageIndexClient:
             combinable with this side's flat arguments.
         mode (str, optional): Client-level declaration of where the
             documents live — ``"cloud"`` or ``"local"`` — checked
-            against the other arguments (``mode="local"`` with an
-            api_key errors). ``mode="cloud"`` alone reads the key from
-            the ``PAGEINDEX_API_KEY`` environment variable. Always
+            against the other arguments. ``mode="cloud"`` alone
+            reads the key from the ``PAGEINDEX_API_KEY`` environment variable. Always
             optional: the arguments themselves already carry the mode.
-        index_model (str, optional): Local mode only — LLM used to index
-            documents (structure and summaries). Defaults to the SDK
-            default (fast and cheap). ``claude-code/<model>`` (e.g.
+        index_model (str, optional): Local mode only — usually left out:
+            with none named, flash indexing calls no model. The LLM named
+            here writes node summaries and a description, and splits
+            large nodes. A setting only an index model has (``index_backend``,
+            ``summary_max_words``, ``summary_concurrency``,
+            ``summary_reasoning_effort``, ``optimize="full"``) then uses
+            the SDK default (fast and cheap). ``claude-code/<model>`` (e.g.
             ``claude-code/haiku``) indexes on your own Claude subscription
             through Claude Code, flash mode only, with backend settings
             not applying (``pip install 'pageindex[claude]'``; for your
@@ -521,19 +630,18 @@ class PageIndexClient:
             turned off (Claude Opus 5.5 and Fable under those routes) and
             on any ``claude-code/`` model; the default runs them at
             ``"low"``.
-            Expand keeps the model's own default. A
-            ``mode="standard"`` submit refuses any of the summary knobs.
+            Expand keeps the model's own default.
         use_embedded_toc (bool, optional): Local mode only — whether flash
             indexing consumes the PDF's embedded bookmarks when they look
             trustworthy. Defaults to True.
         optimize (str, optional): Local mode only — the flash tree
             refinement pass: ``"full"`` (merge + model expand, the
-            default), ``"merge"`` (deterministic merge only) or ``"off"``.
+            default with an index model), ``"merge"`` (deterministic merge
+            only) or ``"off"`` (the default without one).
         retrieve_model (str, optional): Legacy name for ``chat_model`` —
             same meaning everywhere, cloud clients included.
         storage_path (str or os.PathLike, optional): Local mode only —
-            directory where indexed documents are stored. Defaults to
-            ``./.pageindex``.
+            the older name for a folder in ``storage``.
         index_backend (dict, optional): Local mode only — connection
             overrides for the indexing lane's LLM calls. Keys are
             LiteLLM's own connection params — ``api_key``, ``api_base``,
@@ -576,25 +684,55 @@ class PageIndexClient:
             combines with any ``chat=`` and never selects own-model chat.
             ``chat(instructions=...)`` adds to it per call. Indexing
             has no prompt to extend.
+        search (str, optional): What the agent searches a local library
+            with. ``"keyword"`` is Keyword Search: it matches words, on
+            this machine, for free. ``"relevance"`` is Relevance Search: the
+            PageIndex API scores how likely each page or document is to
+            answer, scans and charts included. It needs a key, from
+            ``api_key`` or the ``PAGEINDEX_API_KEY`` environment variable
+            (or ``.env``). Defaults to ``"relevance"`` with a key, else
+            ``"keyword"``. Relevance Search sends the API the text of the pages
+            it looks at, and pictures of those that are scans or charts;
+            search_documents also sends the name and metadata of each
+            document. None of it is stored there. It costs what a cloud
+            search does: by the page in search_pages, by the document in
+            search_documents. ``chat(search=...)`` changes it for one call.
+            Cloud documents are always searched with Relevance Search.
+        outline (str, optional): Where the outlines of a local library's
+            documents are made. ``"local"``, the default with or without a
+            key, is on this machine, by Flash, and free: the headings at one
+            level, as the cloud's "lite" tier finds them. ``"cloud"`` sends each PDF to
+            the PageIndex API, which charges for its outline by the page, as
+            ``submit_document()`` says under ``tier``. It needs a key, from
+            ``api_key`` or the ``PAGEINDEX_API_KEY`` environment variable (or
+            ``.env``). The document and its outline are kept in ``storage``
+            only: the cloud's copies are deleted once they are. The headings
+            stay as the cloud gives them, so ``use_embedded_toc`` and
+            ``optimize`` do nothing to them, and the index model, when there
+            is one, writes their summaries.
+            ``submit_document(outline=...)`` changes it for one document.
+            Cloud documents always have theirs made in the cloud.
 
     PageIndexCloudClient / PageIndexLocalClient pin the index side at
     construction instead of inferring it from api_key.
 
     Local mode differences (all documented per method): indexing is
-    synchronous, only PDFs are supported, and folders / ``beta_headers`` /
-    the deprecated retrieval API (``submit_query``, ``get_retrieval``) are
+    synchronous, only PDFs are supported, and ``beta_headers`` and the
+    deprecated retrieval API (``submit_query``, ``get_retrieval``) are
     cloud-only.
     """
 
     BASE_URL = "https://api.pageindex.ai"
 
     _pin: Optional[str] = None  # the pinned subclasses' index side
+    _keyword_search = 'search="keyword"'  # how to ask for it here
 
     def __init__(
         self,
         api_key: Optional[str] = None,
         *,
         base_url: Optional[str] = None,
+        storage: Optional[Union[str, os.PathLike[str]]] = None,
         index: Optional[Union[Mapping[str, Any], str]] = None,
         chat: Optional[Union[Mapping[str, Any], str]] = None,
         mode: Optional[str] = None,
@@ -612,6 +750,8 @@ class PageIndexClient:
         index_backend: Optional[dict[str, Any]] = None,
         chat_backend: Optional[dict[str, Any]] = None,
         instructions: Optional[str] = None,
+        search: Optional[str] = None,
+        outline: Optional[Literal["local", "cloud"]] = None,
     ):
         if api_key == "":
             raise PageIndexAPIError(
@@ -625,6 +765,13 @@ class PageIndexClient:
                 "chat(protocol=\"messages\", model=..., instructions=[...]) on "
                 "a client with chat_model=... set.")
         self.instructions = (instructions or "").strip() or None
+        # Where documents are said to be local, a key is only for searching them
+        # and for outlines made in the cloud.
+        self._local_key = None
+        if api_key is not None and _says_local(self._pin, storage, mode, index,
+                                               storage_path):
+            from .cloud_api import clean_key
+            self._local_key, api_key = clean_key(api_key), None
         # Each side picks one spelling — its slot, or the flat arguments.
         # ``model`` sets every role, so it claims both sides.
         index_flat: dict[str, Any] = {
@@ -668,6 +815,18 @@ class PageIndexClient:
         # class, never a mode= the user did not write.
         declared = _declared_mode(mode, "client") or self._pin
         pinned = type(self).__name__ if self._pin else None
+        stated = f'mode="{declared}"'
+        folder = None
+        if storage is not None:
+            where, folder = _resolve_storage(storage)
+            if declared not in (None, where):
+                raise PageIndexAPIError(
+                    f'{pinned} pins local documents. Drop storage="cloud", '
+                    "or use PageIndexClient."
+                    if pinned else
+                    f'{stated} disagrees with storage="{os.fspath(storage)}". '
+                    "Drop one of them.")
+            declared, stated = where, f'storage="{os.fspath(storage)}"'
         if index is not None:
             cloud_key, index_conf = _resolve_index_slot(index)
             if declared == "local" and cloud_key is not None:
@@ -675,7 +834,7 @@ class PageIndexClient:
                     f"{pinned} pins local documents — that index= selects "
                     "cloud documents. Drop it, or use PageIndexCloudClient."
                     if pinned else
-                    'mode="local" disagrees with index= — that index '
+                    f"{stated} disagrees with index= — that index "
                     "selects cloud documents. Drop one of them.")
             if declared == "cloud" and cloud_key is None:
                 raise PageIndexAPIError(
@@ -683,20 +842,22 @@ class PageIndexClient:
                     "configures the local store. Drop it, or use "
                     "PageIndexLocalClient."
                     if pinned else
-                    'mode="cloud" disagrees with index= — that index '
+                    f"{stated} disagrees with index= — that index "
                     "configures the local store. Drop one of them.")
             if callable(cloud_key):
                 cloud_key = cloud_key()
         else:
             cloud_key = api_key
-            if declared == "local" and api_key is not None:
-                raise PageIndexAPIError(
-                    'mode="local" conflicts with api_key — an API key '
-                    "means cloud documents. Drop one of them.")
             if declared == "cloud" and cloud_key is None:
-                cloud_key = _env_cloud_key('mode="cloud"')
+                cloud_key = _env_cloud_key(stated)
             index_conf = {name: value for name, value in index_flat.items()
                           if name != "api_key"}
+        if storage is not None and "storage_path" in index_conf:
+            raise PageIndexAPIError(
+                "storage= and storage_path are two spellings of the same "
+                "thing: use storage=.")
+        if folder is not None:
+            index_conf["storage_path"] = folder
         if chat is not None:
             chat_mode, chat_conf = _resolve_chat_slot(chat)
         else:
@@ -729,6 +890,24 @@ class PageIndexClient:
                     raise PageIndexAPIError(
                         f"{shown} must be a positive int, got {value!r}.")
 
+        _check_search(search, cloud=cloud_key is not None)
+        _check_outline(outline, cloud=cloud_key is not None)
+        self._outline = outline
+        if base_url is not None:
+            if not (cloud_key or self._local_key or _env_search_key()):
+                raise PageIndexAPIError(
+                    "base_url is the PageIndex API's address, and this "
+                    "client has no key for it: pass api_key=..., set "
+                    "PAGEINDEX_API_KEY, or drop base_url.")
+            if not isinstance(base_url, str):
+                raise PageIndexAPIError(
+                    f"base_url must be a str, got {type(base_url).__name__}.")
+            base_url = base_url.strip().rstrip("/")
+            if not base_url:
+                raise PageIndexAPIError(
+                    "base_url is empty — it configures nothing. Pass a "
+                    "real value, or drop the argument.")
+            self.BASE_URL = base_url
         if cloud_key is not None:
             if index_conf:
                 raise PageIndexAPIError(
@@ -738,18 +917,8 @@ class PageIndexClient:
                     "configure there; remove them. (chat_model= / chat= "
                     "stay yours: they run the chat agent in your process "
                     "with your own model.)")
-            self.api_key = cloud_key
-            if base_url is not None:
-                if not isinstance(base_url, str):
-                    raise PageIndexAPIError(
-                        f"base_url must be a str, got {type(base_url).__name__}.")
-                base_url = base_url.strip().rstrip("/")
-                if not base_url:
-                    raise PageIndexAPIError(
-                        "base_url is empty — it configures nothing. Pass a "
-                        "real value, or drop the argument.")
-                self.BASE_URL = base_url
-            from .cloud_api import CloudAPI
+            from .cloud_api import CloudAPI, clean_key
+            self.api_key = clean_key(cloud_key)
             self._api = CloudAPI(self)
             if chat_mode == "own":
                 from .utils import ConfigLoader
@@ -770,20 +939,14 @@ class PageIndexClient:
                 self._chat_model_stock = True
                 self.chat_backend = None
         else:
-            if base_url is not None:
-                raise PageIndexAPIError(
-                    "base_url is the PageIndex API's address, and this "
-                    "client keeps local documents: pass api_key=... for "
-                    "the cloud, or drop base_url.")
             if chat_mode == "managed":
                 if pinned:
                     exits = (f"{pinned} pins local documents: use "
                              "PageIndexCloudClient (or PageIndexClient("
                              "api_key=...))")
                 else:
-                    exits = ('Go cloud (api_key=... or index="cloud")'
-                             + (' and drop mode="local"' if mode is not None
-                                else ""))
+                    exits = ('Go cloud (api_key=... or storage="cloud")'
+                             + (f" and drop {stated}" if declared else ""))
                 raise PageIndexAPIError(
                     "The managed chat needs cloud documents — it cannot "
                     f"read the local store. {exits}, or set your own chat "
@@ -796,9 +959,9 @@ class PageIndexClient:
                          and value}
             loader = ConfigLoader()
             opt = loader.load(overrides or None)
-            self.model = opt.model
-            self.index_model = opt.index_model
-            self.summary_model = opt.summary_model
+            uses_model = _uses_index_model(loader, index_conf, overrides)
+            self.model = self.index_model = opt.index_model if uses_model else None
+            self.summary_model = opt.summary_model if uses_model else None
             self._chat_model = opt.chat_model
             self._chat_model_stock = (not (overrides.get("chat_model")
                                            or overrides.get("retrieve_model")
@@ -809,15 +972,18 @@ class PageIndexClient:
             from .local_api import LocalAPI
             self._api = LocalAPI(
                 storage_path=self.storage_path,
-                model=self.model,
                 summary_model=self.summary_model,
                 index_backend=index_conf.get("index_backend"),
                 summary_max_words=index_conf.get("summary_max_words"),
                 summary_concurrency=index_conf.get("summary_concurrency"),
                 use_embedded_toc=index_conf.get("use_embedded_toc", True),
-                optimize=index_conf.get("optimize", "full"),
+                optimize=index_conf.get(
+                    "optimize", "full" if self.summary_model else "off"),
                 summary_reasoning_effort=index_conf.get("summary_reasoning_effort"),
+                search_api=self._relevance_search(search),
             )
+            if outline == "cloud":
+                self._outliner()  # without a key, an error here rather than at a submit
             # LiteLLM's multi-second import would otherwise land on the
             # first chat call; failures resurface there with real context.
             _preload_litellm()
@@ -831,6 +997,60 @@ class PageIndexClient:
         if isinstance(model, str):
             return bool(model.strip())
         return model is not None
+
+    def _relevance_search(self, search: Optional[str]):
+        """The API a local library is searched with, or None for Keyword Search."""
+        if search == "keyword":
+            return None
+        key = self._library_key('search="relevance"' if search == "relevance" else None)
+        from .local_api import search_api
+        return search_api(key, self.BASE_URL)
+
+    def _library_key(self, needed_by: Optional[str] = None) -> Optional[str]:
+        """The key a local library asks the PageIndex API with; without one, None,
+        or an error for the argument that needs it."""
+        key = self._local_key or _env_search_key()
+        if key is None and needed_by:
+            raise PageIndexAPIError(
+                f"{needed_by} needs a PageIndex API key: pass api_key=..., or "
+                "set PAGEINDEX_API_KEY. Get one at "
+                "https://developer.pageindex.ai/api-keys.")
+        return key
+
+    def _outliner(self, needed_by: str = 'outline="cloud"'):
+        """What makes a local document's outline in the cloud."""
+        from .page_outline import PageOutlineClient
+        return PageOutlineClient(self._library_key(needed_by), base_url=self.BASE_URL)
+
+    @contextmanager
+    def _cloud_outline(self, tier: Optional[str], outline_structure: Optional[str],
+                       timeout: float, needed_by: str = 'outline="cloud"'):
+        """What makes a PDF's outline in the cloud, given its path, for a local document.
+        On leaving, that is once the outline is kept here, the cloud's copy is deleted.
+        After an error it stays, where the same PDF sent again gets it free."""
+        import requests
+        outliner, jobs = self._outliner(needed_by), []
+
+        def make(pdf: str) -> dict:
+            jobs.append(outliner.outline(
+                pdf, tier=cast(Any, tier), outline_structure=cast(Any, outline_structure),
+                format="json", timeout=timeout))
+            return jobs[-1]
+
+        yield make
+        for job in jobs:
+            with suppress(PageIndexAPIError, requests.RequestException):
+                outliner.delete_outline(job["id"])  # else the cloud does in 7 days
+
+    def _searching_with(self, search: str) -> "PageIndexClient":
+        """This client with another ``search``, over the same documents."""
+        cloud = bool(getattr(self, "api_key", None))
+        _check_search(search, cloud)
+        if cloud:
+            return self
+        client, api = copy.copy(self), cast(Any, copy.copy(self._api))
+        client._api, api._search_api = api, self._relevance_search(search)
+        return client
 
     def _require_own_chat(self, lane: str) -> None:
         # The one refusal for the Responses / Messages lanes and the doors
@@ -900,6 +1120,8 @@ class PageIndexClient:
         outline_structure: Optional[Literal["flat", "hierarchical"]] = None,
         timeout: float = 1800.0,
         tier: Optional[Literal["lite", "standard", "pro"]] = None,
+        path: Optional[str] = None,
+        outline: Optional[Literal["local", "cloud"]] = None,
     ) -> dict[str, Any]:
         """
         Submit a PDF document for processing. Returns {'doc_id': ..., 'name': ...}.
@@ -910,19 +1132,20 @@ class PageIndexClient:
 
         Local: indexes the document in this call and stores it under
         ``storage_path``. Defaults to Flash indexing: layout-based extraction,
+        with no model. With an index model on the client, the tree is also
         refined for retrieval (a deterministic merge, then an LLM expansion
-        pass); node summaries, the expansion pass, and the document
-        description use ``summary_model``. Pass ``mode="standard"`` for a
-        full LLM-built tree (slower). ``beta_headers`` and ``folder_id`` are
-        cloud-only.
+        pass) and gets node summaries and a document description.
+        ``beta_headers`` is cloud-only.
 
         Args:
             file_path (str): Path to the PDF file.
-            mode (str, optional): Local: "flash" (default) or "standard", a
-                full LLM-built tree. Cloud: None (default), the default
-                cloud pipeline, or "flash".
+            mode (str, optional): Local: "flash", the default and only one,
+                which does not go with ``outline="cloud"``.
+                Cloud: None (default), the default cloud pipeline, or
+                "flash".
             beta_headers (list[str], optional): Cloud-only beta feature headers.
-            folder_id (str, optional): Cloud-only folder (workspace) ID.
+            folder_id (str, optional): The ID of the folder (workspace) to
+                put the document in, as ``path`` does by its path.
             metadata (dict, optional): Your own JSON-serializable tags for the
                 document; returned in get_document/get_tree/get_ocr responses
                 and list_documents entries (both modes). Cloud: a metadata
@@ -933,51 +1156,115 @@ class PageIndexClient:
                 by its first value, up to 32 keys. In a collection a document
                 takes at most 16 keys, names up to 64 characters and strings
                 up to 512; a breach or another type raises PageIndexAPIError
-                (HTTP 400).
+                (HTTP 400). Local: metadata needs no schema, and follows one
+                that is declared; in a collection without one, each value is a
+                string, number or boolean, of the type its other documents
+                have that key in.
             wait (bool): Return only once the document is ready for use.
                 Cloud: polls status until "completed" (raises on "failed" or
                 after ``timeout`` seconds). Local: indexing is synchronous
                 already, so this changes nothing. Leave False to submit many
                 documents concurrently and poll afterwards.
-            collection_id (str, optional): Cloud-only collection to store the
-                document in, in place of a folder: passing ``folder_id`` too
-                raises PageIndexAPIError (HTTP 400).
-            outline_structure (str, optional): Cloud-only, with the default
-                pipeline: the outline the upload builds. "flat" (the default)
+            collection_id (str, optional): The ID of the collection to store
+                the document in, in place of a folder: passing ``folder_id``
+                too raises PageIndexAPIError (HTTP 400).
+            outline_structure (str, optional): For an outline made in the
+                cloud, with the default pipeline there: "flat" (the default)
                 lists the headings at one level; "hierarchical" nests them,
-                each with its level. With it, or ``tier``, ``wait=True`` also
-                waits for the outline, and raises PageIndexAPIError if it
-                could not be built. A file that is stored already gets the
-                outline named, which replaces the tree of one uploaded with
-                ``mode="flash"``.
+                each with its level. For a cloud document, with it, or
+                ``tier``, ``wait=True`` also waits for the outline, and
+                raises PageIndexAPIError if it could not be built. A file
+                that is stored already gets the outline named, which
+                replaces the tree of one uploaded with ``mode="flash"``.
             timeout (float): Cloud: the seconds ``wait=True`` waits, the
-                outline included. Defaults to 30 minutes.
-            tier (str, optional): Cloud-only, with the default pipeline: what
-                finds the headings. "lite", flat only, reads the PDF's text
+                outline included. Local: those ``outline="cloud"`` waits for
+                the outline. Defaults to 30 minutes.
+            tier (str, optional): For an outline made in the cloud, with the
+                default pipeline there: what finds the headings. "lite", flat only, reads the PDF's text
                 layer with Flash and no model, at $0.50 per 1,000 pages;
                 "standard" (the default), a model reading each page, at $1
                 flat and $2 hierarchical; "pro", our most accurate model, at
                 $3 flat and $5 hierarchical.
+            path (str, optional): Where the document goes. In the library, a
+                folder there is, ``"2024/Q3/"``: without the last ``/``, or
+                with a name after it, PageIndexAPIError (HTTP 400). With
+                ``collection_id``, the document's path in
+                the collection, ``"2024/Q3/report.pdf"``, or a folder of it,
+                ``"2024/Q3/"``; a collection has the folders its documents'
+                paths name, so none is created first. In a folder the document
+                has its file's name. A path is kept in one form however it is
+                written: ``/`` between its parts, none empty, and ``.`` and
+                ``..`` refused.
+                A file name that is taken is numbered (``report_1.pdf``); a
+                name written in ``path`` is not: a path another document has,
+                or one that is a folder where a document is or a document
+                where a folder is, raises PageIndexAPIError (HTTP 409).
+            outline (str, optional): Local: where this document's outline is
+                made, "local" or "cloud", in place of the client's
+                ``outline``. When it was made in the cloud and the document
+                could then not be kept, submitting the same PDF again within
+                7 days is not charged again. One not made within ``timeout``
+                is still being made in the cloud: submitted again before it is
+                done, the PDF is charged twice.
+
+        Local mode stores each file it is sent, the same file again too. On
+        the cloud a file that is there already is not stored or charged again:
+        the document it is comes back.
 
         Returns:
             dict: {'doc_id': ..., 'name': ...}. 'name' is the stored document
                 name: a taken name gains a numeric suffix (name_1..name_99)
-                and a UserWarning is emitted. Older cloud servers omit 'name'.
+                and a UserWarning is emitted. A name in ``path`` is the
+                document's, and there is no warning.
+                Older cloud servers omit 'name'.
                 Cloud also returns 'status': "queued". With ``wait=True``,
                 the document as ``wait_document()`` gives it, with 'doc_id'
                 added. Local also returns 'usage', the
                 indexing model's tokens summed over every call, in the Chat
                 Completions usage shape LiteLLM returns.
         """
-        return self._upload(
-            os.fspath(file_path), wait, timeout, mode=mode, beta_headers=beta_headers,
-            folder_id=folder_id, metadata=metadata, collection_id=collection_id,
-            outline_structure=outline_structure, tier=tier)
+        cloud = bool(getattr(self, "api_key", None))
+        _check_outline(outline, cloud)
+        placed: dict[str, Any] = {} if path is None else {"path": path}
+        upload = partial(
+            self._upload, os.fspath(file_path), wait, timeout, mode=mode,
+            beta_headers=beta_headers, folder_id=folder_id, metadata=metadata,
+            collection_id=collection_id, **placed)
+        if cloud or (outline or self._outline) != "cloud":
+            return upload(outline_structure=outline_structure, tier=tier)
+        with self._cloud_outline(tier, outline_structure, timeout) as make:
+            return upload(cloud_outline=make)
+
+    def _folder_at(self, path: str, folder_id: Optional[str]) -> Optional[str]:
+        """The ID of the library's folder at path, None for the library itself."""
+        from .local_api import _collection_path
+        if folder_id is not None:
+            raise PageIndexAPIError(
+                "path and folder_id both name a folder: pass one of them.",
+                status_code=400)
+        place = _collection_path(path, "path")
+        return self.get_folder_id(place) if place else None
+
+    def _folder_for_file(self, path: str, folder_id: Optional[str],
+                         prefix: str) -> Optional[str]:
+        """As ``_folder_at``, of the folder that ``path`` puts a file in."""
+        if not str(path).rstrip().endswith(("/", "\\")):
+            raise PageIndexAPIError(
+                f"{prefix}: path is the folder of the library the file goes in under "
+                f'its own name, and ends in "/": "{path}/". For a path in a collection, '
+                "pass collection_id too.", status_code=400)
+        return self._folder_at(path, folder_id)
 
     def _upload(self, file_path: str, wait: bool, timeout: float = 1800.0,
                 *, stacklevel: int = 3, **options) -> dict[str, Any]:
+        path = options.get("path")
+        if path is not None and options.get("collection_id") is None:
+            options["folder_id"] = self._folder_for_file(
+                options.pop("path"), options.get("folder_id"), "Failed to submit document")
         result = self._api.submit_document(file_path=file_path, **options)
-        _warn_stored_as(file_path, result.get("name"), stacklevel + 1)
+        # With the name in the path, the document is at the path asked.
+        if str(options.get("path") or "/").rstrip().endswith(("/", "\\")):
+            _warn_stored_as(file_path, result.get("name"), stacklevel + 1)
         if not wait:
             return result
         deadline = time.monotonic() + timeout
@@ -1119,8 +1406,8 @@ class PageIndexClient:
 
     def page_image_url(self, doc_id: str, page: int) -> str:
         """
-        A short-lived URL to one page, rendered as a JPEG. Cloud-only:
-        local mode renders no page images.
+        A short-lived URL to one page, rendered as a JPEG. Cloud-only: a
+        local page has no URL, and ``page_image()`` gives its bytes.
 
         Args:
             doc_id (str): Document ID.
@@ -1131,8 +1418,8 @@ class PageIndexClient:
             or pass it to a vision model that takes image URLs.
         """
         return self._require_cloud(
-            "page_image_url is cloud-only — local mode has no page-image "
-            "rendering. Create the client with an api_key to get page images."
+            "page_image_url is cloud-only: a local page has no URL. "
+            "page_image() gives its bytes."
         ).page_image_url(doc_id=doc_id, page=page)
 
     def get_page_image(self, doc_id: str, page: int) -> str:
@@ -1148,8 +1435,9 @@ class PageIndexClient:
         """
         One page as JPEG bytes: the image itself, where ``page_image_url()``
         gives a link to it. With ``box``, only that part of the page, drawn
-        sharper, to read small print. Cloud-only: local mode renders no page
-        images.
+        sharper, to read small print. A local document submitted before its
+        PDF was kept with it raises PageIndexAPIError: delete it, then submit
+        its PDF again.
 
             crop = client.page_image(doc_id, 12, box=(0.1, 0.4, 0.9, 0.7))
 
@@ -1158,16 +1446,13 @@ class PageIndexClient:
             page (int): 1-based page number.
             box (sequence of 4 floats, optional): (x0, y0, x1, y1) as
                 fractions of the page's width and height from its top left,
-                each from 0 to 1, with x0 < x1 and y0 < y1. A box the cloud
-                cannot read raises PageIndexAPIError (HTTP 422).
+                each from 0 to 1, with x0 < x1 and y0 < y1. Any other box
+                raises PageIndexAPIError (HTTP 422 on the cloud).
 
         Returns:
             bytes: The JPEG.
         """
-        return self._require_cloud(
-            "page_image is cloud-only — local mode has no page-image "
-            "rendering. Create the client with an api_key to get page images."
-        ).page_image(doc_id=doc_id, page=page, box=box)
+        return self._api.page_image(doc_id=doc_id, page=page, box=box)
 
     def get_document_image(self, doc_id: str, img_id: str) -> str:
         """
@@ -1243,8 +1528,8 @@ class PageIndexClient:
         format: Literal["json", "text"] = "text",
     ) -> dict[str, Any]:
         """
-        Build a cloud document's outline; ``get_outline()`` and ``get_tree()``
-        then return it. Without ``outline_structure`` and ``tier``, a
+        Build a document's outline in the cloud; ``get_outline()`` and
+        ``get_tree()`` then return it. Without ``outline_structure`` and ``tier``, a
         document that has none, as one uploaded for Page Search, Page
         Extract, Page Classify or Page Split, gets a flat standard one, and
         any other is left as it is. With either, the document's outline is
@@ -1257,7 +1542,14 @@ class PageIndexClient:
         when not, as pro flat over standard hierarchical ($3). A document
         uploaded with ``mode="flash"`` has no outline: the one named
         replaces its tree.
-        Cloud-only: local mode raises PageIndexAPIError.
+
+        A local document's PDF is sent to the PageIndex API, as
+        ``submit_document(outline="cloud")`` sends it, and the outline made
+        there replaces the document's own. It needs a key. The document keeps
+        its ID, and stays on this machine. An outline the cloud made for it
+        before is free here too, on the same terms; any other is charged in
+        full, and one made on this machine is always replaced. The summaries
+        go with the outline they were in: an index model writes new ones.
 
         Args:
             doc_id (str): Document ID. One still processing, and one whose
@@ -1269,7 +1561,8 @@ class PageIndexClient:
                 ``timeout`` seconds; raises PageIndexAPIError if it could not
                 be built or is not done in time (it goes on in the cloud).
                 False returns at once: ``wait_outline()`` waits later, given
-                the same ``outline_structure`` and ``tier``.
+                the same ``outline_structure`` and ``tier``. Local: built in
+                this call, so this changes nothing.
             timeout (float): Seconds to wait. Defaults to 30 minutes.
             tier (str, optional): What finds the headings. "lite", flat only,
                 reads the PDF's text layer with Flash and no model, at $0.50
@@ -1285,10 +1578,18 @@ class PageIndexClient:
             "queued", "processing" or "completed". Both carry 'usage', what
             the build costs, for a caller who pays in credits.
         """
-        api = self._require_cloud(
-            "build_outline is cloud-only — a local document is indexed when "
-            "it is submitted.")
         _known_format(format)
+        if not getattr(self, "api_key", None):
+            read = self.get_outline(doc_id, format)
+            if read["tier"] and _serves(
+                    read, tier or ("standard" if outline_structure else None),
+                    outline_structure):
+                return read
+            with self._cloud_outline(
+                    tier, outline_structure, timeout, "build_outline()") as make:
+                job = self._api.build_outline(doc_id, make)
+            return {**self.get_outline(doc_id, format), "usage": job["usage"]}
+        api = cast(Any, self._api)
         built = api.build_outline(doc_id, outline_structure, tier)
         if not wait:
             return built
@@ -1314,7 +1615,7 @@ class PageIndexClient:
     ) -> dict[str, Any]:
         """
         Get a document's outline: its headings, in reading order. A local
-        document's is its tree's headings, each at its depth.
+        document's is its tree's headings.
 
         Args:
             doc_id (str): Document ID.
@@ -1328,8 +1629,8 @@ class PageIndexClient:
                 of the document's own: "flat" lists the headings at one
                 level, a hierarchical outline serving as the flat one;
                 "hierarchical" nests them, each with its level, and raises
-                PageIndexAPIError for a cloud document whose outline is
-                flat: ``build_outline(doc_id, "hierarchical")`` builds it.
+                PageIndexAPIError for a document whose outline is flat:
+                ``build_outline(doc_id, "hierarchical")`` builds it.
 
         Returns:
             dict: {'doc_id', 'status', 'index_status', 'outline_structure',
@@ -1337,10 +1638,12 @@ class PageIndexClient:
             page count and the headings, one string, or with format="json"
             a list, each {'title', 'level', 'page'}, without 'level' when
             'outline_structure' is "flat". 'outline_structure' is "flat",
-            "hierarchical", or None for a cloud tree that is no outline;
-            a local document's is "hierarchical". 'tier' is "lite",
+            "hierarchical", or None for a cloud tree that is no outline.
+            A local document's is "flat" unless the cloud made it
+            hierarchical, the index model split a long section, or an
+            earlier release made it. 'tier' is "lite",
             "standard" or "pro", or None for a tree that is no outline and
-            for a local document.
+            for one made on this machine.
             While an outline is being built, 'index_status' is "queued" or
             "processing". A document that has no outline raises
             PageIndexAPIError: ``build_outline()`` builds it.
@@ -1441,18 +1744,12 @@ class PageIndexClient:
                 f"The outline could not be built (doc_id: {doc_id}, "
                 f"index_status: {index_status}).")
         read = read or api.get_outline(doc_id, format)
-        if outline_structure or tier:
-            tiers = ("lite", "standard", "pro")
-            built_tier = read.get("tier")
-            if (outline_structure and read["outline_structure"]
-                    not in (outline_structure, "hierarchical")) or (
-                    tier and (built_tier not in tiers
-                              or tiers.index(built_tier) < tiers.index(tier))):
-                named = " ".join(filter(None, (tier, outline_structure)))
-                raise PageIndexAPIError(
-                    f"The {named} outline could not be built "
-                    f"(doc_id: {doc_id}); the document keeps the outline it "
-                    "had.")
+        if not _serves(read, tier, outline_structure):
+            named = " ".join(filter(None, (tier, outline_structure)))
+            raise PageIndexAPIError(
+                f"The {named} outline could not be built "
+                f"(doc_id: {doc_id}); the document keeps the outline it "
+                "had.")
         return read
 
     def is_retrieval_ready(self, doc_id: str) -> bool:
@@ -1512,6 +1809,8 @@ class PageIndexClient:
         show_process: Union[bool, Mapping[str, Any], None] = None,
         folder_id: Optional[str] = None,
         collection_id: Optional[str] = None,
+        path: Optional[str] = None,
+        search: Optional[str] = None,
         protocol: None = None,
         instructions: Optional[Union[str, list[dict[str, Any]]]] = None,
         citations: Union[bool, str] = False,
@@ -1533,6 +1832,8 @@ class PageIndexClient:
         show_process: Union[bool, Mapping[str, Any], None] = None,
         folder_id: Optional[str] = None,
         collection_id: Optional[str] = None,
+        path: Optional[str] = None,
+        search: Optional[str] = None,
         protocol: None = None,
         instructions: Optional[Union[str, list[dict[str, Any]]]] = None,
         citations: Union[bool, str] = False,
@@ -1554,6 +1855,8 @@ class PageIndexClient:
         show_process: Union[bool, Mapping[str, Any], None] = None,
         folder_id: Optional[str] = None,
         collection_id: Optional[str] = None,
+        path: Optional[str] = None,
+        search: Optional[str] = None,
         protocol: Literal["chat_completions", "responses", "messages"],
         instructions: Optional[Union[str, list[dict[str, Any]]]] = None,
         citations: Union[bool, str] = False,
@@ -1575,6 +1878,8 @@ class PageIndexClient:
         show_process: Union[bool, Mapping[str, Any], None] = None,
         folder_id: Optional[str] = None,
         collection_id: Optional[str] = None,
+        path: Optional[str] = None,
+        search: Optional[str] = None,
         protocol: Literal["chat_completions", "responses"],
         instructions: Optional[Union[str, list[dict[str, Any]]]] = None,
         citations: Union[bool, str] = False,
@@ -1596,6 +1901,8 @@ class PageIndexClient:
         show_process: Union[bool, Mapping[str, Any], None] = None,
         folder_id: Optional[str] = None,
         collection_id: Optional[str] = None,
+        path: Optional[str] = None,
+        search: Optional[str] = None,
         protocol: Literal["messages"],
         instructions: Optional[Union[str, list[dict[str, Any]]]] = None,
         citations: Union[bool, str] = False,
@@ -1617,6 +1924,8 @@ class PageIndexClient:
         show_process: Union[bool, Mapping[str, Any], None] = None,
         folder_id: Optional[str] = None,
         collection_id: Optional[str] = None,
+        path: Optional[str] = None,
+        search: Optional[str] = None,
         protocol: None = None,
         instructions: Optional[Union[str, list[dict[str, Any]]]] = None,
         citations: Union[bool, str] = False,
@@ -1638,6 +1947,8 @@ class PageIndexClient:
         show_process: Union[bool, Mapping[str, Any], None] = None,
         folder_id: Optional[str] = None,
         collection_id: Optional[str] = None,
+        path: Optional[str] = None,
+        search: Optional[str] = None,
         protocol: Optional[Literal["chat_completions", "responses",
                                    "messages"]] = None,
         instructions: Optional[Union[str, list[dict[str, Any]]]] = None,
@@ -1659,6 +1970,8 @@ class PageIndexClient:
         show_process: Union[bool, Mapping[str, Any], None] = None,
         folder_id: Optional[str] = None,
         collection_id: Optional[str] = None,
+        path: Optional[str] = None,
+        search: Optional[str] = None,
         protocol: Optional[Literal["chat_completions", "responses",
                                    "messages"]] = None,
         instructions: Optional[Union[str, list[dict[str, Any]]]] = None,
@@ -1736,19 +2049,25 @@ class PageIndexClient:
                 earlier thinking with a 400 on accounts that enforce it:
                 start a new conversation.
             folder_id: Folder ID to steer discovery toward that folder's
-                documents. Cloud-only, and prompted like ``doc_id``: the
-                managed chat steers with its own prompt; own-model chat
-                leads the conversation with the folder's targeting text
+                documents. Prompted like ``doc_id``: the managed chat
+                steers with its own prompt; own-model chat leads the
+                conversation with the folder's targeting text
                 (``folder_context``), ahead of the document block.
                 ``"root"`` is the whole library.
                 Keep it identical across a conversation's calls.
             collection_id: Collection ID to keep discovery in that
-                collection's documents. Cloud own-model chat only: the
+                collection's documents. Own-model chat only: the
                 conversation opens with the collection's targeting text
                 (``collection_context``), and every tool that takes a
                 collection searches this one.
                 Not with ``doc_id`` or ``folder_id``. Keep it identical
                 across a conversation's calls.
+            path: The path of a folder, ``"2024/Q3"``, to steer discovery
+                toward its documents, those in its sub-folders too: a folder
+                of the library, in place of ``folder_id``, or of the
+                collection ``collection_id`` names.
+            search: ``"keyword"`` or ``"relevance"`` — what this call searches
+                with, in place of the client's ``search``.
             stream: Answer lane: return a ``ChatStream`` — iterate it for
                 the answer as text chunks as they are produced
                 (``show_process`` is on by default, so the run's process
@@ -1954,6 +2273,10 @@ class PageIndexClient:
                 "instructions blocks are the Messages protocol's shape — "
                 "with protocol=\"messages\" they append after the managed "
                 "system blocks; the other lanes take a string.")
+        if search is not None:
+            self = self._searching_with(search)
+        if path is not None and collection_id is None:
+            folder_id, path = self._folder_at(path, folder_id) or "root", None
         from .local_chat import _refuse_skeleton
         _refuse_skeleton(extra_body)
         if (citations and citations is not True
@@ -2001,7 +2324,7 @@ class PageIndexClient:
                         **given.get("reasoning", {})}}
                 return self._responses(
                     messages, model=model, stream=stream, doc_id=doc_id,
-                    folder_id=folder_id, collection_id=collection_id,
+                    folder_id=folder_id, collection_id=collection_id, path=path,
                     instructions=cast(Optional[str], instructions),
                     max_turns=max_turns, extra_body=body,
                     extra_headers=extra_headers, backend=backend)
@@ -2026,7 +2349,7 @@ class PageIndexClient:
                         **given.get("output_config", {})}}
             return self._messages(
                 messages, model=model, stream=stream, doc_id=doc_id,
-                folder_id=folder_id, collection_id=collection_id,
+                folder_id=folder_id, collection_id=collection_id, path=path,
                 system=instructions, max_turns=max_turns, extra_body=body,
                 extra_headers=extra_headers, backend=backend)
         if instructions:
@@ -2044,7 +2367,8 @@ class PageIndexClient:
             return self.chat_completions(
                 messages, stream=stream, stream_metadata=True, doc_id=doc_id,
                 enable_citations=enable_citations, folder_id=folder_id,
-                collection_id=collection_id, model=model, max_turns=max_turns,
+                collection_id=collection_id, path=path, model=model,
+                max_turns=max_turns,
                 reasoning_effort=reasoning_effort, extra_body=extra_body,
                 extra_headers=extra_headers, backend=backend)
         if stream:
@@ -2054,7 +2378,7 @@ class PageIndexClient:
                 from .local_chat import run_chat_stream
                 return run_chat_stream(self, messages, doc_id=doc_id,
                                        folder_id=folder_id,
-                                       collection_id=collection_id,
+                                       collection_id=collection_id, path=path,
                                        model=model,
                                        reasoning_effort=reasoning_effort,
                                        show_process=resolved,
@@ -2067,7 +2391,7 @@ class PageIndexClient:
                                            enable_citations=enable_citations,
                                            doc_id=doc_id, model=model,
                                            folder_id=folder_id,
-                                           collection_id=collection_id,
+                                           collection_id=collection_id, path=path,
                                            reasoning_effort=reasoning_effort,
                                            max_turns=max_turns,
                                            backend=backend,
@@ -2078,7 +2402,7 @@ class PageIndexClient:
         result = self.chat_completions(messages, doc_id=doc_id, model=model,
                                        enable_citations=enable_citations,
                                        folder_id=folder_id,
-                                       collection_id=collection_id,
+                                       collection_id=collection_id, path=path,
                                        reasoning_effort=reasoning_effort,
                                        max_turns=max_turns, backend=backend,
                                        extra_headers=extra_headers,
@@ -2119,6 +2443,7 @@ class PageIndexClient:
         *,
         folder_id: Optional[str] = None,
         collection_id: Optional[str] = None,
+        path: Optional[str] = None,
     ) -> Union[ChatObject, Iterator[str], Iterator[ChatObject]]:
         """
         Kept for existing code — new code calls ``chat()``. Everything
@@ -2190,14 +2515,14 @@ class PageIndexClient:
                 conversation reject the earlier thinking with a 400 on
                 accounts that enforce it: start a new conversation.
             folder_id: Folder ID to steer discovery toward that folder's
-                documents (cloud-only, prompted like ``doc_id``): the
-                managed chat steers with its own prompt; own-model chat
-                leads the conversation with the folder's targeting text,
-                ahead of the document block.
-                ``"root"`` is the whole library.
+                documents (prompted like ``doc_id``): the managed chat
+                steers with its own prompt; own-model chat leads the
+                conversation with the folder's targeting text, ahead of the
+                document block. ``"root"`` is the whole library.
             collection_id: Collection ID to keep discovery in that
-                collection's documents, as in ``chat()``: cloud own-model
+                collection's documents, as in ``chat()``: own-model
                 chat only, not with ``doc_id`` or ``folder_id``.
+            path: A folder's path, as in ``chat()``.
             temperature: Sampling temperature, passed through to the model.
             stream_metadata: With stream=True, yield chunk dicts instead of
                 text pieces.
@@ -2267,11 +2592,13 @@ class PageIndexClient:
             messages = [{"role": "user", "content": messages}]
         from .local_chat import _refuse_skeleton
         _refuse_skeleton(extra_body)
+        if path is not None and collection_id is None:
+            folder_id, path = self._folder_at(path, folder_id) or "root", None
         if self._local_chat:
             from .local_chat import run_chat_completions
             return run_chat_completions(
                 self, messages, stream=stream, doc_id=doc_id,
-                folder_id=folder_id, collection_id=collection_id,
+                folder_id=folder_id, collection_id=collection_id, path=path,
                 temperature=temperature, stream_metadata=stream_metadata,
                 enable_citations=enable_citations, model=model,
                 max_turns=max_turns, top_p=top_p, max_tokens=max_tokens,
@@ -2340,6 +2667,7 @@ class PageIndexClient:
         *,
         folder_id: Optional[str] = None,
         collection_id: Optional[str] = None,
+        path: Optional[str] = None,
     ) -> Union[ChatObject, Iterator[ChatObject]]:
         """
         The engine behind ``chat(protocol="responses")``: document QA over
@@ -2383,12 +2711,12 @@ class PageIndexClient:
                 enforced at the tool layer; cloud documents:
                 prompt-level targeting only.
             folder_id: Folder ID to steer discovery toward that folder's
-                documents (cloud-only), as the leading targeting text
-                ahead of the document block. ``"root"`` is the whole
-                library.
+                documents, as the leading targeting text ahead of the
+                document block. ``"root"`` is the whole library.
             collection_id: Collection ID to keep discovery in that
-                collection's documents (cloud-only), as in ``chat()``;
+                collection's documents, as in ``chat()``;
                 not with ``doc_id`` or ``folder_id``.
+            path: The path of a folder in that collection.
             instructions: Appended to the managed system prompt.
             temperature / top_p: Passed through to the model.
             max_turns: Cap on agent turns per call.
@@ -2416,7 +2744,7 @@ class PageIndexClient:
         from .local_chat import run_responses
         return run_responses(
             self, input, model=model, stream=stream, doc_id=doc_id,
-            folder_id=folder_id, collection_id=collection_id,
+            folder_id=folder_id, collection_id=collection_id, path=path,
             instructions=instructions, temperature=temperature, top_p=top_p,
             max_turns=max_turns, max_output_tokens=max_output_tokens,
             reasoning=reasoning, extra_body=extra_body,
@@ -2443,6 +2771,7 @@ class PageIndexClient:
         *,
         folder_id: Optional[str] = None,
         collection_id: Optional[str] = None,
+        path: Optional[str] = None,
     ) -> Union[ChatObject, MessagesStream]:
         """
         The engine behind ``chat(protocol="messages")``: document QA over
@@ -2497,12 +2826,12 @@ class PageIndexClient:
                 documents: also enforced at the tool layer; cloud
                 documents: prompt-level targeting only.
             folder_id: Folder ID to steer discovery toward that folder's
-                documents (cloud-only), as the leading targeting text
-                ahead of the document block. ``"root"`` is the whole
-                library.
+                documents, as the leading targeting text ahead of the
+                document block. ``"root"`` is the whole library.
             collection_id: Collection ID to keep discovery in that
-                collection's documents (cloud-only), as in ``chat()``;
+                collection's documents, as in ``chat()``;
                 not with ``doc_id`` or ``folder_id``.
+            path: The path of a folder in that collection.
             system: Appended after the managed system blocks.
             temperature / top_p / top_k / stop_sequences: Passed through.
             max_turns: Cap on agent turns per call (default 10, like the
@@ -2535,7 +2864,7 @@ class PageIndexClient:
         return run_messages(
             self, messages, model=wire, route=route, max_tokens=max_tokens,
             stream=stream, doc_id=doc_id, folder_id=folder_id,
-            collection_id=collection_id, system=system,
+            collection_id=collection_id, path=path, system=system,
             temperature=temperature, top_p=top_p, top_k=top_k,
             stop_sequences=stop_sequences, max_turns=max_turns,
             thinking=thinking, extra_body=extra_body,
@@ -2547,11 +2876,11 @@ class PageIndexClient:
     def get_document(self, doc_id: str) -> dict[str, Any]:
         """
         Get document metadata: {'id', 'name', 'description', 'status',
-        'createdAt', 'pageNum', 'folderId', 'metadata'}. Status is one of
-        "queued", "processing", "completed", "failed" (local documents are
-        always "completed"; local 'folderId' is always None). 'metadata'
-        is your own tags from ``submit_document``, or None. A cloud document
-        also carries 'collectionId': its collection, or None.
+        'createdAt', 'pageNum', 'folderId', 'collectionId', 'metadata'}. Status
+        is one of "queued", "processing", "completed", "failed" (local
+        documents are always "completed"). 'metadata' is your own tags from
+        ``submit_document``, or None. Local also gives 'path', as
+        ``list_documents`` does.
 
         'createdAt' is UTC with no timezone marker, in both modes. To show
         it in the user's timezone::
@@ -2562,22 +2891,33 @@ class PageIndexClient:
         """
         return self._api.get_document(doc_id=doc_id)
 
-    def get_document_id(self, name: str) -> str:
+    def get_document_id(self, name: str, collection_id: Optional[str] = None) -> str:
         """
-        Look up a document's ID by its name or path. A path like
-        ``"Research/Papers/attention.pdf"`` is accepted: the folder
-        part is stripped because document names are unique across
-        the library.
+        Look up a document's ID by its name or path, like
+        ``"Research/Papers/attention.pdf"``. A path is matched whole:
+        with collections, several documents may have one file name.
+        ``collection_id`` looks in that collection alone; without it, in the
+        library and every collection.
 
-        Raises PageIndexAPIError if no document with that name exists.
+        Raises PageIndexAPIError if no document has that name or path, or
+        several do, with their IDs.
         """
-        name = name.rsplit("/", 1)[-1] if "/" in name else name
-        result = self._api.list_documents(limit=1, name=name)
-        docs = result.get("documents", [])
-        if docs:
-            return docs[0]["id"]
-        raise PageIndexAPIError(
-            f"No document named {name!r} found.", status_code=404)
+        from .local_api import _collection_path
+        # As it is, then in the one form submit_document(path=) keeps a path in.
+        for path in name, _collection_path(name, "Failed to look up document"):
+            docs = self._api.list_documents(
+                limit=10_000, name=path.rsplit("/", 1)[-1],
+                collection_id=collection_id).get("documents", [])
+            docs = ([doc for doc in docs if doc.get("path") == path]
+                    or ([] if "/" in path else docs))
+            if docs:
+                break
+        if not docs:
+            raise PageIndexAPIError(f"No document named {name!r} found.", status_code=404)
+        if len(docs) > 1:
+            ids = ", ".join(doc["id"] for doc in docs)
+            raise PageIndexAPIError(f"{name!r} names {len(docs)} documents ({ids}).")
+        return docs[0]["id"]
 
     def delete_document(self, doc_id: str) -> dict[str, Any]:
         """
@@ -2600,6 +2940,7 @@ class PageIndexClient:
         recursive: bool = False,
         collection_id: Optional[str] = None,
         filter: Optional[dict[str, Any]] = None,
+        path: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         List documents with pagination, newest first.
@@ -2607,59 +2948,109 @@ class PageIndexClient:
         Args:
             limit (int): Maximum documents to return (1-10000).
             offset (int): Number of documents to skip.
-            folder_id (str, optional): Cloud-only folder filter.
-            recursive (bool): Include documents in ``folder_id``'s
-                descendant folders, flattened into one list. Cloud-only;
-                local libraries have no folders.
-            collection_id (str, optional): Cloud-only: list one collection's
-                documents. Passing ``folder_id`` or ``recursive`` too raises
-                PageIndexAPIError (HTTP 400).
-            filter (dict, optional): Cloud-only: list only the documents
+            folder_id (str, optional): List only the documents in this
+                folder; "root" is the library root.
+            recursive (bool): Include the documents in the sub-folders of
+                ``path`` or ``folder_id``, flattened into one list.
+            collection_id (str, optional): List one collection's
+                documents: all of them, or with ``path`` a folder's. Passing
+                ``folder_id`` too raises PageIndexAPIError (HTTP 400).
+            filter (dict, optional): List only the documents
                 whose metadata meets it, e.g. ``{"year": {"$gte": 2023}}``.
                 A key alone is equality; the operators are $eq, $ne, $in,
                 $gt, $gte, $lt, $lte, and $and / $or over a list of filters.
+                In local mode a key may have several at once, and a list
+                meets a condition when one of its items does.
+            path (str, optional): List only the documents in this folder,
+                ``"2024/Q3"``, and with ``recursive`` those below it: a folder
+                of the library or, with ``collection_id``, of the collection,
+                where it may be one document's path too. ``"/"`` is the top. Whole parts are compared, as written:
+                ``"2024"`` takes none of ``"2024-old"``.
+
+        With neither ``path``, ``folder_id`` nor ``collection_id``, every
+        document is listed, those in collections too.
 
         Returns:
             dict: {'documents': [...], 'total', 'limit', 'offset'}.
 
         Each document carries ``path``, its folder chain plus its file
         name, ``"Parent/Child/Q3.pdf"`` — what a flat listing otherwise
-        loses. Just the file name at the library root; None in a
-        collection, for a folder reached only through a share of
-        something below it, and for every local document.
+        loses. Just the file name at the library root; in a collection,
+        the path the document has there, its file name unless
+        ``submit_document(path=)`` said another. None for a folder reached
+        only through a share of something below it.
         """
-        if filter is not None:
-            return self._require_cloud(
-                "list_documents(filter=) is cloud-only — metadata filters "
-                "are not supported in local mode. Create the client with an "
-                "api_key to use them."
-            ).list_documents(limit=limit, offset=offset, folder_id=folder_id,
-                             recursive=recursive, collection_id=collection_id,
-                             metadata_filter=filter)
+        if path is not None and collection_id is None:
+            folder_id, path = self._folder_at(path, folder_id) or "root", None
         return self._api.list_documents(limit=limit, offset=offset,
                                         folder_id=folder_id, recursive=recursive,
-                                        collection_id=collection_id)
+                                        collection_id=collection_id,
+                                        metadata_filter=filter,
+                                        **({} if path is None else {"path": path}))
 
     def update_document(self, doc_id: str, *,
-                        metadata: dict[str, Any]) -> dict[str, Any]:
+                        metadata: Optional[dict[str, Any]] = None,
+                        folder_id: Optional[str] = None,
+                        path: Optional[str] = None,
+                        collection_id: Optional[str] = None) -> dict[str, Any]:
         """
-        Set metadata keys on a document: a key set to None is removed, and
-        the keys not named stay. The metadata rules of ``submit_document()``
-        apply: a breach raises PageIndexAPIError (HTTP 400). Cloud-only:
-        local mode raises PageIndexAPIError.
+        Change a document's metadata, move it, or both at once.
 
             client.update_document(doc_id, metadata={"year": 2025, "draft": None})
+            client.update_document(doc_id, path="2024/Q3/")    # to a folder of the library
+            client.update_document(doc_id, collection_id=papers, path="2024/Q3/")
+            client.update_document(doc_id, collection_id=papers, path="2024/Q3/new-name.pdf")
 
-        The client reads the document's metadata, then writes the whole of
-        it back, so of two writers at once the later one wins.
+        ``metadata`` sets keys: a key set to None is removed, and the keys
+        not named stay. The metadata rules of ``submit_document()`` apply,
+        those of the place the document is moved to: a breach raises
+        PageIndexAPIError (HTTP 400), and nothing is changed. Local: in a
+        collection, the document's own value counts for a key's type too;
+        when no other document has the key, remove it first to set another
+        type.
+
+        ``path`` and ``collection_id`` name the whole place, as in
+        ``submit_document()``: ``path`` alone is a folder of the library, so
+        it takes a document out of its collection. A document keeps its ID,
+        its outline and its name; a name that is taken where it goes is
+        numbered.
+
+        On the cloud a document's metadata is read, then written back as a
+        whole, so of two writers at once the later one wins.
+
+        Args:
+            doc_id (str): Document ID.
+            metadata (dict, optional): The keys to set. The cloud needs it
+                when the document is not moved.
+            folder_id (str, optional): The ID of the library's folder to move
+                the document to, as ``path`` does by its path; "root" is the
+                library itself.
+            path (str, optional): Where to move the document. In the library,
+                a folder there is, ``"2024/Q3/"``, or ``"/"``, the library
+                itself. With ``collection_id``, a folder of the collection, or
+                the document's path there, ``"2024/Q3/new-name.pdf"``, whose
+                last part becomes its name; one that is taken raises
+                PageIndexAPIError (HTTP 409).
+            collection_id (str, optional): The ID of the collection to move
+                the document to. Without ``path`` it goes to the top, or
+                stays where it is when it is in that collection already.
 
         Returns:
-            dict: {'doc_id', 'metadata'}: the metadata as it now stands.
+            dict: {'doc_id', 'metadata'}: the metadata as it now stands;
+            in local mode, or when the document is moved, also 'folderId',
+            'collectionId' and 'path'.
         """
-        api = self._require_cloud(
-            "update_document is cloud-only — local mode cannot change a "
-            "document's metadata. Create the client with an api_key to use "
-            "it.")
+        if path is not None and collection_id is None:
+            folder_id, path = self._folder_for_file(
+                path, folder_id, "Failed to update document") or "root", None
+        api = self._api
+        if not getattr(self, "api_key", None) or not (
+                folder_id is collection_id is path is None):
+            return api.update_document(doc_id, metadata, folder_id, collection_id, path)
+        if metadata is None:
+            raise PageIndexAPIError(
+                "update_document: pass the metadata to set, or where to move the "
+                "document.")
         current = api.get_document(doc_id).get("metadata") or {}
         return api.set_document_metadata(doc_id, {
             key: value for key, value in {**current, **metadata}.items()
@@ -2680,8 +3071,7 @@ class PageIndexClient:
         signature and docstring synthesized from the server's schemas, calls
         executed from your process over MCP. Raises PageIndexAPIError if the
         server cannot be reached. Local: the built-in tools over the local
-        store (``browse_documents``, ``get_document``,
-        ``get_document_structure``, ``get_page_content``).
+        store, of the same names: they browse, search and read it.
 
         Each function takes JSON-serializable arguments, returns a JSON
         string (binary results such as ``get_document_image`` as a size
@@ -2772,7 +3162,8 @@ class PageIndexClient:
             agent = Agent(**client.openai_agent_config())
 
         Sugar over the explicit form — ``agent_instructions`` as the
-        instructions and ``as_openai_tools`` as the tools; clients with a
+        instructions and ``as_openai_tools`` as the tools (local mode:
+        without page pictures for a model that takes none); clients with a
         configured ``chat_model`` — local mode, or cloud with
         ``chat_model=`` — also carry it (a plain cloud client omits
         ``model`` so the framework default applies). To target a folder,
@@ -2806,9 +3197,9 @@ class PageIndexClient:
         config: dict[str, Any] = {
             "name": name,
             "instructions": _base_instructions(self, include_management),
-            "tools": self.as_openai_tools(include_management),
         }
         model = model or (self.chat_model if self._local_chat else None)
+        pictures = True
         if model:
             config["model"] = _agents_sdk_model_name(model)
             if config["model"].startswith("litellm/"):
@@ -2826,6 +3217,11 @@ class PageIndexClient:
                     from agents import ModelSettings
                     config["model_settings"] = ModelSettings(
                         extra_args=extra_args)
+            from .local_chat import _takes_pictures
+            pictures = _takes_pictures(model)
+        from .integrations.openai_agents import build_openai_tools
+        config["tools"] = build_openai_tools(
+            self, include_management, pictures=pictures)
         if model_settings is not None:
             marks = config.get("model_settings")
             config["model_settings"] = (marks.resolve(model_settings)
@@ -2999,6 +3395,7 @@ class PageIndexClient:
                 mcp_servers={"pageindex": client.as_claude_mcp()},
                 # Pre-approval only — the server itself is already gated.
                 allowed_tools=["mcp__pageindex"],
+                max_buffer_size=16 * 2**20,  # room for page pictures
             )
         """
         from .integrations.claude_agent_sdk import build_claude_mcp
@@ -3021,10 +3418,11 @@ class PageIndexClient:
         (``agent_instructions``) and the server entry (``as_claude_mcp``,
         itself the tool gate) with its ``allowed_tools`` pre-approval,
         one ``include_management`` and ``server_name`` applied
-        everywhere; a chosen model adds ``model`` (and its route's
-        ``env`` switch) — those keys are then taken, so pop them from
-        the result before passing your own ``model=`` or ``env=``
-        alongside the unpack. To target a folder, a collection or
+        everywhere, and ``max_buffer_size``, room for page pictures;
+        a chosen model adds ``model`` (and its route's ``env``
+        switch) — those keys are then taken, so pop them from
+        the result before passing your own ``model=``, ``env=`` or
+        ``max_buffer_size=`` alongside the unpack. To target a folder, a collection or
         documents, prepend ``folder_context(folder_id)`` /
         ``collection_context(collection_id)`` /
         ``document_context(doc_id)`` to your prompt; to customize (your own system prompt, extra
@@ -3053,7 +3451,7 @@ class PageIndexClient:
         """
         from .agent_tools import _base_instructions
         from .integrations.claude_agent_sdk import (
-            CLAUDE_CODE_PREFIX, SUBSCRIPTION_ENV, is_claude_code)
+            CLAUDE_CODE_PREFIX, MAX_BUFFER_SIZE, SUBSCRIPTION_ENV, is_claude_code)
         # The stock default is not a choice: leave the SDK's own model.
         if not model and not self._chat_model_stock:
             model = self.chat_model
@@ -3072,6 +3470,7 @@ class PageIndexClient:
             # Pre-approval only — the server itself is already gated (the
             # read-only endpoint on cloud, the registered set locally).
             "allowed_tools": [f"mcp__{server_name}"],
+            "max_buffer_size": MAX_BUFFER_SIZE,
             **({"model": model} if model else {}),
             # Claude Code picks its transport from env switches; a route
             # prefix rides along as that one switch (the SDK merges env
@@ -3178,9 +3577,9 @@ class PageIndexClient:
                 documents by name or by library path
                 (``Research/2024/Q3.pdf``), and the ids come from here;
                 without it your own library is listed. With it, a cited
-                path matches by its file name. Two documents sharing a
-                cited name raise PageIndexAPIError naming both ids: pass
-                ``doc_id`` to pick.
+                path that none of them is at matches by its file name. Two
+                documents sharing a cited name raise PageIndexAPIError
+                naming both ids: pass ``doc_id`` to pick.
 
         Returns:
             list: One dict per distinct citation: ``{'document', 'doc_id',
@@ -3207,28 +3606,32 @@ class PageIndexClient:
         citations = _parse_citations(answer)
         if not citations:
             return []
-        names: dict[str, list[str]] = {}
+        cloud = bool(getattr(self, "api_key", None))
         if doc_id is not None:
             doc_ids = [doc_id] if isinstance(doc_id, str) else doc_id
-            for one_id in dict.fromkeys(doc_ids):
-                name = self.get_document(one_id)["name"]
-                names.setdefault(name, []).append(one_id)
+            docs = [{**self.get_document(one_id), "id": one_id}
+                    for one_id in dict.fromkeys(doc_ids)]
         else:
             from .agent_tools import _all_documents
-            for doc in _all_documents(self):
-                if doc.get("name") and doc.get("id"):
-                    names.setdefault(doc["name"], []).append(doc["id"])
-                if doc.get("path") and doc.get("id"):
-                    names.setdefault(doc["path"], []).append(doc["id"])
+            docs = _all_documents(self)
+        names: dict[str, list[str]] = {}
+        paths: dict[str, list[str]] = {}
+        for doc in docs:
+            for known, key in ((names, "name"), (paths, "path")):
+                if doc.get(key) and doc.get("id"):
+                    known.setdefault(doc[key], []).append(doc["id"])
         resolved: list[dict[str, Any]] = []
         for citation in citations:
             cited = citation["document"]
-            ids = names.get(cited)
+            ids = paths.get(cited, [])
+            # A cloud answer may name a document in a folder by its name alone.
+            if cloud or not ids:
+                ids = ids + names.get(cited, [])
             if not ids and doc_id is not None:
-                # Document metadata carries no path: a cited path matches
+                # Cloud document metadata carries no path: a cited path matches
                 # by its file name within the scoped documents.
-                ids = names.get(cited.rsplit("/", 1)[-1])
-            ids = list(dict.fromkeys(ids or []))
+                ids = names.get(cited.rsplit("/", 1)[-1], [])
+            ids = list(dict.fromkeys(ids))
             if len(ids) > 1:
                 raise PageIndexAPIError(
                     f"{citation['document']!r} names {len(ids)} documents "
@@ -3298,6 +3701,49 @@ class PageIndexClient:
                            **entry} for i, entry in enumerate(entries, 1)],
         }
 
+    def convert_to_pagedb(self, files_dir: Optional[Union[str, os.PathLike]] = None,
+                          ) -> dict[str, Any]:
+        """
+        Local-only: move a library kept in JSON files to PageDB, whose Keyword
+        Search stays fast however large the library grows. Documents keep
+        their IDs, places, metadata, outlines and summaries; no model is
+        called, and nothing is charged. The library is converted whole or,
+        when this raises, left as it was. One that is in PageDB already is
+        left alone, so an app can call this each time it starts.
+
+        The JSON files stay beside the new library and are not read again:
+        ``manifest.json``, ``folders.json``, ``collections.json`` and one
+        folder a document in ``docs``. They are yours to delete, and still have
+        the documents you delete later. Submit nothing while this runs, and stop
+        other programs that use the library first: what is added to the JSON
+        files meanwhile or later is not in it.
+
+        Args:
+            files_dir (str or os.PathLike, optional): The folder on your disk,
+                searched with its sub-folders, that has the original files of
+                documents submitted with 0.8.13 or earlier, which kept no
+                copy; not the library's own folder. Each is found by the name
+                and the pages it was submitted with.
+
+        Returns:
+            dict: {'document_count': N}, the documents converted.
+        """
+        if getattr(self, "api_key", None):
+            raise PageIndexAPIError("convert_to_pagedb() is local-only.")
+        return cast(Any, self._api).convert_to_pagedb(files_dir)
+
+    def library_context(self) -> str:
+        """
+        Local-only: what the library holds, as text for your agent's prompt, so
+        that it need not call a tool to find out: the folders, the collections,
+        and the metadata fields with their values. It changes as documents are
+        added, so place it as ``document_context`` is.
+        """
+        if getattr(self, "api_key", None):
+            raise PageIndexAPIError("library_context() is local-only.")
+        from .agent_tools import library_block
+        return library_block(self)
+
     def folder_context(self, folder_id: str) -> str:
         """
         Folder targeting text for the first user message, placed as
@@ -3305,15 +3751,14 @@ class PageIndexClient:
         order): the folder's name and metadata, and the directive to
         discover its documents there, rendered as the managed chat renders
         its own ``folder_id``. ``chat(folder_id=...)`` places it for you.
-        Cloud-only: local libraries have no folders. ``"root"`` is the
-        library itself: ``""``, nothing to place, as the managed chat
-        places nothing for it. Raises PageIndexAPIError if the folder does
-        not exist.
+        ``"root"`` is the library itself: ``""``, nothing to place, as the
+        managed chat places nothing for it. Raises PageIndexAPIError if the
+        folder does not exist.
         """
         from .agent_tools import folder_targeting_block
         if folder_id is None:
             raise PageIndexAPIError("folder_id must be a string.")
-        return folder_targeting_block(self, folder_id, "folder_context") or ""
+        return folder_targeting_block(self, folder_id) or ""
 
     def collection_context(self, collection_id: str) -> str:
         """
@@ -3323,14 +3768,12 @@ class PageIndexClient:
         tools address it by. ``chat(collection_id=...)`` places it for you
         and holds the tools to that collection; on the framework routes it
         steers the agent, and the tools still reach your other documents.
-        Cloud-only: local libraries have no collections. Raises
-        PageIndexAPIError if the collection does not exist.
+        Raises PageIndexAPIError if the collection does not exist.
         """
         from .agent_tools import collection_targeting_block
         if collection_id is None:
             raise PageIndexAPIError("collection_id must be a non-empty string.")
-        return cast(str, collection_targeting_block(
-            self, collection_id, "collection_context")[0])
+        return cast(str, collection_targeting_block(self, collection_id)[0])
 
     # ---------- FOLDER MANAGEMENT ----------
 
@@ -3342,62 +3785,188 @@ class PageIndexClient:
     ) -> dict[str, Any]:
         """
         Create a folder (workspace). A name another folder in the same place
-        has raises PageIndexAPIError (HTTP 400). Cloud-only: local mode
-        raises PageIndexAPIError.
+        has raises PageIndexAPIError (HTTP 400).
 
         Args:
-            name (str): The folder's name.
+            name (str): The folder's name, or its path, ``"Research/2024"``:
+                a folder of it that is not there yet is created too.
             description (str, optional): What the folder holds.
             parent_folder_id (str, optional): The ID of the folder to create
                 it in. Without it, a top-level folder.
 
         Returns:
             dict: {'folder': {'id', 'name', 'description', 'parent_folder_id',
-            'created_at', 'file_count', 'children_count'}}.
+            'created_at', 'file_count', 'children_count'}}. Local mode keeps
+            no 'created_at': it is None.
         """
-        return self._require_cloud(
-            "create_folder is cloud-only — folders are not supported in local "
-            "mode. Create the client with an api_key to use folders."
-        ).create_folder(
+        if "/" in name or "\\" in name:
+            from .local_api import _collection_path
+            *above, name = _collection_path(name, "Failed to create folder").split("/")
+            there = {(row.get("parent_folder_id"), row["name"]): row["id"]
+                     for row in self._api.list_folders()["folders"]} if above else {}
+            for parent in above:
+                inside = None if parent_folder_id == "root" else parent_folder_id
+                parent_folder_id = (
+                    there.get((inside, parent))
+                    or there.get((inside, normalize_filename(parent)))
+                    or self._api.create_folder(
+                        name=parent, parent_folder_id=inside)["folder"]["id"])
+        return self._api.create_folder(
             name=name, description=description, parent_folder_id=parent_folder_id,
         )
 
-    def list_folders(self, parent_folder_id: Optional[str] = None) -> dict[str, Any]:
+    def list_folders(self, parent_folder_id: Optional[str] = None,
+                     collection_id: Optional[str] = None) -> dict[str, Any]:
         """
-        List folders. Cloud-only: local mode raises PageIndexAPIError.
+        List folders.
 
         Args:
             parent_folder_id (str, optional): A folder's ID, for its
                 subfolders; "root" for the top-level folders alone. Without
                 it, every folder.
+            collection_id (str, optional): List a collection's folders, every
+                one at any depth. Not with ``parent_folder_id`` (HTTP 400).
 
         Returns:
-            dict: {'folders': [...], 'total'}; each folder is {'id', 'name',
-            'description', 'parent_folder_id', 'created_at', 'updated_at',
-            'file_count', 'children_count'}.
+            dict: {'folders': [...], 'total'}; each folder has its 'path' and
+            'document_count', the documents in it and in the folders below it.
+            A folder of the library also has 'id', 'name', 'description',
+            'parent_folder_id', 'created_at', 'updated_at' and
+            'children_count'. Local mode keeps no times: both are None. Its
+            'file_count', without the folders below, is there for code from
+            before 'document_count'.
         """
-        return self._require_cloud(
-            "list_folders is cloud-only — folders are not supported in local "
-            "mode. Create the client with an api_key to use folders."
-        ).list_folders(
-            parent_folder_id=parent_folder_id,
-        )
+        if collection_id is not None:
+            if parent_folder_id is not None:
+                raise PageIndexAPIError(
+                    "Failed to list folders: a collection's folders have no IDs: "
+                    "pass collection_id without parent_folder_id.", status_code=400)
+            return self._api.list_collection_folders(collection_id)
+        listing = self._api.list_folders(parent_folder_id=parent_folder_id)
+        every = (listing if parent_folder_id is None
+                 else self._api.list_folders())["folders"]
+        by_id = {row["id"]: row for row in [*every, *listing["folders"]]}
+        above: dict[str, list[str]] = {}  # each folder's IDs, itself first
+        for folder_id in by_id:
+            chain, current = [], folder_id
+            while current in by_id and current not in chain:
+                chain.append(current)
+                current = by_id[current].get("parent_folder_id")
+            above[folder_id] = chain
+        counts: Counter = Counter()
+        for folder_id, chain in above.items():
+            counts.update(dict.fromkeys(chain, by_id[folder_id].get("file_count") or 0))
+        return {**listing, "folders": [
+            {**row, "path": "/".join(by_id[one]["name"] for one in reversed(above[row["id"]])),
+             "document_count": counts[row["id"]]}
+            for row in listing["folders"]]}
 
-    def delete_folder(self, folder_id: str) -> dict[str, Any]:
+    def update_folder(self, folder_id: Optional[str] = None, path: Optional[str] = None,
+                      *, new_path: Optional[str] = None, description: Optional[str] = None,
+                      collection_id: Optional[str] = None) -> dict[str, Any]:
+        """
+        Rename a folder or move it, with everything in it, or change its
+        description. Its documents keep their IDs, and the folder keeps its
+        own; their paths change, and the old ones are gone.
+
+        Args:
+            folder_id (str, optional): The folder's ID.
+            path (str, optional): Its path instead, ``"2024/Q3"``.
+            new_path (str, optional): The path it gets: ``"2024/Q4"`` renames
+                ``"2024/Q3"``, and ``"Archive/Q3"`` moves it. A folder is never
+                merged with one that is there (HTTP 409) nor moved into itself
+                (HTTP 400). In the library the folder to move it to has to
+                exist (HTTP 404), and in the cloud its documents' metadata has
+                to fit the fields declared there (HTTP 400).
+            description (str, optional): What the folder holds.
+            collection_id (str, optional): With ``path``, a folder of the
+                collection, which has no description.
+
+        Returns:
+            dict: {'folder': {'id', 'name', 'description',
+            'parent_folder_id'}}; of a collection, {'collection_id', 'path',
+            'document_count'}: its new path and the documents in it.
+        """
+        from .local_api import _collection_path
+        prefix = "Failed to update folder"
+        if collection_id is not None:
+            if path is None or new_path is None or (
+                    folder_id is not None or description is not None):
+                raise PageIndexAPIError(
+                    f"{prefix}: a folder of a collection has a path and no more: pass "
+                    "path and new_path with collection_id.", status_code=400)
+            return self._api.move_collection_folder(collection_id, path, new_path)
+        if path is not None:
+            folder_id = self._folder_at(path, folder_id)
+        if folder_id is None:
+            raise PageIndexAPIError(
+                f"{prefix}: pass the path or folder_id of one folder, not of the "
+                "library itself.", status_code=400)
+        name = parent_folder_id = None
+        if new_path is not None:
+            above, _, name = _collection_path(new_path, prefix).rpartition("/")
+            parent_folder_id = self.get_folder_id(above) if above else "root"
+        return self._api.update_folder(folder_id, name, description, parent_folder_id)
+
+    def delete_folder(self, folder_id: Optional[str] = None, path: Optional[str] = None,
+                      collection_id: Optional[str] = None) -> dict[str, Any]:
         """
         Delete a folder, with every document and subfolder in it. A document
         still queued or processing stays, with its folder, while the rest is
         deleted, and PageIndexAPIError (HTTP 409) is raised: call again once
-        it has finished. Cloud-only: local mode raises PageIndexAPIError.
+        it has finished.
+
+        Args:
+            folder_id (str, optional): The folder's ID.
+            path (str, optional): Its path instead, ``"2024/Q3"``. ``"/"``,
+                everything there is, raises PageIndexAPIError (HTTP 400).
+            collection_id (str, optional): With ``path``, delete that folder of
+                the collection.
 
         Returns:
             dict: {'folder_id', 'deleted': True, 'deleted_documents',
-            'deleted_folders', 'surviving_folders'}.
+            'deleted_folders', 'surviving_folders'}; of a collection,
+            {'collection_id', 'path', 'deleted': True, 'deleted_documents'}.
         """
-        return self._require_cloud(
-            "delete_folder is cloud-only — folders are not supported in local "
-            "mode. Create the client with an api_key to use folders."
-        ).delete_folder(folder_id=folder_id)
+        prefix = "Failed to delete folder"
+        if collection_id is not None:
+            from .agent_tools import _all_documents
+            from .local_api import _collection_path
+            place = _collection_path(path or "", prefix)
+            if folder_id is not None or not place:
+                raise PageIndexAPIError(
+                    f"{prefix}: pass the path of a folder of the collection; "
+                    "delete_collection() deletes the whole of it.", status_code=400)
+            documents = [doc for doc in _all_documents(
+                self, collection_id=collection_id, path=place, recursive=True)
+                if doc["path"] != place]
+            if not documents:
+                raise PageIndexAPIError(
+                    f"{prefix}: no folder at path {place!r} in this collection.",
+                    status_code=404)
+            busy = []
+            for doc in documents:
+                try:
+                    self._api.delete_document(doc["id"])
+                except PageIndexAPIError as exc:
+                    if exc.status_code == 409:
+                        busy.append(doc["path"])
+                    elif exc.status_code != 404:  # deleted meanwhile
+                        raise
+            if busy:
+                raise PageIndexAPIError(
+                    f"{prefix}: {len(busy)} of its {len(documents)} documents are still "
+                    f"processing, {busy[0]!r} first: call again once they have "
+                    "finished. The rest are deleted.", status_code=409)
+            return {"collection_id": collection_id, "path": place, "deleted": True,
+                    "deleted_documents": len(documents)}
+        if path is not None:
+            folder_id = self._folder_at(path, folder_id)
+        if folder_id is None:
+            raise PageIndexAPIError(
+                f"{prefix}: pass the path or folder_id of one folder, not of the "
+                "library itself.", status_code=400)
+        return self._api.delete_folder(folder_id=folder_id)
 
     # ---------- COLLECTION MANAGEMENT ----------
 
@@ -3410,44 +3979,44 @@ class PageIndexClient:
         Create a collection: a flat set of documents beside the folders, with
         metadata fields of its own. A document is stored in a folder or in one
         collection (``submit_document(collection_id=...)``). A name another of
-        your collections has raises PageIndexAPIError (HTTP 409). Cloud-only:
-        local mode raises PageIndexAPIError.
+        your collections has raises PageIndexAPIError (HTTP 409).
 
         Returns:
             dict: {'collection': {'id', 'name', 'description'}}.
         """
-        return self._require_cloud(
-            "create_collection is cloud-only — collections are not supported "
-            "in local mode. Create the client with an api_key to use them."
-        ).create_collection(name=name, description=description)
+        return self._api.create_collection(name=name, description=description)
+
+    def update_collection(self, collection_id: str, *, name: Optional[str] = None,
+                          description: Optional[str] = None) -> dict[str, Any]:
+        """
+        Rename a collection, or change its description. Its ID stays, and so
+        do its documents. A name another of your collections has raises
+        PageIndexAPIError (HTTP 409).
+
+        Returns:
+            dict: {'collection': {'id', 'name', 'description'}}.
+        """
+        return self._api.update_collection(collection_id, name, description)
 
     def list_collections(self) -> dict[str, Any]:
         """
-        List collections, newest first. Cloud-only: local mode raises
-        PageIndexAPIError.
+        List collections, newest first.
 
         Returns:
             dict: {'collections': [...], 'total'}; each collection is {'id',
             'name', 'description', 'metadata_schema', 'created_at',
             'document_count'}.
         """
-        return self._require_cloud(
-            "list_collections is cloud-only — collections are not supported "
-            "in local mode. Create the client with an api_key to use them."
-        ).list_collections()
+        return self._api.list_collections()
 
     def get_collection(self, collection_id: str) -> dict[str, Any]:
         """
         Get one collection, as ``list_collections()`` gives it: {'id',
         'name', 'description', 'metadata_schema', 'created_at',
         'document_count'}. Raises PageIndexAPIError if you have no such
-        collection. Cloud-only: local mode raises PageIndexAPIError.
+        collection.
         """
-        collections = self._require_cloud(
-            "get_collection is cloud-only — collections are not supported "
-            "in local mode. Create the client with an api_key to use them."
-        ).list_collections()["collections"]
-        for collection in collections:
+        for collection in self._api.list_collections()["collections"]:
             if collection["id"] == collection_id:
                 return collection
         raise PageIndexAPIError(
@@ -3456,15 +4025,10 @@ class PageIndexClient:
     def get_collection_id(self, name: str) -> str:
         """
         Look up a collection's ID by its name, in any case. Raises
-        PageIndexAPIError if no collection has that name. Cloud-only: local
-        mode raises PageIndexAPIError.
+        PageIndexAPIError if no collection has that name.
         """
-        collections = self._require_cloud(
-            "get_collection_id is cloud-only — collections are not supported "
-            "in local mode. Create the client with an api_key to use them."
-        ).list_collections()["collections"]
         wanted = name.strip().casefold()
-        for collection in collections:
+        for collection in self._api.list_collections()["collections"]:
             if collection["name"].casefold() == wanted:
                 return collection["id"]
         raise PageIndexAPIError(
@@ -3475,15 +4039,12 @@ class PageIndexClient:
         Delete a collection and every document in it. A document still
         queued or processing stays, with the collection, while the rest is
         deleted, and PageIndexAPIError (HTTP 409) is raised: call again once
-        it has finished. Cloud-only: local mode raises PageIndexAPIError.
+        it has finished.
 
         Returns:
             dict: {'collection_id', 'deleted': True, 'deleted_documents'}.
         """
-        return self._require_cloud(
-            "delete_collection is cloud-only — collections are not supported "
-            "in local mode. Create the client with an api_key to use them."
-        ).delete_collection(collection_id=collection_id)
+        return self._api.delete_collection(collection_id=collection_id)
 
     # ---------- METADATA SCHEMAS ----------
 
@@ -3495,24 +4056,26 @@ class PageIndexClient:
         collection_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """
-        Declare the metadata fields of a collection (``collection_id=``), of a
-        top-level folder (workspace), or of the account with
-        ``folder_id="root"``. A collection's documents follow only the
-        collection's fields; declaring them replaces the ones it learned from
-        its documents' metadata. Subfolders share their
-        top-level folder's fields. Chat's metadata search filters, sorts and
-        counts documents by these fields. ``metadata`` on a document under
-        the folder or in the collection may use only these fields, with their
-        types (HTTP 400 otherwise); a document may leave any of them out.
+        Declare the metadata fields of a collection (``collection_id=``), or,
+        with ``folder_id="root"``, of every document that is in none. A
+        collection's documents follow only the collection's fields; declaring
+        them replaces the ones it learned from its documents' metadata. Chat's
+        metadata search filters, sorts and counts documents by these fields.
+        ``metadata`` on a document may use only the fields of its place, with
+        their types (HTTP 400 otherwise); a document may leave any of them
+        out. In the cloud, a top-level folder (workspace) can have fields of
+        its own too, which its documents and its subfolders' follow in place
+        of the account's; in local mode, one raises PageIndexAPIError (HTTP
+        400).
         Declaring also removes, from the documents these fields apply to, the
         metadata keys they don't declare or declare with another type;
         matching keys stay. Set once: a second call on the same folder or
         collection raises PageIndexAPIError (HTTP 409); to change the fields,
         call ``delete_metadata_schema()``, then declare them again.
-        Cloud-only: local mode raises PageIndexAPIError.
 
         Args:
-            folder_id (str, optional): Top-level folder ID, or "root".
+            folder_id (str, optional): "root", or in the cloud a top-level
+                folder's ID.
             fields (dict): Field name to spec, e.g.
                 ``{"year": {"type": "number", "description": "Fiscal year"}}``;
                 type is "string", "number" or "boolean".
@@ -3523,10 +4086,7 @@ class PageIndexClient:
             dict: {'folder_id', 'schema'}; for a collection,
             {'collection_id', 'schema'}. 'schema' is {'fields': ...}.
         """
-        return self._require_cloud(
-            "create_metadata_schema is cloud-only — local mode has no "
-            "metadata schemas. Create the client with an api_key to use them."
-        ).create_metadata_schema(
+        return self._api.create_metadata_schema(
             folder_id=folder_id, fields=fields, collection_id=collection_id,
         )
 
@@ -3540,15 +4100,15 @@ class PageIndexClient:
         Get the metadata fields that apply to a folder's documents: from its
         top-level folder's schema, else the account's (``"root"``) schema.
         ``schema`` is None when neither has one; ``inherited`` is True when
-        the fields come from a parent folder or the account. With
+        the fields come from a parent folder or the account, as a local
+        folder's always do. With
         ``collection_id=``: the collection's own fields, declared or learned
         (``schema['learned']`` is True), None when it has neither, counted
         from its documents that have not failed: ``documents`` is how many
         there are, and each field gives how many carry it (``documents``), a
         number's ``min`` and ``max``, and a string's 20 commonest ``values``
         as ``{'value', 'documents'}``; counts adding up to less than the
-        field's ``documents`` mean more values exist. Cloud-only: local mode
-        raises PageIndexAPIError.
+        field's ``documents`` mean more values exist.
 
         Args:
             folder_id (str, optional): Any folder ID, or "root" for the
@@ -3560,10 +4120,8 @@ class PageIndexClient:
             dict: {'folder_id', 'workspace_id', 'inherited', 'schema'}; for a
             collection, {'collection_id', 'documents', 'schema'}.
         """
-        return self._require_cloud(
-            "get_metadata_schema is cloud-only — local mode has no "
-            "metadata schemas. Create the client with an api_key to use them."
-        ).get_metadata_schema(folder_id=folder_id, collection_id=collection_id)
+        return self._api.get_metadata_schema(folder_id=folder_id,
+                                             collection_id=collection_id)
 
     def delete_metadata_schema(
         self,
@@ -3573,19 +4131,22 @@ class PageIndexClient:
     ) -> dict[str, Any]:
         """
         Delete the metadata fields declared on a collection
-        (``collection_id=``), on a top-level folder
-        (workspace), or on the account with ``folder_id="root"``, so they can
-        be declared again with ``create_metadata_schema()``. It deletes only
+        (``collection_id=``), on the account or the local library with
+        ``folder_id="root"``, or in the cloud on a top-level folder
+        (workspace), so they can be declared again with
+        ``create_metadata_schema()``. It deletes only
         what this folder itself declares, and ``deleted`` is True even when
         that was nothing. A top-level folder's documents then fall back to the
         account's fields; to allow no metadata at all, declare
         ``create_metadata_schema(folder_id, {})``, which removes the metadata
         they carry. Documents keep their metadata until fields are declared
-        again; a collection learns its fields again from that metadata.
-        Cloud-only: local mode raises PageIndexAPIError.
+        again; a collection learns its fields again from that metadata. Where
+        no fields are left, a local library's documents take any metadata, and
+        the cloud's take none.
 
         Args:
-            folder_id (str, optional): Top-level folder ID, or "root".
+            folder_id (str, optional): "root", or in the cloud a top-level
+                folder's ID.
             collection_id (str, optional): Collection ID, in place of
                 ``folder_id``.
 
@@ -3593,45 +4154,33 @@ class PageIndexClient:
             dict: {'folder_id', 'deleted': True}; for a collection,
             {'collection_id', 'deleted': True}.
         """
-        return self._require_cloud(
-            "delete_metadata_schema is cloud-only — local mode has no "
-            "metadata schemas. Create the client with an api_key to use them."
-        ).delete_metadata_schema(folder_id=folder_id,
-                                 collection_id=collection_id)
+        return self._api.delete_metadata_schema(folder_id=folder_id,
+                                                collection_id=collection_id)
 
     # ---------- PATH HELPERS ----------
 
     def _folder_paths(self) -> dict[str, str]:
-        folders = {f["id"]: f for f in self.list_folders()["folders"]}
-        paths = {}
-        for folder_id in folders:
-            names, current = [], folder_id
-            while current in folders and len(names) < len(folders):
-                names.append(folders[current]["name"])
-                current = folders[current].get("parent_folder_id")
-            paths[folder_id] = "/".join(reversed(names))
-        return paths
+        return {row["id"]: row["path"] for row in self.list_folders()["folders"]}
 
     def get_document_path(self, doc_id: str) -> str:
         """
         A document's path: its folder's path and its name, e.g.
         ``"Research/Papers/attention.pdf"``. Just the name when the
-        document sits outside the API's folders, as at the library root
-        and for every local document.
+        document sits outside the API's folders, as at the library root. Of
+        a local document in a collection, its path there.
         """
         doc = self.get_document(doc_id)
+        if doc.get("path"):  # a local document's
+            return doc["path"]
         folder = doc.get("folderId") and self._folder_paths().get(doc["folderId"])
         return f"{folder}/{doc['name']}" if folder else doc["name"]
 
     def get_folder_path(self, folder_id: str) -> str:
         """
-        A cloud folder's path: its ancestors' names and its own, root
-        first, e.g. ``"Research/Papers"``. Cloud-only. Raises
-        PageIndexAPIError if the folder does not exist.
+        A folder's path: its ancestors' names and its own, root first,
+        e.g. ``"Research/Papers"``. Raises PageIndexAPIError if the folder
+        does not exist.
         """
-        self._require_cloud(
-            "get_folder_path is cloud-only — folders are not supported in "
-            "local mode. Create the client with an api_key.")
         path = self._folder_paths().get(folder_id)
         if path is None:
             raise PageIndexAPIError(
@@ -3640,18 +4189,18 @@ class PageIndexClient:
 
     def get_folder_id(self, path: str) -> str:
         """
-        The ID of the cloud folder at ``path``, written as
-        ``get_folder_path`` writes it, e.g. ``"Research/Papers"``.
-        Cloud-only. Raises PageIndexAPIError if no folder, or more than
-        one, has that path.
+        The ID of the folder at ``path``, written as ``get_folder_path``
+        writes it, e.g. ``"Research/Papers"``. Raises PageIndexAPIError if
+        no folder, or more than one, has that path.
         """
-        self._require_cloud(
-            "get_folder_id is cloud-only — folders are not supported in "
-            "local mode. Create the client with an api_key.")
         paths = self._folder_paths()
         ids = [fid for fid, p in paths.items() if p == path]
         if not ids and isinstance(path, str):
-            ids = [fid for fid, p in paths.items() if p == path.strip("/")]
+            bare = path.strip("/")
+            # Creating a folder normalizes its name.
+            named = "/".join(map(normalize_filename, bare.split("/")))
+            ids = [fid for fid, p in paths.items() if p == bare] or [
+                fid for fid, p in paths.items() if p == named]
         if not ids:
             raise PageIndexAPIError(
                 f"No folder at path {path!r}.", status_code=404)
@@ -3697,13 +4246,16 @@ class PageIndexCloudClient(PageIndexClient):
 
 
 class PageIndexLocalClient(PageIndexClient):
-    """Local mode — no api_key parameter, no cloud access."""
+    """Local mode — documents stay on this machine. ``api_key`` is for Relevance
+    Search and for outlines made in the cloud."""
 
     _pin = "local"
 
     def __init__(
         self,
         *,
+        api_key: Optional[str] = None,
+        storage: Optional[Union[str, os.PathLike[str]]] = None,
         index: Optional[Union[Mapping[str, Any], str]] = None,
         chat: Optional[Union[Mapping[str, Any], str]] = None,
         index_model: Optional[str] = None,
@@ -3720,8 +4272,10 @@ class PageIndexLocalClient(PageIndexClient):
         index_backend: Optional[dict[str, Any]] = None,
         chat_backend: Optional[dict[str, Any]] = None,
         instructions: Optional[str] = None,
+        search: Optional[str] = None,
+        outline: Optional[Literal["local", "cloud"]] = None,
     ):
-        super().__init__(None, index=index, chat=chat,
+        super().__init__(api_key, storage=storage, index=index, chat=chat,
                          index_model=index_model, chat_model=chat_model,
                          model=model, summary_model=summary_model,
                          summary_max_words=summary_max_words,
@@ -3730,7 +4284,7 @@ class PageIndexLocalClient(PageIndexClient):
                          use_embedded_toc=use_embedded_toc, optimize=optimize,
                          retrieve_model=retrieve_model, storage_path=storage_path,
                          index_backend=index_backend, chat_backend=chat_backend,
-                         instructions=instructions)
+                         instructions=instructions, search=search, outline=outline)
 
 
 def _cloud_client(api_key: Optional[str], client: Optional[PageIndexClient],

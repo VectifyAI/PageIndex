@@ -98,13 +98,8 @@ def delta(text):
 
 # ── refusals: no CLI run needed ──
 
-def test_standard_mode_refuses_claude_code(tmp_path, sample_pdf):
-    client = PageIndexLocalClient(storage_path=str(tmp_path / "s"),
-                                  index_model="claude-code/haiku")
-    with pytest.raises(PageIndexAPIError, match="flash mode only"):
-        client.submit_document(sample_pdf, mode="standard")
-    # the classic entry itself, as run_pageindex.py --mode standard
-    # reaches it: refused before any run is spent
+def test_page_index_main_refuses_claude_code(sample_pdf):
+    """Before any run is spent."""
     from pageindex.page_index_classic import page_index_main
     with pytest.raises(ValueError, match="flash mode only"):
         page_index_main(sample_pdf, SimpleNamespace(
@@ -116,8 +111,11 @@ SDK_FIX = r"claude-agent-sdk 0\.2\.166 or newer — pip install -U 'pageindex\[c
 
 def fake_sdk_version(monkeypatch, installed):
     import importlib.metadata
+    real = importlib.metadata.version
 
     def version(name):
+        if name != "claude-agent-sdk":  # litellm may be importing in the background
+            return real(name)
         if installed is None:
             raise importlib.metadata.PackageNotFoundError(name)
         return installed
@@ -129,7 +127,7 @@ def fake_sdk_version(monkeypatch, installed):
 @pytest.mark.parametrize("workflow", [False, True])
 @pytest.mark.parametrize("installed", ["0.1.53", "0.2.165", None])
 def test_indexing_names_an_old_or_missing_agent_sdk(
-        monkeypatch, tmp_path, sample_pdf, installed, workflow):
+        monkeypatch, without_pagedb, tmp_path, sample_pdf, installed, workflow):
     """Before 0.2.158 the route failed deep inside, on a TypeError about
     verbatim_prompts; below 0.2.166 it is unverified."""
     fake_sdk_version(monkeypatch, installed)

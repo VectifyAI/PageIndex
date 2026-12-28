@@ -22,9 +22,12 @@ Summaries are on by default and need an LLM API key.
 ### Command line
 
 ```bash
-python3 run_pageindex.py --mode flash --pdf_path document.pdf                             # optimized tree + summaries
-python3 run_pageindex.py --mode flash --pdf_path document.pdf --no-summary --optimize off # raw tree only, no LLM
+python3 run_pageindex.py --pdf_path document.pdf            # headings and their pages, no LLM
+python3 run_pageindex.py --pdf_path document.pdf --summary  # optimized tree + summaries
 ```
+
+As in a local library, the headings are all at one level; `--summary` splits
+long sections, which adds a second.
 
 Writes the tree to `results/<name>_structure.json`.
 
@@ -58,7 +61,7 @@ CLI refuse it. `"unreadable"` means no page carries text and `structure` is
 empty.
 
 Every page is in some node: a hierarchy that starts after page 1 is preceded by
-a `Preface` node covering the pages before it, as in standard mode.
+a `Preface` node covering the pages before it.
 
 ## Benchmark
 

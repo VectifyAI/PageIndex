@@ -562,7 +562,7 @@ def llm_completion(model, prompt, chat_history=None, return_finish_reason=False)
     if is_claude_code(model):
         if chat_history or return_finish_reason:
             raise ValueError("claude-code/ models index in flash mode only; "
-                             "standard mode needs an API model.")
+                             "page_index() and page_index_main() need an API model.")
         return run_off_loop(asyncio.run, claude_code_complete(model, prompt))
     messages = list(chat_history) + [{"role": "user", "content": prompt}] if chat_history else [{"role": "user", "content": prompt}]
     backend = _call_kwargs(model, {})

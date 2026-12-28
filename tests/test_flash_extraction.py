@@ -337,6 +337,18 @@ def test_workers_that_cannot_start_fall_back_sequential(monkeypatch):
         mod.build_pages(str(PDF), workers=2, min_pages=1)
 
 
+def test_a_stream_can_be_indexed_again():
+    """One page is always read without workers, which used to leave the stream at its end."""
+    from io import BytesIO
+
+    from conftest import build_pdf
+    from pageindex.flash import page_index_flash
+
+    stream = BytesIO(build_pdf(["Hello"]))
+    first = page_index_flash(stream, summary=False, optimize=False)
+    assert page_index_flash(stream, summary=False, optimize=False) == first
+
+
 def test_unusable_fork_server_falls_back_to_spawned_workers(monkeypatch):
     """A fork server started by a parent process fails in its forked child."""
     import multiprocessing
@@ -840,22 +852,57 @@ def test_flash_cli_summary_model_follows_config_chain(monkeypatch, tmp_path):
     assert captured["optimize_model"] == "yaml-summary"
 
 
+@pytest.mark.parametrize("argv, summary, optimize", [
+    ([], False, False),
+    (["--optimize", "merge"], False, "merge"),
+    (["--summary"], True, "full"),
+    (["--index-model", "m"], True, "full"),
+    (["--summary-max-words", "80"], True, "full"),
+    (["--index-model", "m", "--no-summary"], False, "full")])
+def test_flash_cli_uses_a_model_only_when_asked(monkeypatch, tmp_path, argv, summary, optimize):
+    captured = _run_flash_cli(monkeypatch, tmp_path, argv,
+                              [{"title": "T", "start_index": 1, "end_index": 1}])
+    assert (captured["summary"], captured["optimize"]) == (summary, optimize)
+
+
+def test_flash_cli_outline_has_no_levels(monkeypatch, tmp_path):
+    """As the local client's: bookmarks that nest give one level."""
+    import io
+    import json
+    import runpy
+    import sys
+
+    from PyPDF2 import PdfReader, PdfWriter
+    titles = ["Mission", "Fruit", "Pears", "Prices"]
+    writer = PdfWriter()
+    writer.append_pages_from_reader(PdfReader(io.BytesIO(
+        _layout_pdf([(title, _body(title)) for title in titles]))))
+    chapter = writer.add_outline_item("Fruit", 1)
+    writer.add_outline_item("Pears", 2, parent=chapter)
+    writer.add_outline_item("Prices", 3)
+    writer.write(str(tmp_path / "t.pdf"))
+    monkeypatch.setattr(sys, "argv", ["run_pageindex.py", "--pdf_path", str(tmp_path / "t.pdf")])
+    monkeypatch.chdir(tmp_path)
+    runpy.run_path(str(SCRIPT), run_name="__main__")
+    result = json.loads((tmp_path / "results" / "t_structure.json").read_text())
+    assert [node["title"] for node in result["structure"]][-3:] == titles[1:]
+
+
 def test_flash_cli_rejects_empty_structure(monkeypatch, tmp_path):
     """A PDF flash cannot structure must error like the SDK does, not write
     "structure": [] and exit 0 with a success message."""
-    with pytest.raises(ValueError, match="try --mode standard"):
+    with pytest.raises(ValueError, match='outline="cloud"'):
         _run_flash_cli(monkeypatch, tmp_path, [], [])
     assert not (tmp_path / "results").exists()
 
 
 def test_flash_cli_rejects_oversized_flat_tree(monkeypatch, tmp_path):
-    """The CLI applies the same refusal policy as the local client, worded
-    for its own flag."""
+    """The CLI applies the same refusal policy as the local client."""
     from pageindex.flash.api import FLAT_TREE_MAX_NODES
 
     nodes = [{"title": f"Page {n}", "start_index": n, "end_index": n, "nodes": []}
              for n in range(1, FLAT_TREE_MAX_NODES + 2)]
-    with pytest.raises(ValueError, match="no layout structure.*--mode standard"):
+    with pytest.raises(ValueError, match='no layout structure.*outline="cloud"'):
         _run_flash_cli(monkeypatch, tmp_path, [], nodes, toc_source="pages")
     assert not (tmp_path / "results").exists()
 
@@ -1401,9 +1448,7 @@ def test_flash_rejection_reason():
     oversized = {"structure": [node] * (FLAT_TREE_MAX_NODES + 1),
                  "toc_source": "pages"}
     flat = flash_rejection_reason(oversized)
-    assert "no layout structure" in flat and "mode='standard'" in flat
-    assert "--mode standard" in flash_rejection_reason(
-        oversized, standard_hint="--mode standard")
+    assert "no layout structure" in flat and 'outline="cloud"' in flat
     assert "could not extract" in flash_rejection_reason({"structure": []})
 
 
@@ -1554,10 +1599,11 @@ def test_flash_cli_summary_reasoning_effort_reaches_the_indexer(monkeypatch, tmp
     assert captured["summary_reasoning_effort"] == "low"
 
 
-def test_flash_cli_summary_flags_refuse_standard_mode(monkeypatch, tmp_path):
-    for flag in ("--summary-concurrency", "--summary-max-words", "--summary-reasoning-effort"):
-        with pytest.raises(ValueError, match=f"{flag} requires Flash mode"):
-            _run_flash_cli(monkeypatch, tmp_path, ["--mode", "standard", flag, "8"], [])
+def test_cli_has_no_mode_but_flash(monkeypatch, tmp_path):
+    tree = [{"title": "A", "start_index": 1, "end_index": 1}]
+    _run_flash_cli(monkeypatch, tmp_path, ["--mode", "flash"], tree)
+    with pytest.raises(SystemExit):
+        _run_flash_cli(monkeypatch, tmp_path, ["--mode", "standard"], tree)
 
 
 def _fields(value):
