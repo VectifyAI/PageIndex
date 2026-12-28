@@ -1118,7 +1118,7 @@ class PageIndexClient:
             path (str, optional): Where the document goes. In the library, a
                 folder there is, ``"2024/Q3/"``: without the last ``/``, or
                 with a name after it, PageIndexAPIError (HTTP 400). With
-                ``collection_id`` (local-only for now), the document's path in
+                ``collection_id``, the document's path in
                 the collection, ``"2024/Q3/report.pdf"``, or a folder of it,
                 ``"2024/Q3/"``; a collection has the folders its documents'
                 paths name, so none is created first. In a folder the document
@@ -1137,7 +1137,8 @@ class PageIndexClient:
         Returns:
             dict: {'doc_id': ..., 'name': ...}. 'name' is the stored document
                 name: a taken name gains a numeric suffix (name_1..name_99)
-                and a UserWarning is emitted; with ``path``, its last part.
+                and a UserWarning is emitted. A name in ``path`` is the
+                document's, and there is no warning.
                 Older cloud servers omit 'name'.
                 Cloud also returns 'status': "queued". With ``wait=True``,
                 the document as ``wait_document()`` gives it, with 'doc_id'
@@ -1150,12 +1151,6 @@ class PageIndexClient:
             os.fspath(file_path), wait, timeout, mode=mode, beta_headers=beta_headers,
             folder_id=folder_id, metadata=metadata, collection_id=collection_id,
             outline_structure=outline_structure, tier=tier, **placed)
-
-    def _local_only(self, call: str) -> None:
-        if getattr(self, "api_key", None):
-            raise PageIndexAPIError(
-                f"{call} is local-only for now: PageIndex Cloud does not keep "
-                "paths in a collection yet.")
 
     def _folder_at(self, path: str, folder_id: Optional[str]) -> Optional[str]:
         """The ID of the library's folder at path, None for the library itself."""
@@ -1183,10 +1178,8 @@ class PageIndexClient:
         if path is not None and options.get("collection_id") is None:
             options["folder_id"] = self._folder_for_file(
                 options.pop("path"), options.get("folder_id"), "Failed to submit document")
-        elif path is not None:
-            self._local_only("submit_document(collection_id=, path=)")
         result = self._api.submit_document(file_path=file_path, **options)
-        # With the name in the path, it is the path's, as asked.
+        # With the name in the path, the document is at the path asked.
         if str(options.get("path") or "/").rstrip().endswith(("/", "\\")):
             _warn_stored_as(file_path, result.get("name"), stacklevel + 1)
         if not wait:
@@ -2806,21 +2799,24 @@ class PageIndexClient:
     def get_document_id(self, name: str, collection_id: Optional[str] = None) -> str:
         """
         Look up a document's ID by its name or path, like
-        ``"Research/Papers/attention.pdf"``. The folder part of a
-        library path is not checked, because document names are unique
-        across the library. In a collection several documents may have
-        one file name: its paths are matched whole. ``collection_id`` looks
-        in that collection alone; without it, in the library and every
-        collection.
+        ``"Research/Papers/attention.pdf"``. A path is matched whole:
+        with collections, several documents may have one file name.
+        ``collection_id`` looks in that collection alone; without it, in the
+        library and every collection.
 
         Raises PageIndexAPIError if no document has that name or path, or
         several do, with their IDs.
         """
-        docs = self._api.list_documents(
-            limit=1 if getattr(self, "api_key", None) and not collection_id else 10_000,
-            name=name.rsplit("/", 1)[-1], collection_id=collection_id).get("documents", [])
-        docs = ([doc for doc in docs if doc.get("path") == name]
-                or [doc for doc in docs if "/" not in name or not doc.get("collectionId")])
+        from .local_api import _collection_path
+        # As it is, then in the one form submit_document(path=) keeps a path in.
+        for path in name, _collection_path(name, "Failed to look up document"):
+            docs = self._api.list_documents(
+                limit=10_000, name=path.rsplit("/", 1)[-1],
+                collection_id=collection_id).get("documents", [])
+            docs = ([doc for doc in docs if doc.get("path") == path]
+                    or ([] if "/" in path else docs))
+            if docs:
+                break
         if not docs:
             raise PageIndexAPIError(f"No document named {name!r} found.", status_code=404)
         if len(docs) > 1:
@@ -2872,9 +2868,8 @@ class PageIndexClient:
                 meets a condition when one of its items does.
             path (str, optional): List only the documents in this folder,
                 ``"2024/Q3"``, and with ``recursive`` those below it: a folder
-                of the library or, with ``collection_id`` (local-only for
-                now), of the collection, where it may be one document's path
-                too. ``"/"`` is the top. Whole parts are compared, as written:
+                of the library or, with ``collection_id``, of the collection,
+                where it may be one document's path too. ``"/"`` is the top. Whole parts are compared, as written:
                 ``"2024"`` takes none of ``"2024-old"``.
 
         With neither ``path``, ``folder_id`` nor ``collection_id``, every
@@ -2886,14 +2881,12 @@ class PageIndexClient:
         Each document carries ``path``, its folder chain plus its file
         name, ``"Parent/Child/Q3.pdf"`` — what a flat listing otherwise
         loses. Just the file name at the library root; in a collection,
-        local mode gives the path the document has there, its file name
-        unless ``submit_document(path=)`` said another, and the cloud None,
-        as for a folder reached only through a share of something below it.
+        the path the document has there, its file name unless
+        ``submit_document(path=)`` said another. None for a folder reached
+        only through a share of something below it.
         """
         if path is not None and collection_id is None:
             folder_id, path = self._folder_at(path, folder_id) or "root", None
-        elif path is not None:
-            self._local_only("list_documents(collection_id=, path=)")
         return self._api.list_documents(limit=limit, offset=offset,
                                         folder_id=folder_id, recursive=recursive,
                                         collection_id=collection_id,
@@ -2927,17 +2920,16 @@ class PageIndexClient:
         its outline and its name; a name that is taken where it goes is
         numbered.
 
-        On the cloud the client reads the document's metadata, then writes
-        the whole of it back, so of two writers at once the later one wins.
+        On the cloud a document's metadata is read, then written back as a
+        whole, so of two writers at once the later one wins.
 
         Args:
             doc_id (str): Document ID.
-            metadata (dict, optional): The keys to set. The cloud needs it.
+            metadata (dict, optional): The keys to set. The cloud needs it
+                when the document is not moved.
             folder_id (str, optional): The ID of the library's folder to move
                 the document to, as ``path`` does by its path; "root" is the
-                library itself. Local-only for now, as ``path`` and
-                ``collection_id`` are: on the cloud each raises
-                PageIndexAPIError.
+                library itself.
             path (str, optional): Where to move the document. In the library,
                 a folder there is, ``"2024/Q3/"``, or ``"/"``, the library
                 itself. With ``collection_id``, a folder of the collection, or
@@ -2950,20 +2942,20 @@ class PageIndexClient:
 
         Returns:
             dict: {'doc_id', 'metadata'}: the metadata as it now stands;
-            in local mode also 'folderId', 'collectionId' and 'path'.
+            in local mode, or when the document is moved, also 'folderId',
+            'collectionId' and 'path'.
         """
-        if not getattr(self, "api_key", None):
-            if path is not None and collection_id is None:
-                folder_id, path = self._folder_for_file(
-                    path, folder_id, "Failed to update document") or "root", None
-            return self._api.update_document(
-                doc_id, metadata, folder_id, collection_id, path)
-        if (folder_id, path, collection_id) != (None, None, None) or metadata is None:
-            raise PageIndexAPIError(
-                "update_document changes a cloud document's metadata: pass "
-                "metadata=, and no folder_id, path or collection_id, which are "
-                "local-only.")
+        if path is not None and collection_id is None:
+            folder_id, path = self._folder_for_file(
+                path, folder_id, "Failed to update document") or "root", None
         api = self._api
+        if not getattr(self, "api_key", None) or not (
+                folder_id is collection_id is path is None):
+            return api.update_document(doc_id, metadata, folder_id, collection_id, path)
+        if metadata is None:
+            raise PageIndexAPIError(
+                "update_document: pass the metadata to set, or where to move the "
+                "document.")
         current = api.get_document(doc_id).get("metadata") or {}
         return api.set_document_metadata(doc_id, {
             key: value for key, value in {**current, **metadata}.items()
@@ -3708,8 +3700,7 @@ class PageIndexClient:
                 subfolders; "root" for the top-level folders alone. Without
                 it, every folder.
             collection_id (str, optional): List a collection's folders, every
-                one at any depth. Local-only for now. Not with
-                ``parent_folder_id`` (HTTP 400).
+                one at any depth. Not with ``parent_folder_id`` (HTTP 400).
 
         Returns:
             dict: {'folders': [...], 'total'}; each folder has its 'path' and
@@ -3725,8 +3716,7 @@ class PageIndexClient:
                 raise PageIndexAPIError(
                     "Failed to list folders: a collection's folders have no IDs: "
                     "pass collection_id without parent_folder_id.", status_code=400)
-            self._local_only("list_folders(collection_id=)")
-            return cast(Any, self._api).list_collection_folders(collection_id)
+            return self._api.list_collection_folders(collection_id)
         listing = self._api.list_folders(parent_folder_id=parent_folder_id)
         every = (listing if parent_folder_id is None
                  else self._api.list_folders())["folders"]
@@ -3759,7 +3749,7 @@ class PageIndexClient:
             path (str, optional): Its path instead, ``"2024/Q3"``. ``"/"``,
                 everything there is, raises PageIndexAPIError (HTTP 400).
             collection_id (str, optional): With ``path``, delete that folder of
-                the collection. Local-only for now.
+                the collection.
 
         Returns:
             dict: {'folder_id', 'deleted': True, 'deleted_documents',
@@ -3770,7 +3760,6 @@ class PageIndexClient:
         if collection_id is not None:
             from .agent_tools import _all_documents
             from .local_api import _collection_path
-            self._local_only("delete_folder(collection_id=)")
             place = _collection_path(path or "", prefix)
             if folder_id is not None or not place:
                 raise PageIndexAPIError(

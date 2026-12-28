@@ -2172,7 +2172,7 @@ class FakeResponse:
 def _patch_requests(monkeypatch, handler):
     """Replace cloud_api's session verbs with per-verb fakes."""
     import requests
-    for verb in ("get", "post", "put", "delete"):
+    for verb in ("get", "post", "put", "patch", "delete"):
         monkeypatch.setattr(requests.Session, verb,
                             lambda self, url, _verb=verb.upper(), **kw: handler(_verb, url, kw))
 
@@ -3144,7 +3144,7 @@ def test_search_across_documents(searching):
                           max_documents=2, top_k=5, include_text=True)
 
     assert calls[0]["json"] == {"questions": ["q1", "q2"], "collection_id": "c-1",
-                                "recursive": False, "metadata_filter": {"year": 2025}}
+                                "metadata_filter": {"year": 2025}}
     # each question opens its two most relevant; one both chose is searched once
     opened = {call["path"]: call["json"] for call in calls[1:]}
     assert opened == {
@@ -3166,7 +3166,7 @@ def test_search_across_documents(searching):
     del calls[:]
     found = client.search(["q1", "q2"], doc_id=["a", "b"], document_top_k=1)
     assert calls[0]["json"] == {"questions": ["q1", "q2"], "document_ids": ["a", "b"],
-                                "recursive": False, "top_k": 1}
+                                "top_k": 1}
     # exactly one a question: q1's is the one that cannot be searched
     assert [len(item["documents"]) for item in found["results"]] == [0, 1]
 
@@ -3265,14 +3265,72 @@ def test_search_documents_wiring(searching):
     ) == {"id": "srch_1", "results": []}
     assert (calls[-1]["method"], calls[-1]["path"]) == ("POST", "/docs/search/")
     assert calls[-1]["json"] == {"questions": ["q"], "collection_id": "c-1",
-                                 "recursive": False, "metadata_filter": {"year": 2025},
-                                 "top_k": 5}
+                                 "metadata_filter": {"year": 2025}, "top_k": 5}
 
     client.search_documents(["a", "b"], doc_id=["d1"], folder_id="f-1", recursive=True)
     assert calls[-1]["json"] == {"questions": ["a", "b"], "document_ids": ["d1"],
                                  "folder_id": "f-1", "recursive": True}
     client.search_documents("q", doc_id="d1")
     assert calls[-1]["json"]["document_ids"] == ["d1"]
+
+
+def test_a_search_in_a_folder_takes_in_those_below_it(searching, sample_pdf):
+    """By its path, unless told not to: a folder of the library goes by its ID, which
+    alone keeps to one level, and one of a collection by the path itself."""
+    client, calls, answers = searching
+    answers.to = lambda method, path, kw: (
+        {"folders": [{"id": "f-y", "name": "2024", "parent_folder_id": None}], "total": 1}
+        if path == "/folders/" else {"doc_id": "pi-1", "status": "completed"}
+        if path != "/docs/search/" else _documents_found([], []))
+
+    for scope, sent in (
+            ({"path": "2024/"}, {"folder_id": "f-y", "recursive": True}),
+            ({"path": "2024", "recursive": False}, {"folder_id": "f-y", "recursive": False}),
+            ({"path": "/"}, {"folder_id": "root", "recursive": True}),
+            ({"folder_id": "f-y"}, {"folder_id": "f-y"}),
+            ({"collection_id": "c-1", "path": "2024"}, {"collection_id": "c-1", "path": "2024"}),
+            ({"collection_id": "c-1", "path": "2024", "recursive": False},
+             {"collection_id": "c-1", "path": "2024", "recursive": False})):
+        for ask in (client.search, client.search_documents):
+            ask("q", **scope)
+            assert calls[-1]["json"] == {"questions": ["q"], **sent}
+
+    client.upload(sample_pdf, path="2024/", wait=False)
+    assert calls[-1]["data"] == {"algorithm": "none", "folder_id": "f-y"}
+    client.upload(sample_pdf, collection_id="c-1", path="2024/", wait=False)
+    assert calls[-1]["data"] == {"algorithm": "none", "collection_id": "c-1", "path": "2024/"}
+    for call in (lambda: client.upload(sample_pdf, path="2024", wait=False),
+                 lambda: client.search("q", path="2024", folder_id="f-y")):
+        with pytest.raises(PageIndexAPIError) as raised:
+            call()
+        assert raised.value.status_code == 400
+
+
+def test_the_folders_of_a_cloud_collection(cloud, monkeypatch):
+    client, _, _ = cloud
+    documents = [{"id": "d1", "path": "2024/a.pdf"}, {"id": "d2", "path": "2024/Q3/b.pdf"}]
+    deleted = []
+
+    def handler(method, url, kw):
+        if url.endswith("/collection/c-1/folders/"):
+            return FakeResponse({"collection_id": "c-1", "path": "", "document_count": 2,
+                                 "folders": [{"path": "2024", "document_count": 2}]})
+        if method == "GET":
+            assert kw["params"]["path"] == "2024" and kw["params"]["recursive"]
+            return FakeResponse({"documents": documents, "total": 2})
+        deleted.append(url.split("/doc/")[1])
+        busy = url.endswith("/d1/") and len(deleted) == 1
+        return FakeResponse({"detail": "still processing"} if busy else {},
+                            status_code=409 if busy else 200)
+    _patch_requests(monkeypatch, handler)
+
+    assert client.list_folders(collection_id="c-1") == {
+        "folders": [{"path": "2024", "document_count": 2}], "total": 1}
+    # One still processing stays, and the rest go: the call made again deletes it.
+    with pytest.raises(PageIndexAPIError, match="1 of its 2 documents") as raised:
+        client.delete_folder(path="2024/", collection_id="c-1")
+    assert raised.value.status_code == 409 and deleted == ["d1/", "d2/"]
+    assert client.delete_folder(path="2024", collection_id="c-1")["deleted_documents"] == 2
 
 
 def test_the_earlier_parameter_names_still_work_and_warn(searching, sample_pdf):
@@ -3307,8 +3365,7 @@ def test_the_earlier_parameter_names_still_work_and_warn(searching, sample_pdf):
            "search(documents=) is now search(doc_id=)",
            "search(collection=) is now search(collection_id=)",
            "search(folder=) is now search(folder_id=)")
-    scope = {"document_ids": ["d1"], "collection_id": "c-1", "folder_id": "f-1",
-             "recursive": False}
+    scope = {"document_ids": ["d1"], "collection_id": "c-1", "folder_id": "f-1"}
     assert calls[-1]["json"] == {"questions": ["q1", "q2"], **scope}
 
     warned(lambda: client.search_documents("q", document_ids=["d1"],
@@ -3746,6 +3803,58 @@ def test_update_document_changes_only_the_keys_named(served):
     stored(None)
     client.update_document("pi/1", metadata={"year": 2025, "draft": None})
     assert calls[-1]["json"] == {"year": 2025}
+
+
+def test_update_document_moves_a_cloud_document(served):
+    client, calls, answers = served
+    answers.to = lambda method, path, kw: (
+        {"folders": [{"id": "folder-1", "name": "Research", "parent_folder_id": None},
+                     {"id": "folder-2", "name": "2024", "parent_folder_id": "folder-1"}]}
+        if method == "GET" else
+        {"doc_id": "pi/1", "name": "a.pdf", "metadata": {"year": 2024}, "folder_id": None,
+         "collection_id": "col-1", "path": "2024/a.pdf"})
+
+    assert client.update_document(
+        "pi/1", collection_id="col-1", path="2024/", metadata={"draft": None}) == {
+        "doc_id": "pi/1", "metadata": {"year": 2024}, "folderId": None,
+        "collectionId": "col-1", "path": "2024/a.pdf"}
+    assert (calls[-1]["method"], calls[-1]["path"]) == ("PATCH", "/doc/pi%2F1/")
+    assert calls[-1]["json"] == {
+        "collection_id": "col-1", "path": "2024/", "metadata": {"draft": None}}
+
+    # The library's folder at a path goes by its ID.
+    for place, folder in (({"path": "Research/2024/"}, "folder-2"), ({"path": "/"}, "root"),
+                          ({"folder_id": "folder-1"}, "folder-1")):
+        client.update_document("pi/1", **place)
+        assert calls[-1]["json"] == {"folder_id": folder}
+
+    sent = len(calls)
+    for refused in ({"path": "Research/2024/a.pdf"}, {"path": "/", "folder_id": "root"},
+                    {"collection_id": ""}, {}):
+        with pytest.raises(PageIndexAPIError):
+            client.update_document("pi/1", **refused)
+    assert not [call for call in calls[sent:] if call["method"] != "GET"]
+
+
+def test_a_path_in_a_collection_goes_to_the_cloud(searching, sample_pdf):
+    client, calls, answers = searching
+    answers.to = lambda method, path, kw: (
+        {"doc_id": "pi-1", "name": "sample.pdf"} if path == "/doc/"
+        else {"documents": [], "total": 0} if path == "/docs/"
+        else _documents_found([], []))
+
+    client.documents.submit_document(
+        sample_pdf, collection_id="c-1", path="2024/Q3/report.pdf")
+    assert calls[-1]["data"]["path"] == "2024/Q3/report.pdf"
+    client.upload(sample_pdf, collection_id="c-1", path="2024/b.pdf", wait=False)
+    assert calls[-1]["data"]["path"] == "2024/b.pdf"
+
+    client.documents.list_documents(collection_id="c-1", path="2024")
+    assert (calls[-1]["path"], calls[-1]["params"]["path"]) == ("/docs/", "2024")
+    for ask in (client.search_documents, client.search):
+        ask(["q1", "q2"], collection_id="c-1", path="2024/Q3")
+        assert (calls[-1]["path"], calls[-1]["json"]["path"]) == (
+            "/docs/search/", "2024/Q3")
 
 
 def test_list_documents_by_metadata(served):
@@ -4328,6 +4437,29 @@ def test_image_url_request_wiring(cloud):
         client.get_document_image("pi/1", "img-7.jpeg")
 
 
+def test_a_document_is_looked_up_by_its_whole_path(monkeypatch, cloud):
+    client, calls, fake = cloud
+    newest_first = [
+        {"id": "pi-old", "name": "report.pdf", "path": "Old/report.pdf", "collectionId": None},
+        {"id": "pi-q3", "name": "report.pdf", "path": "2024/Q3/report.pdf",
+         "collectionId": "c-1"}]
+
+    def handler(method, url, kw):
+        named = kw["params"]["name"] == "report.pdf"
+        return FakeResponse({"documents": newest_first[:kw["params"]["limit"]] if named else []})
+    _patch_requests(monkeypatch, handler)
+
+    assert client.get_document_id("Old/report.pdf") == "pi-old"
+    # However submit_document(path=) was given it.
+    for path in "2024/Q3/report.pdf", "/2024//Q3/report.pdf", "2024\\Q3\\report.pdf":
+        assert client.get_document_id(path) == "pi-q3"
+    # Deleted from its collection, say: the other one is not it.
+    with pytest.raises(PageIndexAPIError, match="No document named '2023/report.pdf'"):
+        client.get_document_id("2023/report.pdf")
+    with pytest.raises(PageIndexAPIError, match="names 2 documents"):
+        client.get_document_id("report.pdf")
+
+
 def test_a_cloud_folder_goes_by_its_path(cloud, monkeypatch, sample_pdf):
     """The path is looked up for the folder's ID, which the request carries."""
     client, _, _ = cloud
@@ -4388,7 +4520,8 @@ def test_folder_and_document_paths(cloud, monkeypatch):
                                  "folderId": doc_folders[doc_id]})
         if url.endswith("/docs/"):
             name = kw.get("params", {}).get("name", "")
-            docs = [{"id": did, "name": f"{did}.pdf"}
+            paths = {"pi-nested": "Research/Papers/pi-nested.pdf", "pi-library": None}
+            docs = [{"id": did, "name": f"{did}.pdf", "path": paths.get(did, f"{did}.pdf")}
                     for did in doc_folders if f"{did}.pdf" == name]
             return FakeResponse({"documents": docs})
         return FakeResponse({})

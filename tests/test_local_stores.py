@@ -579,17 +579,6 @@ def test_a_moved_documents_metadata_fits_the_place_it_goes_to(client, submit):
         "collectionId": papers, "path": "a.pdf"}
 
 
-def test_a_path_in_a_collection_is_local_only(tmp_path):
-    cloud = PageIndexClient(api_key="pi-test")
-    for call in (lambda: cloud.submit_document(str(tmp_path / "a.pdf"), collection_id="col-1",
-                                               path="2024/a.pdf"),
-                 lambda: cloud.list_documents(collection_id="col-1", path="2024"),
-                 lambda: cloud.list_folders(collection_id="col-1"),
-                 lambda: cloud.delete_folder(path="2024", collection_id="col-1")):
-        with pytest.raises(PageIndexAPIError, match="local-only"):
-            call()
-
-
 def test_a_folder_keeps_its_description(client):
     created = client.create_folder("Research", "Papers to read")["folder"]
     client.create_folder("2024", "This year's", parent_folder_id="Research")

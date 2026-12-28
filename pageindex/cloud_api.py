@@ -92,6 +92,7 @@ class CloudAPI:
         index: bool = True,
         outline_structure: Optional[str] = None,
         tier: Optional[str] = None,
+        path: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Upload a PDF document for processing; the tree is built in the background,
@@ -107,6 +108,7 @@ class CloudAPI:
             metadata (dict, optional): Your own JSON-serializable tags for the document;
                 returned in get_tree/get_ocr responses and list_documents entries. Defaults to None.
             collection_id (str, optional): Collection ID to store the document in, in place of a folder. Defaults to None.
+            path (str, optional): With collection_id, where the document goes in the collection. Defaults to its file name.
             outline_structure (str, optional): The outline the default
                 pipeline builds, "flat" (the default) or "hierarchical".
             tier (str, optional): What finds its headings: "lite",
@@ -138,6 +140,8 @@ class CloudAPI:
             data['metadata'] = json.dumps(metadata)
         if collection_id is not None:
             data['collection_id'] = collection_id
+        if path is not None:
+            data['path'] = path
         for name, value in (("outline_structure", outline_structure), ("tier", tier)):
             if value is None:
                 continue
@@ -581,6 +585,40 @@ class CloudAPI:
                 status_code=response.status_code)
         return response.json()
 
+    def update_document(self, doc_id: str, metadata: Optional[Dict[str, Any]] = None,
+                        folder_id: Optional[str] = None, collection_id: Optional[str] = None,
+                        path: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Move a document, and change its metadata in the same request.
+
+        Args:
+            doc_id (str): Document ID.
+            metadata (dict, optional): Keys to set; None removes one.
+            folder_id (str, optional): The folder to move it to; "root" for none.
+            collection_id (str, optional): The collection to move it to.
+            path (str, optional): With collection_id, its path there, or a folder of it ending in "/".
+
+        Returns:
+            dict: {"doc_id", "metadata", "folderId", "collectionId", "path"}, as it now stands.
+        """
+        _no_empty_ids("update document", folder_id=folder_id, collection_id=collection_id)
+        changes = {"metadata": metadata, "folder_id": folder_id,
+                   "collection_id": collection_id, "path": path}
+        response = self._http.patch(
+            f"{self.BASE_URL}/doc/{_enc(doc_id)}/",
+            headers=self._headers(),
+            json={key: value for key, value in changes.items() if value is not None},
+            timeout=30
+        )
+        if response.status_code != 200:
+            raise PageIndexAPIError(
+                f"Failed to update document: {response.text}",
+                status_code=response.status_code)
+        changed = response.json()
+        return {"doc_id": changed["doc_id"], "metadata": changed["metadata"],
+                "folderId": changed["folder_id"], "collectionId": changed["collection_id"],
+                "path": changed["path"]}
+
     def delete_document(self, doc_id: str) -> Dict[str, Any]:
         """
         Delete a PageIndex document and all its associated data.
@@ -602,7 +640,7 @@ class CloudAPI:
                 status_code=response.status_code)
         return response.json() if response.content else {}
 
-    def list_documents(self, limit: int = 50, offset: int = 0, folder_id: Optional[str] = None, name: Optional[str] = None, recursive: bool = False, collection_id: Optional[str] = None, metadata_filter: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def list_documents(self, limit: int = 50, offset: int = 0, folder_id: Optional[str] = None, name: Optional[str] = None, recursive: bool = False, collection_id: Optional[str] = None, metadata_filter: Optional[Dict[str, Any]] = None, path: Optional[str] = None) -> Dict[str, Any]:
         """
         List all documents for the authenticated user with pagination.
 
@@ -611,10 +649,12 @@ class CloudAPI:
             offset (int, optional): Number of documents to skip. Defaults to 0.
             folder_id (str, optional): Filter by folder (workspace) ID. If provided, only documents
                 in the specified folder are returned. Defaults to None (all documents).
-            recursive (bool, optional): Also return documents in descendant folders of folder_id.
+            recursive (bool, optional): Also return documents in descendant folders of folder_id or path.
                 Defaults to False (direct contents only).
             collection_id (str, optional): Return one collection's documents. Defaults to None.
             metadata_filter (dict, optional): Return only the documents whose metadata meets it. Defaults to None.
+            path (str, optional): With collection_id, return the document at this path in the collection,
+                or those of the folder at it. Defaults to None.
 
         Returns:
             dict: API response containing:
@@ -640,6 +680,8 @@ class CloudAPI:
             params["collection_id"] = collection_id
         if metadata_filter is not None:
             params["metadata_filter"] = json.dumps(metadata_filter)
+        if path is not None:
+            params["path"] = path
 
         response = self._http.get(
             f"{self.BASE_URL}/docs/",
@@ -724,6 +766,26 @@ class CloudAPI:
                 f"Failed to list folders: {response.text}",
                 status_code=response.status_code)
         return response.json()
+
+    def list_collection_folders(self, collection_id: str) -> Dict[str, Any]:
+        """
+        List a collection's folders, every one at any depth.
+
+        Returns:
+            dict: {"folders": [{"path", "document_count"}], "total"}
+        """
+        _no_empty_ids("list folders", collection_id=collection_id)
+        response = self._http.get(
+            f"{self.BASE_URL}/collection/{_enc(collection_id)}/folders/",
+            headers=self._headers(),
+            timeout=30
+        )
+        if response.status_code != 200:
+            raise PageIndexAPIError(
+                f"Failed to list folders: {response.text}",
+                status_code=response.status_code)
+        folders = response.json()["folders"]
+        return {"folders": folders, "total": len(folders)}
 
     def _delete_counted(self, what: str, url: str, counted: Sequence[str]) -> Dict[str, Any]:
         # A server error part-way leaves part deleted, and the server asks for the
@@ -981,12 +1043,15 @@ class CloudAPI:
         document_ids: Optional[List[str]] = None,
         collection_id: Optional[str] = None,
         folder_id: Optional[str] = None,
-        recursive: bool = False,
+        recursive: Optional[bool] = None,
         metadata_filter: Optional[Dict[str, Any]] = None,
         top_k: Optional[int] = None,
+        path: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Judge each document in scope on how likely it holds what answers each question.
+        The sub-folders of path are searched too unless recursive is False, those of
+        folder_id only when it is True.
 
         Returns:
             dict: {"id", "results": [{"question", "documents", "more_documents"}],
@@ -995,7 +1060,8 @@ class CloudAPI:
         _no_empty_ids("search documents", collection_id=collection_id, folder_id=folder_id)
         payload = {"questions": questions, "document_ids": document_ids,
                    "collection_id": collection_id, "folder_id": folder_id,
-                   "recursive": recursive, "metadata_filter": metadata_filter, "top_k": top_k}
+                   "recursive": recursive, "metadata_filter": metadata_filter, "top_k": top_k,
+                   "path": path}
         response = self._http.post(
             f"{self.BASE_URL}/docs/search/",
             headers=self._headers(),
