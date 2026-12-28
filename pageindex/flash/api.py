@@ -10,6 +10,7 @@ from typing import BinaryIO
 import pypdfium2 as pdfium
 
 from ..naming import sanitize_filename
+from ..pdf_pages import PDFIUM_LOCK
 from .main import extract_toc
 
 # Largest page-node fallback the managed pipelines accept as an index.
@@ -258,7 +259,8 @@ def _page_index_flash(pdf, summary, summary_model, optimize, optimize_expand,
     if summary and not effort and not is_claude_code(summary_model):
         from ..utils import start_learning_if_effort_dropped
         start_learning_if_effort_dropped(summary_model)  # downloads while the PDF is read
-    result = extract_toc(_validate_pdf(pdf), use_embedded_toc=use_embedded_toc)
+    with PDFIUM_LOCK:  # against another thread that draws a page, or indexes too
+        result = extract_toc(_validate_pdf(pdf), use_embedded_toc=use_embedded_toc)
     structure = result.get("structure", [])
     if not structure:
         # the layout yields no hierarchy; the pages themselves are the tree

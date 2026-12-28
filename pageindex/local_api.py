@@ -7,20 +7,23 @@ import multiprocessing
 import os
 import re
 import uuid
-import warnings
+from collections import Counter
 from datetime import datetime, timezone
 from typing import Any, Sequence
 
-from . import local_pages
+# utils, which loads the LLM libraries, is imported where it is used: reading a
+# library (`pageindex mcp`) takes none of them.
 from .errors import PageIndexAPIError
-from .local_store import DocStore
-from .naming import sanitize_filename, truncate_filename
-from .utils import (LLMRetriesExhausted, count_tokens, outline_headings,
-                    outline_text, run_off_loop)
+from .local_search import passages
+from .local_store import open_store
+from .naming import sanitize_filename, truncate_filename, validate_folder_name
 
 logger = logging.getLogger(__name__)
 
 _SURROGATES = re.compile("[\ud800-\udfff]")
+
+# The most the cloud draws a page, or a part of one, at.
+_LARGE = {"dpi": 400, "max_side": 1568}
 
 
 def _scrub_surrogates(text: str) -> str:
@@ -29,26 +32,33 @@ def _scrub_surrogates(text: str) -> str:
     return _SURROGATES.sub("\ufffd", text)
 
 
+def _pages_listed(node) -> int:
+    """How many pages a PDF's tree of pages has, those PyPDF2 leaves out too."""
+    kids = node.get("/Kids")
+    return 1 if kids is None else sum(_pages_listed(kid.get_object()) for kid in kids)
+
+
 def _now_iso() -> str:
     """Naive UTC, millisecond precision."""
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     return now.replace(microsecond=now.microsecond // 1000 * 1000).isoformat()
 
 
-
-
 class LocalAPI:
-    """Backs PageIndexClient's local mode. One instance per client."""
+    """Backs PageIndexClient's local mode. One instance per client. A folder's id is
+    its path, and the documents are in ``store``, by default the one that
+    ``storage_path`` has."""
 
-    def __init__(self, storage_path: str, model: str, summary_model: str,
+    def __init__(self, storage_path: str, model: str | None = None,
+                 summary_model: str | None = None,
                  index_backend: dict | None = None,
                  summary_max_words: int | None = None,
                  summary_concurrency: int | None = None,
                  use_embedded_toc: bool = True,
                  optimize: str = "full",
-                 summary_reasoning_effort: str | None = None):
-        self._store = DocStore(storage_path)
-        self.pages = local_pages.LocalPages(storage_path)
+                 summary_reasoning_effort: str | None = None,
+                 store=None):
+        self._store = store or open_store(storage_path)
         self._model = model
         self._summary_model = summary_model
         self._index_backend = index_backend
@@ -57,8 +67,6 @@ class LocalAPI:
         self._summary_concurrency = summary_concurrency
         self._use_embedded_toc = use_embedded_toc
         self._optimize = optimize
-        from .utils import ConfigLoader
-        self._config_loader = ConfigLoader()
 
     def _with_backend(self, usage, models, func, *args):
         """Scope the indexing lane's connection overrides and the `usage`
@@ -108,10 +116,7 @@ class LocalAPI:
             raise PageIndexAPIError(
                 "Failed to submit document: beta_headers is not supported in local mode."
             )
-        if folder_id is not None:
-            raise PageIndexAPIError(
-                "Failed to submit document: folders are not supported in local mode."
-            )
+        folder = self._folder_path(folder_id, "Failed to submit document")
         if collection_id is not None:
             raise PageIndexAPIError(
                 "Failed to submit document: collections are not supported in local mode."
@@ -122,16 +127,7 @@ class LocalAPI:
                     f"Failed to submit document: {name} is not supported in local mode."
                 )
         if metadata is not None:
-            if not isinstance(metadata, dict):
-                raise PageIndexAPIError(
-                    "Failed to submit document: metadata must be a dict."
-                )
-            try:
-                json.dumps(metadata, allow_nan=False)
-            except (TypeError, ValueError) as e:
-                raise PageIndexAPIError(
-                    f"Failed to submit document: metadata must be valid JSON. {e}"
-                ) from e
+            _check_metadata(metadata, "Failed to submit document")
         if mode not in (None, "standard", "flash"):
             raise PageIndexAPIError(
                 f"Failed to submit document: unknown local processing mode {mode!r}. "
@@ -170,6 +166,29 @@ class LocalAPI:
             )
         self._unique_doc_name(doc_name)
 
+        doc_id = "pi-" + uuid.uuid4().hex
+        try:
+            return self._index(doc_id, file_path, doc_name, page_texts, mode,
+                               folder, metadata)
+        except BaseException:
+            self._store.delete_document(doc_id)
+            raise
+
+    def _index(self, doc_id: str, file_path: str, doc_name: str,
+               page_texts: list[str], mode: str, folder: str,
+               metadata: dict | None) -> dict[str, Any]:
+        from .utils import LLMRetriesExhausted, remove_fields, run_off_loop
+        try:
+            # Before the model calls: a PDF the store cannot keep costs none.
+            stored_texts = self._store.add_pdf(doc_id, file_path)
+        except Exception as e:
+            raise PageIndexAPIError(
+                f"Failed to submit document: could not keep the PDF: {e}") from e
+        if stored_texts is not None and len(stored_texts) != len(page_texts):
+            raise PageIndexAPIError(
+                f"Failed to submit document: PageDB reads {len(stored_texts)} "
+                f"pages in the PDF where PyPDF2 reads {len(page_texts)}.")
+
         usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
                  "prompt_tokens_details": {"cached_tokens": 0,
                                            "cache_write_tokens": 0},
@@ -195,52 +214,26 @@ class LocalAPI:
             raise PageIndexAPIError(f"Failed to submit document: {e}") from e
         self._check_page_bounds(structure, len(page_texts))
 
-        doc_id = "pi-" + uuid.uuid4().hex
-        kept: list = []
-        if local_pages.installed():
-            try:
-                kept = self.pages.add(doc_id, file_path, len(page_texts))
-            except Exception as e:
-                # The index is paid for and complete without them.
-                warnings.warn(f"{doc_name} is indexed without page pictures: {e}",
-                              stacklevel=3)
-        pages = [{"page_index": i + 1, "markdown": (kept and kept[i]) or text}
-                 for i, text in enumerate(page_texts)]
-        from .utils import remove_fields
-        try:
-            # Check-then-write under the store lock; the early pre-check above
-            # is advisory only.
-            with self._store.lock():
-                meta = {
-                    "id": doc_id,
-                    "name": self._unique_doc_name(doc_name),
-                    "description": description,
-                    "status": "completed",
-                    "createdAt": _now_iso(),
-                    "pageNum": len(page_texts),
-                    "folderId": None,
-                    "metadata": metadata,
-                    "mode": mode,
-                    "pagedb": bool(kept),
-                }
-                if kept:
-                    # Before the save: from there on, nothing here may undo it.
-                    self._publish(doc_id, meta["name"], structure)
-                self._store.save_document(
-                    doc_id, meta, remove_fields(structure, fields=["text"]), pages)
-        except BaseException:
-            if kept:
-                self.pages.delete(doc_id)
-            raise
+        pages = [{"page_index": i + 1, "markdown": text}
+                 for i, text in enumerate(stored_texts or page_texts)]
+        # Check-then-write under the store lock; the early pre-check in
+        # submit_document is advisory only.
+        with self._store.lock():
+            meta = {
+                "id": doc_id,
+                "name": self._unique_doc_name(doc_name),
+                "description": description,
+                "status": "completed",
+                "createdAt": _now_iso(),
+                "pageNum": len(page_texts),
+                # At the library root if its folder was deleted meanwhile.
+                "folderId": folder if folder and folder in self._store.folders() else None,
+                "metadata": metadata,
+                "mode": mode,
+            }
+            self._store.save_document(
+                doc_id, meta, remove_fields(structure, fields=["text"]), pages)
         return {"doc_id": doc_id, "name": meta["name"], "usage": usage}
-
-    def _publish(self, doc_id: str, name: str, structure: list) -> None:
-        try:
-            self.pages.publish(doc_id, name, structure)
-        except Exception as e:
-            # Only `pageindex mcp` reads these; the client has its own.
-            warnings.warn(f"{name} keeps its id for a name in `pageindex mcp`: {e}",
-                          stacklevel=4)
 
     def _unique_doc_name(self, name: str) -> str:
         """Mirror the cloud upload: a taken name gets _1.._99 appended,
@@ -279,6 +272,12 @@ class LocalAPI:
         import PyPDF2
         with open(file_path, "rb") as f:
             reader = PyPDF2.PdfReader(f)
+            read = len(reader.pages)
+            listed = _pages_listed(reader.trailer["/Root"]["/Pages"])
+            if read != listed:  # the pages after one left out would be numbered wrong
+                raise PageIndexAPIError(
+                    f"Failed to submit document: only {read} of the {listed} pages "
+                    "the PDF lists can be read.")
             # PyPDF2 decodes broken ToUnicode maps with surrogatepass; lone
             # surrogates would crash every utf-8 JSON save downstream.
             return [_scrub_surrogates(page.extract_text() or "")
@@ -286,8 +285,9 @@ class LocalAPI:
 
     def _index_standard(self, file_path: str, page_texts: list[str]) -> tuple[list, str | None]:
         from .page_index_classic import page_index_main
+        from .utils import ConfigLoader, count_tokens
         page_list = [(text, count_tokens(text, model=self._model)) for text in page_texts]
-        opt = self._config_loader.load({
+        opt = ConfigLoader().load({
             "model": self._model,
             "summary_model": self._summary_model,
             "if_add_node_id": "yes",
@@ -352,6 +352,7 @@ class LocalAPI:
 
     def get_outline(self, doc_id: str, format: str = "json") -> dict[str, Any]:
         """The document's tree as a hierarchical outline, in the cloud's shape."""
+        from .utils import outline_headings, outline_text
         meta = self._require_doc(doc_id, "Failed to get outline")
         outline = list(outline_headings(self._require_data(
             self._store.get_tree(doc_id), "Failed to get outline")))
@@ -431,30 +432,83 @@ class LocalAPI:
             raise PageIndexAPIError(
                 "Failed to get document metadata: Document not found",
                 status_code=404)
-        return {key: meta.get(key) for key in
-                ("id", "name", "description", "status", "createdAt", "pageNum",
-                 "folderId", "metadata")}
+        return {**{key: meta.get(key) for key in
+                   ("id", "name", "description", "status", "createdAt", "pageNum",
+                    "folderId", "metadata")},
+                **({"error": meta["error"]} if meta.get("error") else {})}
 
     def page_image(self, doc_id: str, page: int,
                    box: Sequence[float] | None = None) -> bytes:
         prefix = "Failed to get page image"
-        self._require_doc(doc_id, prefix)
-        document = self.pages.get(doc_id)
-        if document is None:
+        pages = self._require_doc(doc_id, prefix)["pageNum"]
+        if type(page) is not int or not 1 <= page <= pages:
             raise PageIndexAPIError(
-                f"{prefix}: this document has no page pictures. "
-                'pip install "pageindex[pagedb]" and submit it again.')
-        import pagedb
+                f"{prefix}: the document has pages 1 to {pages}, not {page!r}.")
+        if box is not None:
+            try:
+                x0, y0, x1, y1 = box = tuple(map(float, box))
+            except (TypeError, ValueError):
+                x0 = y0 = x1 = y1 = 0.0
+            if not (0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1):
+                raise PageIndexAPIError(
+                    f"{prefix}: box takes 4 fractions of the page, x0 < x1 and y0 < y1.")
         try:
-            return document.get_page(page).render(
-                region=None if box is None else tuple(box), format="jpeg",
-                **local_pages.LARGE).data
-        except (pagedb.PageDBError, TypeError, ValueError) as e:
+            return self._store.draw(doc_id, page, box, **_LARGE)[0]
+        except Exception as e:
             raise PageIndexAPIError(f"{prefix}: {e}") from e
 
+    def draw(self, doc_id: str, page: int, box=None) -> tuple[bytes, str]:
+        """A page's picture for a model, and its media type: a whole page at the
+        size the cloud's chat sees one, a part of it larger."""
+        return self._store.draw(doc_id, page, box, **({} if box is None else _LARGE))
+
+    def picture_pages(self, doc_id: str) -> list[int]:
+        return self._store.picture_pages(doc_id)
+
+    def outline_building(self, doc_id: str) -> bool:
+        return self._store.outline_building(doc_id)
+
+    def search(self, questions: list[str], doc_ids: list[str]) -> list:
+        """Per question, the pages of these documents that have its words, best
+        first, as (doc_id, page, score)."""
+        return self._store.search(questions, doc_ids)
+
+    def search_names(self, questions: list[str], doc_ids: list[str]) -> list:
+        """Per question, those of these documents whose file names have its words,
+        as {doc_id: score}."""
+        return self._store.search_names(questions, doc_ids)
+
+    def beginning(self, doc_id: str) -> str:
+        """The first page's text on one line, "" when it has none."""
+        pages = self._store.get_pages(doc_id) or [{}]
+        return " ".join((pages[0].get("markdown") or "").split())
+
+    def passages(self, doc_id: str, question: str, pages: list[int]) -> dict[int, str]:
+        """Where each of these pages has the question's words, by page number."""
+        return passages(question, {
+            page["page_index"]: page.get("markdown") or ""
+            for page in self._store.get_pages(doc_id) if page["page_index"] in pages})
+
+    def update_document(self, doc_id: str, metadata: dict | None = None,
+                        folder_id: str | None = None) -> dict[str, Any]:
+        prefix = "Failed to update document"
+        changes: dict[str, Any] = {}
+        with self._store.lock():
+            meta = self._require_doc(doc_id, prefix)
+            if folder_id is not None:
+                changes["folderId"] = self._folder_path(folder_id, prefix) or None
+            if metadata is not None:
+                _check_metadata(metadata, prefix)
+                changes["metadata"] = {
+                    key: value for key, value in
+                    {**(meta.get("metadata") or {}), **metadata}.items()
+                    if value is not None}
+            self._store.update_meta(doc_id, **changes)
+        meta = {**meta, **changes}
+        return {"doc_id": doc_id, "metadata": meta.get("metadata"),
+                "folderId": meta.get("folderId")}
+
     def delete_document(self, doc_id: str) -> dict[str, Any]:
-        if (self._store.get_meta(doc_id) or {}).get("pagedb"):
-            self.pages.delete(doc_id)
         if not self._store.delete_document(doc_id):
             raise PageIndexAPIError(
                 "Failed to delete document: Document not found.", status_code=404)
@@ -473,18 +527,17 @@ class LocalAPI:
             raise ValueError("limit must be between 1 and 10000")
         if offset < 0:
             raise ValueError("offset must be non-negative")
-        if folder_id is not None and folder_id not in ("", "root"):
-            raise PageIndexAPIError(
-                "Failed to list documents: folders are not supported in local mode."
-            )
+        folder = self._folder_path(folder_id, "Failed to list documents")
         if collection_id is not None:
             raise PageIndexAPIError(
                 "Failed to list documents: collections are not supported in local mode."
             )
-        metas = sorted(self._store.list_metas(), key=lambda m: m.get("id") or "")
-        metas.sort(key=lambda m: m.get("createdAt") or "", reverse=True)
+        metas = sorted(self._store.list_metas(), reverse=True,
+                       key=lambda m: m.get("createdAt") or "")
         if name is not None:
             metas = [m for m in metas if m.get("name") == name]
+        if folder_id is not None:
+            metas = [m for m in metas if _in_folder(m.get("folderId"), folder, recursive)]
         documents = [{
             "id": m.get("id"),
             "name": m.get("name"),
@@ -492,10 +545,12 @@ class LocalAPI:
             "status": m.get("status"),
             "createdAt": m.get("createdAt"),
             "pageNum": m.get("pageNum", 0),
-            "folderId": None,
-            "path": None,
+            "folderId": m.get("folderId"),
+            "path": "/".join(filter(None, (m.get("folderId"), m["name"]))),
             "metadata": m.get("metadata"),
             "features": {},
+            # Of a document whose processing, by another program, failed.
+            **({"error": m["error"]} if m.get("error") else {}),
         } for m in metas[offset:offset + limit]]
         return {
             "documents": documents,
@@ -503,6 +558,89 @@ class LocalAPI:
             "limit": limit,
             "offset": offset,
         }
+
+    # ── folders ──
+
+    def _folder_path(self, folder_id: str | None, error_prefix: str) -> str:
+        """The folder's path, "" for the library root, once it is there."""
+        if folder_id in (None, "", "root"):
+            return ""
+        if folder_id not in self._store.folders():
+            raise PageIndexAPIError(
+                f"{error_prefix}: Folder not found: {folder_id!r}.", status_code=404)
+        return folder_id
+
+    def create_folder(self, name: str, description: str | None = None,
+                      parent_folder_id: str | None = None) -> dict[str, Any]:
+        prefix = "Failed to create folder"
+        if description is not None:
+            raise PageIndexAPIError(
+                f"{prefix}: description is not supported in local mode.")
+        try:
+            name = validate_folder_name(name)
+        except ValueError as e:
+            raise PageIndexAPIError(f"{prefix}: {e}") from e
+        with self._store.lock():
+            parent = self._folder_path(parent_folder_id, prefix)
+            path = f"{parent}/{name}" if parent else name
+            if path == "root":
+                raise PageIndexAPIError(
+                    f'{prefix}: "root" names the library root.')
+            if path in self._store.folders():
+                raise PageIndexAPIError(
+                    f"{prefix}: {path!r} already exists.", status_code=400)
+            self._store.create_folder(path)
+        return {"folder": next(folder for folder in self.list_folders()["folders"]
+                               if folder["id"] == path)}
+
+    def list_folders(self, parent_folder_id: str | None = None) -> dict[str, Any]:
+        parent = self._folder_path(parent_folder_id, "Failed to list folders")
+        paths = self._store.folders()
+        files = Counter(meta.get("folderId") for meta in self._store.list_metas())
+        children = Counter(path.rpartition("/")[0] for path in paths)
+        folders = [{
+            "id": path,
+            "name": path.rpartition("/")[2],
+            "description": None,
+            "parent_folder_id": path.rpartition("/")[0] or None,
+            "created_at": None,
+            "updated_at": None,
+            "file_count": files[path],
+            "children_count": children[path],
+        } for path in paths
+            if parent_folder_id is None or path.rpartition("/")[0] == parent]
+        return {"folders": folders, "total": len(folders)}
+
+    def delete_folder(self, folder_id: str) -> dict[str, Any]:
+        prefix = "Failed to delete folder"
+        with self._store.lock():
+            folder = self._folder_path(folder_id, prefix)
+            if not folder:
+                raise PageIndexAPIError(f"{prefix}: the library root is not a folder.")
+            documents = sum(_in_folder(meta.get("folderId"), folder, True)
+                            for meta in self._store.list_metas())
+            folders = sum(_in_folder(path, folder, True) for path in self._store.folders())
+            self._store.delete_folder(folder)
+        return {"folder_id": folder, "deleted": True, "deleted_documents": documents,
+                "deleted_folders": folders, "surviving_folders": 0}
+
+
+def _in_folder(folder_id: str | None, folder: str, recursive: bool) -> bool:
+    """Whether a document's folder is ``folder`` ("" for the library root) or, with
+    ``recursive``, one under it."""
+    if recursive and (not folder or (folder_id or "").startswith(f"{folder}/")):
+        return True
+    return (folder_id or "") == folder
+
+
+def _check_metadata(metadata, error_prefix: str) -> None:
+    if not isinstance(metadata, dict):
+        raise PageIndexAPIError(f"{error_prefix}: metadata must be a dict.")
+    try:
+        json.dumps(metadata, allow_nan=False)
+    except (TypeError, ValueError) as e:
+        raise PageIndexAPIError(
+            f"{error_prefix}: metadata must be valid JSON. {e}") from e
 
 
 def _format_tree_node(node: dict, node_summary: bool) -> dict:

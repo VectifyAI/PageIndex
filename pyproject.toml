@@ -43,6 +43,8 @@ regex = ">=2024.0.0"
 python-dotenv = ">=1.0.0"
 pyyaml = ">=6.0"
 Pillow = ">=9.0"
+# Has no wheel for other machines, such as Windows on ARM: JSON files there.
+pagedb = { version = ">=0.1.0a4", markers = "platform_machine in 'x86_64 AMD64 aarch64 arm64'" }
 # as_claude_mcp()'s cloud relay needs in-process servers served over mcp's
 # own transport (0.2.140); 0.2.160 stops closing stdin on them too early;
 # 0.2.166 bundles a CLI that passes 4,096 chars of server instructions, not 2,048.
@@ -50,7 +52,6 @@ claude-agent-sdk = { version = ">=0.2.166", optional = true }
 # Pre-0.122 lacks the Bedrock/Vertex tool runner; pre-0.108 executes a
 # refusal turn's tool_use blocks.
 anthropic = { version = ">=0.122.0", optional = true }
-pagedb = { version = ">=0.1.0a3", optional = true }
 
 [tool.poetry.scripts]
 pageindex = "pageindex.cli:main"
@@ -60,7 +61,6 @@ claude = ["claude-agent-sdk"]
 # Empty on purpose: keeps pip install "pageindex[openai]" valid.
 openai = []
 anthropic = ["anthropic"]
-pagedb = ["pagedb"]
 
 [tool.poetry.group.dev.dependencies]
 pytest = ">=7.0"

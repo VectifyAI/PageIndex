@@ -15,8 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from pageindex.mcp_bridge import McpBridge, render_prompt_text  # noqa: E402
 
-TOOLS = ("browse_documents", "get_document", "get_document_structure",
-         "get_page_content", "view_pages", "remove_document")
+TOOLS = ("browse_documents", "search_documents", "get_document",
+         "get_document_structure", "search_pages", "get_page_content",
+         "view_pages", "remove_document")
 CITATION_FORMATS = ("markdown", "cite")
 
 bridge = McpBridge("https://api.pageindex.ai/mcp",

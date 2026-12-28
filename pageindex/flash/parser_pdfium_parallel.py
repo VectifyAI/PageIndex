@@ -381,7 +381,8 @@ def build_pages(
         if method == "forkserver":
             _server_loaded[os.getpid()] = loaded
         return pages, doc_stats
-    return _sequential(doc_handle)
+    # A stream of its own: reading moves the position of the caller's.
+    return _sequential(BytesIO(src[1]) if src[0] == "bytes" else src[1])
 
 
 __all__ = ["build_pages"]

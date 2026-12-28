@@ -129,7 +129,7 @@ def fake_sdk_version(monkeypatch, installed):
 @pytest.mark.parametrize("workflow", [False, True])
 @pytest.mark.parametrize("installed", ["0.1.53", "0.2.165", None])
 def test_indexing_names_an_old_or_missing_agent_sdk(
-        monkeypatch, tmp_path, sample_pdf, installed, workflow):
+        monkeypatch, without_pagedb, tmp_path, sample_pdf, installed, workflow):
     """Before 0.2.158 the route failed deep inside, on a TypeError about
     verbatim_prompts; below 0.2.166 it is unverified."""
     fake_sdk_version(monkeypatch, installed)
