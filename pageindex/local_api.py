@@ -1,4 +1,8 @@
-"""Local implementation of the PageIndex SDK surface."""
+"""Local implementation of the PageIndex SDK surface: documents, folders and
+collections in a PageDB database.
+
+The library may also be one that another program keeps, whose documents may be
+waiting to be processed, or have an outline still being built."""
 from __future__ import annotations
 
 import base64
@@ -6,27 +10,28 @@ import json
 import multiprocessing
 import operator
 import os
-import re
+import sys
 import unicodedata
 import uuid
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import cache
+from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Sequence
 
 # utils, which loads the LLM libraries, is imported where it is used: reading a
 # library (`pageindex mcp`) takes none of them.
 from .errors import PageIndexAPIError
-from .local_search import passages
-from .local_store import DocStore, open_store
-from .naming import sanitize_filename, truncate_filename, validate_folder_name
+from .local_search import passages, without_common_words
+from .naming import sanitize_filename, validate_folder_name
 
+# The longest side of a page's picture, the size the cloud's chat sees one at.
+_PAGE_SIDE = 1320
 
-_SURROGATES = re.compile("[\ud800-\udfff]")
-
-# The most page_image() and zoom_in() draw a page, or a part of one, at.
+# The most get_page_image() and zoom_in() draw a page, or a part of one, at.
 _LARGE = {"dpi": 600, "max_side": 1568}
 
 # What Relevance Search judges: a page's text up to here, and a document by its
@@ -35,17 +40,59 @@ _JUDGED_PAGE_CHARACTERS = 20_000
 _JUDGED_DOCUMENT_CHARACTERS = 8_000
 _JUDGED_DOCUMENT_PAGES = 50
 
+# The key in a PageDB document's metadata for what this SDK keeps of its own. It
+# is there and empty while the document is being submitted.
+_OURS = "pageindex"
+# The stage in which a program that builds outlines records how far it is.
+_OUTLINE_STAGE = "outline"
+# The name of the PageDB collection that the library's own documents are in, those in
+# none of its collections: PageDB has every document in one.
+_LIBRARY = "PageIndex library"
 
-def _scrub_surrogates(text: str) -> str:
-    """Lone surrogates (surrogateescape'd names, PyPDF2's surrogatepass
-    decodes) cannot encode to UTF-8; replace with U+FFFD."""
-    return _SURROGATES.sub("\ufffd", text)
+
+def installed() -> bool:
+    spec = find_spec("pagedb")
+    # A folder of that name, as under storage_path=".", imports with no origin.
+    return spec is not None and spec.origin is not None
 
 
-def _pages_listed(node) -> int:
-    """How many pages a PDF's tree of pages has, those PyPDF2 leaves out too."""
-    kids = node.get("/Kids")
-    return 1 if kids is None else sum(_pages_listed(kid.get_object()) for kid in kids)
+def _require_pagedb() -> None:
+    if not installed():
+        raise PageIndexAPIError(
+            "Local documents are kept in PageDB, which is not installed: pip install pagedb")
+
+
+def is_library(folder: Path) -> bool:
+    return (folder / "collection.db").is_file()
+
+
+def library_at(storage_path) -> Path:
+    """The library's folder for local mode's ``storage_path``, which may be yet to be
+    made."""
+    _require_pagedb()
+    storage = Path(storage_path).expanduser()
+    library, old = storage / "pagedb" / "documents", storage / "docs"
+    if not is_library(library) and any(old.glob("*/doc.json")):
+        raise PageIndexAPIError(
+            f"The documents in {old} were kept by PageIndex 0.8.13 or earlier, as JSON "
+            "files, which this version does not read. Submit their PDFs again with "
+            "another storage path, or move that folder away first.")
+    return library
+
+
+def library_in(folder) -> Path:
+    """The folder of a library that another program keeps, which must be there: a
+    mistyped path is an error, never a new, empty library."""
+    _require_pagedb()
+    import pagedb
+    library = Path(folder).expanduser().absolute()
+    if not is_library(library):
+        raise PageIndexAPIError(f"No library at {library}")
+    try:
+        pagedb.PageDB(library)
+    except (pagedb.PageDBError, ValueError) as e:
+        raise PageIndexAPIError(f"Cannot open the library at {library}: {e}") from e
+    return library
 
 
 def _now_iso() -> str:
@@ -63,8 +110,8 @@ def search_api(api_key: str | None, base_url: str):
 
 
 class LocalAPI:
-    """Backs PageIndexClient's local mode. One instance per client. A folder's id is
-    its path, and the documents are in ``store``, by default the one that
+    """Backs PageIndexClient's local mode. One instance per client. The documents are in
+    the PageDB database in the folder ``library``, by default the one that
     ``storage_path`` has. ``search_api``, a CloudAPI, is for Relevance Search; without one
     it is Keyword Search."""
 
@@ -75,8 +122,8 @@ class LocalAPI:
                  use_embedded_toc: bool = True,
                  optimize: str = "full",
                  summary_reasoning_effort: str | None = None,
-                 store=None, search_api=None):
-        self._store = store or open_store(storage_path)
+                 library: Path | None = None, search_api=None):
+        self._library = library or library_at(storage_path)
         self._search_api = search_api
         self._summary_model = summary_model
         self._index_backend = index_backend
@@ -111,6 +158,79 @@ class LocalAPI:
             _llm_usage.reset(usage_token)
             _llm_backend.reset(token)
 
+    # ── the database ──
+
+    def _db(self):
+        """Opened for each call, which takes under a millisecond, so a client stays
+        picklable and safe to fork."""
+        import pagedb
+        return pagedb.PageDB(self._library)
+
+    def _places(self) -> dict:
+        """PageDB's collections by ID, oldest first, and by None the one of the library's
+        own documents. That one has the folder's name: as its ID, when it was made here,
+        or as its name, which PageDB gives it in a library older than 0.1.0a7."""
+        places: dict = {}
+        for place in self._db().list_collections() if is_library(self._library) else []:
+            own = None not in places and self._library.name in (place.id, place.name)
+            places[None if own else place.id] = place
+        return places
+
+    def _own(self):
+        """The collection of the library's own documents, made if need be."""
+        return self._places().get(None) or self._db().create_collection(
+            _LIBRARY, id=self._library.name, exist_ok=True)
+
+    def _collection(self, collection_id: str, error_prefix: str):
+        place = self._places().get(collection_id) if collection_id is not None else None
+        if place is None:
+            raise PageIndexAPIError(
+                f"{error_prefix}: Collection not found: {collection_id!r}.",
+                status_code=404)
+        return place
+
+    def _find(self, doc_id: str) -> tuple:
+        """The document and the ID of the collection it is in, None for the library's own.
+        (None, None) when there is no such document."""
+        import pagedb
+        for collection_id, place in self._places().items() if isinstance(doc_id, str) else ():
+            try:
+                return place.get_document(doc_id), collection_id
+            except pagedb.NotFoundError:
+                pass
+        return None, None
+
+    def _require_doc(self, doc_id: str, error_prefix: str) -> tuple:
+        """As ``_find``, of a document whose submission is done."""
+        document, collection_id = self._find(doc_id)
+        if document is None or document.metadata.get(_OURS) == {}:
+            raise PageIndexAPIError(
+                f"{error_prefix}: Document not found", status_code=404)
+        return document, collection_id
+
+    def _listed(self, places: dict | None = None, folder: str = "",
+                recursive: bool = True) -> list[dict]:
+        """The documents in ``folder`` of these of the ``_places()``, by default all, last
+        added first: another program's may have been added in the same second."""
+        return [_meta(document, collection_id)
+                for collection_id, place in (
+                    self._places() if places is None else places).items()
+                for document in reversed(
+                    place.list_documents(folder=folder, recursive=recursive))
+                if document.metadata.get(_OURS) != {}]
+
+    @contextmanager
+    def _lock(self):
+        """Every change is made under it, for what is checked first to hold still. One that
+        PageDB refuses, as a folder where a document is, is an error of this package."""
+        import pagedb
+        with _locked(self._library.parent):
+            try:
+                yield
+            except pagedb.ConflictError as e:
+                raise PageIndexAPIError(
+                    f"Failed to change the library: {e}", status_code=409) from e
+
     # ── indexing ──
 
     def submit_document(
@@ -126,7 +246,8 @@ class LocalAPI:
         path: str | None = None,
         cloud_outline: Callable[[str], dict] | None = None,
     ) -> dict[str, Any]:
-        """``cloud_outline`` makes the outline in the cloud, given the PDF's path."""
+        """``cloud_outline`` makes the outline in the cloud, given the PDF's path: that of
+        ``outline_structure`` and ``tier``."""
         if getattr(multiprocessing.current_process(), "_inheriting", False):
             raise PageIndexAPIError(
                 "Failed to submit document: called again while a spawned worker "
@@ -137,7 +258,7 @@ class LocalAPI:
             raise PageIndexAPIError(
                 "Failed to submit document: beta_headers is not supported in local mode."
             )
-        self._folder_path(folder_id, "Failed to submit document")
+        folder = self._folder_path(folder_id, "Failed to submit document")
         if collection_id is not None and folder_id is not None:
             raise PageIndexAPIError(
                 "Failed to submit document: collection_id cannot be combined with "
@@ -145,7 +266,7 @@ class LocalAPI:
         if path is not None:
             path = _place_named(path, "Failed to submit document")
         for name, value in (("outline_structure", outline_structure), ("tier", tier)):
-            if value is not None:
+            if value is not None and cloud_outline is None:
                 raise PageIndexAPIError(
                     f"Failed to submit document: {name} is for an outline made in the "
                     'cloud: pass outline="cloud" too.'
@@ -176,89 +297,80 @@ class LocalAPI:
                 "Failed to submit document: only PDF files are supported in local mode."
             )
 
+        self._check_fields(metadata, collection_id, "Failed to submit document")
+        if collection_id is None:
+            path = f"{folder}/"
+        document = self._add(file_path, doc_name, path, collection_id)
+        if document.metadata.get(_OURS) != {}:  # that very file is there already
+            from .client import _serves
+            usage, ours = _usage(), _ours(document)
+            if metadata is not None:
+                with self._lock():
+                    self._check_fields(metadata, collection_id, "Failed to submit document")
+                    _keep(document, **{**document.metadata.get(_OURS, {}),
+                                       "metadata": metadata})
+            if cloud_outline is not None and not (ours.get("tier") and _serves(
+                    ours, tier or ("standard" if outline_structure else None),
+                    outline_structure)):
+                self._replace_outline(document, cloud_outline, usage)
+            return {"doc_id": document.id, "name": document.name, "usage": usage}
         try:
-            page_texts = self._extract_page_texts(file_path)
+            return self._index(document, file_path, mode, metadata, collection_id,
+                               cloud_outline)
+        except BaseException:
+            unfinished, _ = self._find(document.id)
+            if unfinished is not None and unfinished.metadata.get(_OURS) == {}:
+                self._remove(document.id)
+            raise
+
+    def _add(self, file_path: str, doc_name: str, path: str | None,
+             collection_id: str | None):
+        """The file as a PageDB document at ``path``, or the one that has it there
+        already. A new one is unfinished: its place is taken, and nothing lists it."""
+        import pagedb
+        try:
+            # name_fields: it is found by its description beside its file name, not by the
+            # PDF's own title, PageDB's default, which is often a number or that of
+            # another file.
+            self._db().configure(max_side=_PAGE_SIDE, name_fields=[f"{_OURS}.description"])
+            place = self._own() if collection_id is None else self._collection(
+                collection_id, "Failed to submit document")
+            return place.add_document(
+                file_path, filename=doc_name, path=path, metadata={_OURS: {}})
         except PageIndexAPIError:
             raise
         except Exception as e:
             raise PageIndexAPIError(
-                f"Failed to submit document: could not read PDF: {e}"
-            ) from e
+                f"Failed to submit document: {e}",
+                status_code=409 if isinstance(e, pagedb.ConflictError) else None) from e
+
+    def _index(self, document, file_path: str, mode: str, metadata: dict | None,
+               collection_id: str | None,
+               cloud_outline: Callable[[str], dict] | None) -> dict[str, Any]:
+        from .utils import remove_fields
+        prefix, doc_id = "Failed to submit document", document.id
+        page_texts = [page.text or "" for page in document]
         if not any(text.strip() for text in page_texts):
             raise PageIndexAPIError(
                 "Failed to submit document: the PDF has no text. All pages are "
                 "blank or scans, and scans need PageIndex Cloud."
             )
-        self._check_fields(metadata, collection_id, "Failed to submit document")
-        if collection_id is None:
-            self._unique_doc_name(doc_name)
-        else:
-            self._place(collection_id, path, doc_name)
-
-        doc_id = "pi-" + uuid.uuid4().hex
-        try:
-            return self._index(doc_id, file_path, doc_name, page_texts, mode,
-                               folder_id, metadata, collection_id, path, cloud_outline)
-        except BaseException:
-            self._store.delete_document(doc_id)
-            raise
-
-    def _index(self, doc_id: str, file_path: str, doc_name: str,
-               page_texts: list[str], mode: str, folder_id: str | None,
-               metadata: dict | None, collection_id: str | None,
-               path: str | None,
-               cloud_outline: Callable[[str], dict] | None) -> dict[str, Any]:
-        from .utils import remove_fields
-        try:
-            # Before the model calls: a PDF the store cannot keep costs none.
-            stored_texts = self._store.add_pdf(doc_id, file_path)
-        except Exception as e:
-            raise PageIndexAPIError(
-                f"Failed to submit document: could not keep the PDF: {e}") from e
-        if stored_texts is not None and len(stored_texts) != len(page_texts):
-            raise PageIndexAPIError(
-                f"Failed to submit document: PageDB reads {len(stored_texts)} "
-                f"pages in the PDF where PyPDF2 reads {len(page_texts)}.")
-
         usage = _usage()
         structure, description, job = self._outlined(
-            "Failed to submit document", file_path, stored_texts or page_texts, usage,
-            cloud_outline)
+            prefix, file_path, page_texts, usage, cloud_outline)
 
-        pages = [{"page_index": i + 1, "markdown": text}
-                 for i, text in enumerate(stored_texts or page_texts)]
-        # Check-then-write under the store lock; the early pre-checks in
-        # submit_document are advisory only.
-        with self._store.lock():
-            try:  # its folder may have been moved meanwhile
-                folder = self._folder_path(folder_id, "")
-            except PageIndexAPIError:  # or deleted
-                folder = ""
-            self._check_fields(metadata, collection_id, "Failed to submit document")
-            placed = {}
-            if collection_id is None:
-                doc_name = self._unique_doc_name(doc_name)
-            else:
-                path = self._place(collection_id, path, doc_name)
-                doc_name = path.rpartition("/")[2]
-                placed = {"path": path}
-            meta = {
-                "id": doc_id,
-                "name": doc_name,
-                "description": description,
-                "status": "completed",
-                "createdAt": _now_iso(),
-                "pageNum": len(page_texts),
-                "folderId": folder or None,
-                "collectionId": collection_id,
-                "metadata": metadata,
-                "mode": mode,
-                **{key: job[key] for key in ("tier", "outline_structure") if job},
-                **placed,
-            }
-            self._store.save_document(
-                doc_id, meta, remove_fields(structure, fields=["text"]), pages)
-        return {"doc_id": doc_id, "name": meta["name"], "usage": usage}
+        with self._lock():
+            self._check_fields(metadata, collection_id, prefix)
+            document, _ = self._find(doc_id)  # as it is now: its folder may have been moved
+            if document is None:
+                raise PageIndexAPIError(
+                    f"{prefix}: it was deleted meanwhile.", status_code=404)
+            document.set_outline(_encodable(remove_fields(structure, fields=["text"])))
+            # Last: from here on the document is there for others.
+            _keep(document, description=description, createdAt=_now_iso(),
+                  metadata=metadata, mode=mode,
+                  **{key: job[key] for key in ("tier", "outline_structure") if job})
+        return {"doc_id": doc_id, "name": document.name, "usage": usage}
 
     def _outlined(self, prefix: str, file_path: str, page_texts: list[str], usage: dict,
                   cloud_outline: Callable[[str], dict] | None,
@@ -288,86 +400,26 @@ class LocalAPI:
         self._check_page_bounds(structure, len(page_texts), prefix)
         return structure, description, job
 
-    def build_outline(self, doc_id: str,
-                      cloud_outline: Callable[[str], dict]) -> dict[str, Any]:
-        """Replaces the document's outline with the one ``cloud_outline`` makes, whose
-        job is returned."""
+    def _replace_outline(self, document, cloud_outline: Callable[[str], dict],
+                         usage: dict) -> None:
         from .utils import remove_fields
-        prefix = "Failed to build outline"
-        meta = self._require_doc(doc_id, prefix)
-        if meta["status"] != "completed":
-            raise PageIndexAPIError(
-                f"{prefix}: the document is {meta['status']}.", status_code=409)
-        pages = self._require_pages(doc_id, prefix)
+        prefix = "Failed to submit document"
         structure, description, job = self._outlined(
-            prefix, str(self._store.pdf(doc_id)), [page["markdown"] for page in pages],
-            _usage(), cloud_outline)
-        with self._store.lock():
+            prefix, str(document.file_path), [page.text or "" for page in document],
+            usage, cloud_outline)
+        with self._lock():
             # As it is now: it may have been moved, or deleted, meanwhile.
-            meta = self._require_doc(doc_id, prefix)
-            self._store.save_document(doc_id, {
-                **meta, "description": description or meta.get("description"),
-                "mode": "cloud", "tier": job["tier"],
-                "outline_structure": job["outline_structure"],
-            }, remove_fields(structure, fields=["text"]), pages)
-        return job
-
-    def _place(self, collection_id: str, path: str | None, name: str,
-               prefix: str = "Failed to submit document", moved: str | None = None) -> str:
-        """The path a file takes in a collection. The last part of it is its file name,
-        numbered when taken, unless ``path`` has it: ``path`` may be a folder, ending in
-        "/", or None. Refused is a path a document is at, and one that is a folder where
-        a document is or a document where a folder is. ``moved`` is the ID of a document
-        that is moved: where it is now is free."""
-        documents = self._documents_in(collection_id)
-        paths = {_path(meta) for meta in documents if meta["id"] != moved}
-        if path is None or path.endswith("/"):
-            folder = (path or "").lstrip("/")
-            taken = {other[len(folder):].partition("/")[0] for other in paths
-                     if other.startswith(folder)}
-            if path is None:
-                return self._unique_doc_name(name, taken, prefix, moved)
-            path = folder + self._numbered(name, taken, prefix)
-        if path in paths:
-            raise PageIndexAPIError(
-                f"{prefix}: {path!r} is already a document in this collection.",
-                status_code=409)
-        if any(other.startswith(f"{path}/") for other in paths):
-            raise PageIndexAPIError(
-                f"{prefix}: {path!r} is a folder in this collection.", status_code=409)
-        for other in map(_path, documents):
-            if path.startswith(f"{other}/"):
-                raise PageIndexAPIError(
-                    f"{prefix}: {other!r} is a document in this collection, so it "
-                    "cannot hold one.", status_code=409)
-        return path
-
-    def _unique_doc_name(self, name: str, others: Iterable[str] = (),
-                         prefix: str = "Failed to submit document",
-                         moved: str | None = None) -> str:
-        """Mirror the cloud upload: a name the library has is numbered. ``others``
-        are the names it cannot have either: those at the top of its collection."""
-        return self._numbered(name, {
-            meta.get("name") for meta in self._store.list_metas()
-            if meta["id"] != moved}.union(others), prefix)
-
-    @staticmethod
-    def _numbered(name: str, taken: "set[str]", prefix: str) -> str:
-        """``name``, with _1.._99 appended when taken; beyond that it is refused."""
-        if name not in taken:
-            return name
-        for num in range(1, 100):
-            candidate = truncate_filename(name, suffix=f"_{num}")
-            if candidate not in taken:
-                return candidate
-        raise PageIndexAPIError(
-            f"{prefix}: Too many files with similar names. "
-            "Please use a different file name."
-        )
+            document, _ = self._require_doc(document.id, prefix)
+            ours = _ours(document)
+            document.set_outline(_encodable(remove_fields(structure, fields=["text"])))
+            _keep(document, **{
+                "createdAt": document.created_at, **ours,
+                "description": description or ours.get("description"), "mode": "cloud",
+                "tier": job["tier"], "outline_structure": job["outline_structure"]})
 
     @staticmethod
     def _check_page_bounds(structure: list, page_count: int, prefix: str) -> None:
-        """The tree (pdfium) and stored pages (PyPDF2) come from different
+        """The tree (pdfium) and stored pages (PageDB) come from different
         parsers; a span outside 1..page_count IndexErrors every later read."""
         stack = list(structure)
         while stack:
@@ -381,22 +433,6 @@ class LocalAPI:
                     f"{page_count} readable pages."
                 )
             stack.extend(node.get("nodes") or [])
-
-    @staticmethod
-    def _extract_page_texts(file_path: str) -> list[str]:
-        import PyPDF2
-        with open(file_path, "rb") as f:
-            reader = PyPDF2.PdfReader(f)
-            read = len(reader.pages)
-            listed = _pages_listed(reader.trailer["/Root"]["/Pages"])
-            if read != listed:  # the pages after one left out would be numbered wrong
-                raise PageIndexAPIError(
-                    f"Failed to submit document: only {read} of the {listed} pages "
-                    "the PDF lists can be read.")
-            # PyPDF2 decodes broken ToUnicode maps with surrogatepass; lone
-            # surrogates would crash every utf-8 JSON save downstream.
-            return [_scrub_surrogates(page.extract_text() or "")
-                    for page in reader.pages]
 
     def _index_flash(self, file_path: str,
                      outline: dict | None = None) -> tuple[list, str | None]:
@@ -431,35 +467,18 @@ class LocalAPI:
 
     # ── tree / ocr ──
 
-    def _load_tree_with_text(self, doc_id: str, error_prefix: str) -> list:
-        """Each node's own text (see utils.own_pages)."""
-        from .utils import add_node_text
-        structure = self._require_data(
-            self._store.get_tree(doc_id), error_prefix)
-        pages = self._require_pages(doc_id, error_prefix)
-        pdf_pages = [(p.get("markdown", ""), 0) for p in pages]
-        add_node_text(structure, pdf_pages)
-        return structure
-
-    def get_tree(self, doc_id: str, node_summary: bool = False,
-                 include_text: bool = True) -> dict[str, Any]:
-        meta = self._require_doc(doc_id, "Failed to get tree result")
-        if include_text:
-            structure = self._load_tree_with_text(doc_id, "Failed to get tree result")
-        else:
-            structure = self._require_data(
-                self._store.get_tree(doc_id), "Failed to get tree result")
-        result = [_format_tree_node(node, node_summary) for node in structure]
-        return self._completed_envelope(doc_id, result, meta)
+    def get_tree(self, doc_id: str) -> list:
+        """The document's tree as it is kept, with its summaries."""
+        return _tree(self._require_doc(doc_id, "Failed to get tree result")[0])
 
     def get_outline(self, doc_id: str, format: str = "json") -> dict[str, Any]:
         """The document's tree as an outline, in the cloud's shape: as the cloud made
         it, or flat unless a heading has one below it."""
         from .utils import outline_headings, outline_text
-        meta = self._require_doc(doc_id, "Failed to get outline")
-        outline = list(outline_headings(self._require_data(
-            self._store.get_tree(doc_id), "Failed to get outline")))
-        structure = meta.get("outline_structure") or (
+        document, _ = self._require_doc(doc_id, "Failed to get outline")
+        ours = _ours(document)
+        outline = list(outline_headings(_tree(document)))
+        structure = ours.get("outline_structure") or (
             "hierarchical" if any(h["level"] > 1 for h in outline) else "flat")
         flat = structure == "flat"
         if flat:
@@ -469,91 +488,50 @@ class LocalAPI:
             "status": "completed",
             "index_status": "completed",
             "outline_structure": structure,
-            "tier": meta.get("tier"),
+            "tier": ours.get("tier"),
             "result": {
-                "pages": meta.get("pageNum"),
+                "pages": document.page_count,
                 "outline": (outline_text(outline, flat)
                             if format == "text" else outline),
             },
         }
 
     def get_ocr(self, doc_id: str, format: str = "page") -> dict[str, Any]:
-        if format not in ["page", "node", "raw"]:
-            raise ValueError("Format parameter must be 'page', 'node', or 'raw'")
-        meta = self._require_doc(doc_id, "Failed to get OCR result")
-        if format == "node":
-            result: Any = []
-            def _walk(nodes, level):
-                for node in nodes:
-                    result.append({
-                        "title": node.get("title", ""),
-                        "level": level,
-                        "page_index": node.get("start_index"),
-                        "text": node.get("text", ""),
-                    })
-                    _walk(node.get("nodes") or [], level + 1)
-            _walk(self._load_tree_with_text(doc_id,
-                                           "Failed to get OCR result"), 1)
-        else:
-            pages = self._require_pages(doc_id, "Failed to get OCR result")
-            if format == "page":
-                result = pages
-            else:  # raw
-                result = "\n\n".join(p.get("markdown", "") for p in pages)
-        return self._completed_envelope(doc_id, result, meta)
-
-    @staticmethod
-    def _require_data(data, error_prefix: str):
-        if data is None:
-            raise PageIndexAPIError(f"{error_prefix}: stored document data is unreadable.")
-        return data
-
-    def _require_pages(self, doc_id: str, error_prefix: str) -> list:
-        pages = self._require_data(self._store.get_pages(doc_id), error_prefix)
-        if not pages:
-            raise PageIndexAPIError(
-                f"{error_prefix}: stored document has no page content.")
-        return pages
-
-    def _completed_envelope(self, doc_id: str, result, meta: dict) -> dict[str, Any]:
+        """The document's pages; ``format`` is the cloud's, here always "page"."""
+        document, _ = self._require_doc(doc_id, "Failed to get page content")
         return {
-            "doc_id": doc_id,
+            "doc_id": document.id,
             "status": "completed",
             "retrieval_ready": True,
-            "result": result,
-            "metadata": meta.get("metadata"),
+            "result": [{"page_index": page.number, "markdown": page.text or ""}
+                       for page in document],
+            "metadata": _ours(document).get("metadata"),
             "features": {},
         }
 
     # ── document management ──
 
-    def _require_doc(self, doc_id: str, error_prefix: str) -> dict:
-        meta = self._store.get_meta(doc_id)
-        if meta is None:
-            raise PageIndexAPIError(
-                f"{error_prefix}: Document not found.", status_code=404)
-        return meta
+    def _shown(self, metas: list[dict]) -> list[dict[str, Any]]:
+        id_of = self._folder_ids()
+        return [{**{key: meta[key] for key in
+                    ("id", "name", "description", "status", "createdAt", "pageNum",
+                     "collectionId", "metadata")},
+                 "folderId": id_of(meta["folder"]), "path": meta["path"],
+                 # Of a document whose processing, by another program, failed.
+                 **({"error": meta["error"]} if meta["error"] else {})} for meta in metas]
 
     def get_document(self, doc_id: str) -> dict[str, Any]:
-        meta = self._store.get_meta(doc_id)
-        if meta is None:
-            raise PageIndexAPIError(
-                "Failed to get document metadata: Document not found",
-                status_code=404)
-        return {**{key: meta.get(key) for key in
-                   ("id", "name", "description", "status", "createdAt", "pageNum",
-                    "collectionId", "metadata")},
-                "folderId": self._folder_ids()(meta.get("folderId")),
-                "path": _path(meta),
-                **({"error": meta["error"]} if meta.get("error") else {})}
+        return self._shown([_meta(*self._require_doc(
+            doc_id, "Failed to get document metadata"))])[0]
 
-    def page_image(self, doc_id: str, page: int,
-                   box: Sequence[float] | None = None) -> bytes:
+    def get_page_image(self, doc_id: str, page: int,
+                       box: Sequence[float] | None = None) -> bytes:
         prefix = "Failed to get page image"
-        pages = self._require_doc(doc_id, prefix)["pageNum"]
-        if type(page) is not int or not 1 <= page <= pages:
+        document, _ = self._require_doc(doc_id, prefix)
+        if type(page) is not int or not 1 <= page <= document.page_count:
             raise PageIndexAPIError(
-                f"{prefix}: the document has pages 1 to {pages}, not {page!r}.")
+                f"{prefix}: the document has pages 1 to {document.page_count}, "
+                f"not {page!r}.")
         if box is not None:
             try:
                 x0, y0, x1, y1 = box = tuple(map(float, box))
@@ -563,30 +541,62 @@ class LocalAPI:
                 raise PageIndexAPIError(
                     f"{prefix}: box takes 4 fractions of the page, x0 < x1 and y0 < y1.")
         try:
-            return self._store.draw(doc_id, page, box, **_LARGE)[0]
+            return document.get_page(page).render(region=box, format="jpeg", **_LARGE).data
         except Exception as e:
             raise PageIndexAPIError(f"{prefix}: {e}") from e
 
     def draw(self, doc_id: str, page: int, box=None) -> tuple[bytes, str]:
         """A page's picture for a model, and its media type: a whole page at the
         size the cloud's chat sees one, a part of it larger."""
-        return self._store.draw(doc_id, page, box, **({} if box is None else _LARGE))
+        row = self._require_doc(doc_id, "Failed to draw the page")[0].get_page(page)
+        if box is not None:
+            picture = row.render(region=box, format="jpeg", **_LARGE)
+        elif row.read_as == "image":
+            picture = row.image  # stored when the document was added
+        else:
+            picture = row.render(max_side=_PAGE_SIDE, format="jpeg")
+        return picture.data, picture.media_type
 
     def picture_pages(self, doc_id: str) -> list[int]:
-        return self._store.picture_pages(doc_id)
+        document, _ = self._require_doc(doc_id, "Failed to read the pages")
+        return [page.number for page in document if page.read_as == "image"]
 
     def outline_building(self, doc_id: str) -> bool:
-        return self._store.outline_building(doc_id)
+        document, _ = self._find(doc_id)
+        return document is not None and any(
+            stage["name"] == _OUTLINE_STAGE and stage["status"] in ("pending", "running")
+            for stage in document.get_stages())
 
     def search(self, questions: list[str], doc_ids: list[str]) -> list:
         """Per question, the pages of these documents that have its words, best
         first, as (doc_id, page, score)."""
-        return self._store.search(questions, doc_ids)
+        places = self._holding(doc_ids)
+        for place in places[1:]:
+            # Into the index first: a score depends on all that is in it.
+            place.bm25_search_pages("", doc_ids=doc_ids)
+        # No limit: a range of pages may be picked from these, and none be of the best.
+        return [sorted(((hit.doc_id, hit.page, hit.score) for place in places
+                        for hit in place.bm25_search_pages(without_common_words(question),
+                                                           doc_ids=doc_ids, limit=sys.maxsize)),
+                       key=lambda hit: -hit[2])
+                for question in questions]
 
     def search_names(self, questions: list[str], doc_ids: list[str]) -> list:
         """Per question, those of these documents whose file names have its words,
         as {doc_id: score}."""
-        return self._store.search_names(questions, doc_ids)
+        places = self._holding(doc_ids)
+        for place in places[1:]:
+            place.bm25_search_names("", doc_ids=doc_ids)
+        return [{doc_id: score for place in places
+                 for doc_id, score in place.bm25_search_names(
+                     without_common_words(question), doc_ids=doc_ids, limit=sys.maxsize)}
+                for question in questions]
+
+    def _holding(self, doc_ids: list[str]) -> list:
+        """The PageDB collections that have any of these documents: a search is of one."""
+        wanted = set(doc_ids)
+        return [place for place in self._places().values() if wanted and not
+                wanted.isdisjoint(document.id for document in place.list_documents())]
 
     @property
     def relevance_search(self) -> bool:
@@ -598,13 +608,10 @@ class LocalAPI:
         """How likely each page from ``first`` to ``last`` is to help answer each
         question, and the pages that could not be judged."""
         from .local_relevance_search import scores
-        pictured = set(self.picture_pages(doc_id))
+        document, _ = self._require_doc(doc_id, "Failed to search pages")
         return scores(self._search_api, "page", "page", questions, (
-            {"page": page["page_index"],
-             "text": (page.get("markdown") or "")[:_JUDGED_PAGE_CHARACTERS],
-             **self._picture(doc_id, page["page_index"], pictured)}
-            for page in self._require_pages(doc_id, "Failed to search pages")
-            if first <= page["page_index"] <= last))
+            {"page": page.number, "text": (page.text or "")[:_JUDGED_PAGE_CHARACTERS],
+             **self._picture(page)} for page in document.get_page(range(first, last + 1))))
 
     def judge_documents(self, documents: list[dict], questions: list[str],
                         ) -> tuple[dict[str, list[float]], list[str]]:
@@ -614,29 +621,30 @@ class LocalAPI:
         from .local_relevance_search import scores
 
         def sent(document: dict) -> dict[str, Any]:
-            pages = (self._store.get_pages(document["id"]) or [])[:_JUDGED_DOCUMENT_PAGES]
-            texts = ((page.get("markdown") or "").strip() for page in pages)
+            pages = self._require_doc(document["id"], "Failed to search documents")[0].get_page(
+                range(1, min(document["pageNum"], _JUDGED_DOCUMENT_PAGES) + 1))
+            texts = ((page.text or "").strip() for page in pages)
             return {"id": document["id"], "name": document["name"],
                     "metadata": document.get("metadata"),
                     "text": "\n\n".join(filter(None, texts))[:_JUDGED_DOCUMENT_CHARACTERS],
-                    **self._picture(document["id"], 1, self.picture_pages(document["id"]))}
+                    **self._picture(pages[0])}
         return scores(self._search_api, "document", "id", questions, map(sent, documents))
 
-    def _picture(self, doc_id: str, page: int, pictured) -> dict[str, str]:
-        """The page's picture to send, when it is one of ``pictured``."""
-        return ({"image": base64.b64encode(self.draw(doc_id, page)[0]).decode()}
-                if page in pictured else {})
+    def _picture(self, page) -> dict[str, str]:
+        """The page's picture to send, when it is one."""
+        return ({"image": base64.b64encode(page.image.data).decode()}
+                if page.read_as == "image" else {})
 
     def beginning(self, doc_id: str) -> str:
         """The first page's text on one line, "" when it has none."""
-        pages = self._store.get_pages(doc_id) or [{}]
-        return " ".join((pages[0].get("markdown") or "").split())
+        page = self._require_doc(doc_id, "Failed to read the document")[0].get_page(1)
+        return " ".join((page.text or "").split())
 
     def passages(self, doc_id: str, question: str, pages: list[int]) -> dict[int, str]:
         """Where each of these pages has the question's words, by page number."""
+        document, _ = self._require_doc(doc_id, "Failed to search pages")
         return passages(question, {
-            page["page_index"]: page.get("markdown") or ""
-            for page in self._store.get_pages(doc_id) if page["page_index"] in pages})
+            page.number: page.text or "" for page in document.get_page(pages)})
 
     def update_document(self, doc_id: str, metadata: dict | None = None,
                         folder_id: str | None = None, collection_id: str | None = None,
@@ -649,85 +657,52 @@ class LocalAPI:
                 status_code=400)
         if path is not None:
             path = _place_named(path, prefix)
-        changes: dict[str, Any] = {}
-        with self._store.lock():
-            meta = self._require_doc(doc_id, prefix)
+        with self._lock():
+            document, held = self._require_doc(doc_id, prefix)
+            kept = _ours(document).get("metadata")
+            place, target = held, document.path
             if folder_id is not None:
-                changes["folderId"] = self._folder_path(folder_id, prefix) or None
-                if meta.get("collectionId"):
-                    changes.update(collectionId=None, path=None, name=self._unique_doc_name(
-                        meta["name"], prefix=prefix, moved=doc_id))
-            elif path is not None or collection_id not in (None, meta.get("collectionId")):
-                self._require_collection(collection_id, prefix)
-                path = self._place(collection_id, path, meta["name"], prefix, doc_id)
-                changes.update(folderId=None, collectionId=collection_id, path=path,
-                               name=path.rpartition("/")[2])
+                place, target = None, f"{self._folder_path(folder_id, prefix)}/"
+            elif path is not None or collection_id not in (None, held):
+                place, target = collection_id, path or "/"
             if metadata is not None:
                 _check_metadata(metadata, prefix)
-                changes["metadata"] = {
-                    key: value for key, value in
-                    {**(meta.get("metadata") or {}), **metadata}.items()
-                    if value is not None}
-            meta = {**meta, **changes}
-            self._check_fields(meta.get("metadata"), meta.get("collectionId"), prefix)
-            self._store.update_meta(doc_id, **changes)
-        return {"doc_id": doc_id, "metadata": meta.get("metadata"),
-                "folderId": self._folder_ids()(meta.get("folderId")),
-                "collectionId": meta.get("collectionId"),
-                "path": _path(meta)}
+                kept = {key: value for key, value in {**(kept or {}), **metadata}.items()
+                        if value is not None}
+            self._check_fields(kept, place, prefix)
+            if (place, target) != (held, document.path):
+                left = document.path.rpartition("/")[0]
+                document = (self._own() if place is None else self._collection(
+                    place, prefix)).move_document(doc_id, target)
+                self._drop_emptied(held, left)
+            if metadata is not None:
+                _keep(document, **{**document.metadata.get(_OURS, {}), "metadata": kept})
+            shown, = self._shown([_meta(document, place)])
+        return {"doc_id": doc_id, **{key: shown[key] for key in (
+            "metadata", "folderId", "collectionId", "path")}}
 
-    def convert_to_pagedb(self, files_dir: str | None = None) -> dict[str, Any]:
-        """``files_dir`` is a folder with the submitted files the library did not keep."""
-        from . import pagedb_store
-        prefix = "Failed to convert the library"
-        if not isinstance(self._store, DocStore):
-            return {"document_count": 0}
-        if not pagedb_store.installed():
-            raise PageIndexAPIError(f"{prefix}: PageDB is not installed: pip install pagedb")
-        if files_dir is not None and not Path(files_dir).expanduser().is_dir():
-            raise PageIndexAPIError(f"{prefix}: no folder at {files_dir}")
-        with self._store.lock():
-            store, metas = open_store(self._store._root), []
-            if isinstance(store, DocStore):  # another process may have converted it
-                metas = store.list_metas()
-                given = [(sanitize_filename(path.name), path)
-                         for path in sorted(Path(files_dir).expanduser().rglob("*"))
-                         if path.suffix.lower() == ".pdf"] if files_dir is not None else []
-                found = {meta["id"]: self._pdf_of(meta, given, prefix) for meta in metas}
-                missing = [_path(meta) for meta in metas if found[meta["id"]] is None]
-                if missing:
-                    raise PageIndexAPIError(
-                        f"{prefix}: PageDB keeps the PDFs, and the library does not have "
-                        f"those of {len(missing)} of its documents, submitted before PDFs "
-                        "were kept. Pass the folder they are in as files_dir=, under the names "
-                        "and with the pages they were submitted with, or delete these "
-                        f"documents first: {', '.join(missing[:20])}"
-                        + (", …" if missing[20:] else ""))
-                store = pagedb_store.convert(store, found)
-            self._store = store
-        return {"document_count": len(metas)}
+    def _remove(self, doc_id: str) -> bool:
+        document, collection_id = self._find(doc_id)
+        if document is None:
+            return False
+        deleted = self._places()[collection_id].delete_document(doc_id)
+        self._drop_emptied(collection_id, document.path.rpartition("/")[0])
+        return deleted
 
-    def _pdf_of(self, meta: dict, given: "list[tuple[str, Path]]",
-                prefix: str) -> Path | None:
-        """The document's PDF: the library's own, or the one of those given that has its
-        name, numbered or not, and its pages."""
-        try:
-            return self._store.pdf(meta["id"])
-        except PageIndexAPIError:
-            pass  # submitted before PDFs were kept
-        number = re.search(r"_\d{1,2}(?=\.pdf$)", meta["name"], re.IGNORECASE)
-        pages = [page["markdown"] for page in self._require_pages(meta["id"], prefix)]
-        for name, path in given:
-            if meta["name"] in (name, number and truncate_filename(name, suffix=number[0])):
-                try:
-                    if self._extract_page_texts(str(path)) == pages:
-                        return path
-                except Exception:
-                    continue  # one that cannot be read is not the one submitted
-        return None
+    def _drop_emptied(self, collection_id: str | None, folder: str) -> None:
+        """A collection has the folders its documents' paths name and no other: PageDB
+        keeps a folder that was emptied, where a document could not go."""
+        import pagedb
+        if collection_id is not None:
+            try:
+                while folder:
+                    self._places()[collection_id].delete_folder(folder, recursive=False)
+                    folder = folder.rpartition("/")[0]
+            except (pagedb.ConflictError, pagedb.NotFoundError):
+                pass  # it has documents still, or another program took it away
 
     def delete_document(self, doc_id: str) -> dict[str, Any]:
-        if not self._store.delete_document(doc_id):
+        if not self._remove(doc_id):
             raise PageIndexAPIError(
                 "Failed to delete document: Document not found.", status_code=404)
         return {"message": "Document deleted successfully."}
@@ -753,42 +728,30 @@ class LocalAPI:
             meets = _filter(metadata_filter) if metadata_filter not in (None, {}) else None
         except ValueError as e:
             raise PageIndexAPIError(f"{prefix}: {e}", status_code=400) from e
-        metas = sorted(self._store.list_metas(), reverse=True,
-                       key=lambda m: m.get("createdAt") or "")
         if collection_id is not None:
             if folder_id is not None:
                 raise PageIndexAPIError(
                     f"{prefix}: collection_id cannot be combined with folder_id.",
                     status_code=400)
-            self._require_collection(collection_id, prefix)
-            metas = [m for m in metas if m.get("collectionId") == collection_id]
-            if path is not None:  # the folder's documents, or the one document at it
+            if path is None:
+                metas = self._documents_in(collection_id, prefix)
+            else:  # the folder's documents, or the one document at it
                 place = _collection_path(path, prefix)
-                metas = [m for m in metas if _path(m) == place
-                         or _in_folder(_path(m).rpartition("/")[0], place, recursive)]
+                metas = self._documents_in(collection_id, prefix, place, recursive) or [
+                    meta for meta in self._documents_in(collection_id, prefix)
+                    if meta["path"] == place]
+        elif folder_id is not None:
+            own = {key: place for key, place in self._places().items() if key is None}
+            metas = self._listed(own, folder, recursive)
+        else:
+            metas = self._listed()
         if name is not None:
-            metas = [m for m in metas if m.get("name") == name]
-        if folder_id is not None:
-            metas = [m for m in metas if not m.get("collectionId")
-                     and _in_folder(m.get("folderId"), folder, recursive)]
+            metas = [m for m in metas if m["name"] == name]
         if meets is not None:
-            metas = [m for m in metas if meets(m.get("metadata") or {})]
-        id_of = self._folder_ids()
-        documents = [{
-            "id": m.get("id"),
-            "name": m.get("name"),
-            "description": m.get("description"),
-            "status": m.get("status"),
-            "createdAt": m.get("createdAt"),
-            "pageNum": m.get("pageNum", 0),
-            "folderId": id_of(m.get("folderId")),
-            "collectionId": m.get("collectionId"),
-            "path": _path(m),
-            "metadata": m.get("metadata"),
-            "features": {},
-            # Of a document whose processing, by another program, failed.
-            **({"error": m["error"]} if m.get("error") else {}),
-        } for m in metas[offset:offset + limit]]
+            metas = [m for m in metas if meets(m["metadata"] or {})]
+        metas.sort(key=lambda m: m["createdAt"], reverse=True)
+        documents = [{**document, "features": {}}
+                     for document in self._shown(metas[offset:offset + limit])]
         return {
             "documents": documents,
             "total": len(metas),
@@ -798,17 +761,27 @@ class LocalAPI:
 
     # ── folders ──
 
-    def _folder_ids(self) -> Callable[[str | None], str | None]:
+    def _folders(self) -> dict[str, dict]:
+        """The library's folders by path, sorted: each with its ID and metadata, and its
+        folders and documents, as PageDB's folder tree has them."""
+        def under(tree):
+            for folder in tree["folders"].values():
+                yield folder["path"], folder
+                yield from under(folder)
+        own = self._places().get(None)
+        return {} if own is None else dict(sorted(under(own.get_folder_tree())))
+
+    def _folder_ids(self) -> Callable[[str], str | None]:
         """Gives a folder's ID for its path, None for the library root's."""
-        folders = cache(self._store.folders)
-        return lambda path: folders().get(path, {}).get("id") if path else None
+        folders = cache(self._folders)
+        return lambda path: folders()[path]["id"] if path in folders() else None
 
     def _folder_path(self, folder_id: str | None, error_prefix: str) -> str:
         """The folder's path, "" for the library root, once it is there."""
         if folder_id in (None, "", "root"):
             return ""
-        for path, row in self._store.folders().items():
-            if row["id"] == folder_id:
+        for path, folder in self._folders().items():
+            if folder["id"] == folder_id:
                 return path
         raise PageIndexAPIError(
             f"{error_prefix}: Folder not found: {folder_id!r}.", status_code=404)
@@ -816,13 +789,14 @@ class LocalAPI:
     def create_folder(self, name: str, description: str | None = None,
                       parent_folder_id: str | None = None) -> dict[str, Any]:
         prefix = "Failed to create folder"
-        with self._store.lock():
+        with self._lock():
             path = self._folder_named(name, parent_folder_id, prefix)
-            if path in self._store.folders():
+            if path in self._folders():
                 raise PageIndexAPIError(
                     f"{prefix}: {path!r} already exists.", status_code=400)
             folder_id = "fld-" + uuid.uuid4().hex
-            self._store.create_folder(path, {"id": folder_id, "description": description})
+            self._own().create_folder(
+                path, id=folder_id, metadata=_encodable({"description": description}))
         return {"folder": next(folder for folder in self.list_folders()["folders"]
                                if folder["id"] == folder_id)}
 
@@ -832,7 +806,7 @@ class LocalAPI:
             name = validate_folder_name(name)
         except ValueError as e:
             raise PageIndexAPIError(f"{prefix}: {e}") from e
-        path = "/".join(filter(None, (self._folder_path(parent_folder_id, prefix), name)))
+        path = _joined_path(self._folder_path(parent_folder_id, prefix), name)
         if path == "root":
             raise PageIndexAPIError(f'{prefix}: "root" names the library root.')
         return path
@@ -842,7 +816,7 @@ class LocalAPI:
                       parent_folder_id: str | None = None) -> dict[str, Any]:
         """``parent_folder_id`` is "root" for the library root."""
         prefix = "Failed to update folder"
-        with self._store.lock():
+        with self._lock():
             source = self._folder_path(folder_id, prefix)
             if not source:
                 raise PageIndexAPIError(f"{prefix}: the library root is not a folder.")
@@ -851,21 +825,21 @@ class LocalAPI:
             target = source if name is parent_folder_id is None else self._folder_named(
                 old_name if name is None else name,
                 id_of(parent) if parent_folder_id is None else parent_folder_id, prefix)
-            row = self._store.folders()[source]
+            metadata = self._folders()[source]["metadata"]
             if target != source:
-                if _in_folder(target, source, True):
+                if _in_folder(target, source):
                     raise PageIndexAPIError(
                         f"{prefix}: a folder cannot be moved into itself.", status_code=400)
-                if target in self._store.folders():
+                if target in self._folders():
                     raise PageIndexAPIError(
                         f"{prefix}: {target!r} already exists.", status_code=409)
-                self._store.move_folder(source, target)
+                self._own().move_folder(source, target)
             if description is not None:
-                row = {**row, "description": description}
-                self._store.save_folder(target, row)
+                metadata = {**metadata, "description": description}
+                self._own().set_folder_metadata(target, _encodable(metadata))
         return {"folder": {
             "id": folder_id, "name": target.rpartition("/")[2],
-            "description": row.get("description"),
+            "description": metadata.get("description"),
             "parent_folder_id": id_of(parent) if parent_folder_id is None else (
                 None if parent_folder_id == "root" else parent_folder_id)}}
 
@@ -876,47 +850,44 @@ class LocalAPI:
         if not source or not target:
             raise PageIndexAPIError(
                 f"{prefix}: a collection's top is not a folder.", status_code=400)
-        with self._store.lock():
-            self._require_collection(collection_id, prefix)
-            documents = sum(_in_folder(_path(meta).rpartition("/")[0], source, True)
-                            for meta in self._documents_in(collection_id))
+        with self._lock():
+            documents = len(self._documents_in(collection_id, prefix, source))
             if not documents:
                 raise PageIndexAPIError(
                     f"{prefix}: no folder at path {source!r} in this collection.",
                     status_code=404)
             if target != source:
-                if _in_folder(target, source, True):
+                if _in_folder(target, source):
                     raise PageIndexAPIError(
                         f"{prefix}: a folder cannot be moved into itself.", status_code=400)
-                self._place(collection_id, target, "", prefix)
-                self._store.move_folder(source, target, collection_id)
+                if self._documents_in(collection_id, prefix, target):
+                    raise PageIndexAPIError(
+                        f"{prefix}: {target!r} already exists.", status_code=409)
+                self._collection(collection_id, prefix).move_folder(source, target)
+                self._drop_emptied(collection_id, source.rpartition("/")[0])
         return {"collection_id": collection_id, "path": target,
                 "document_count": documents}
 
     def list_folders(self, parent_folder_id: str | None = None) -> dict[str, Any]:
         parent = self._folder_path(parent_folder_id, "Failed to list folders")
-        rows = self._store.folders()
-        files = Counter(meta.get("folderId") for meta in self._store.list_metas())
-        children = Counter(path.rpartition("/")[0] for path in rows)
         id_of = self._folder_ids()
         folders = [{
-            "id": row["id"],
+            "id": folder["id"],
             "name": path.rpartition("/")[2],
-            "description": row.get("description"),
+            "description": folder["metadata"].get("description"),
             "parent_folder_id": id_of(path.rpartition("/")[0]),
             "created_at": None,
             "updated_at": None,
-            "file_count": files[path],
-            "children_count": children[path],
-        } for path, row in rows.items()
+            "file_count": len(folder["documents"]),
+            "children_count": len(folder["folders"]),
+        } for path, folder in self._folders().items()
             if parent_folder_id is None or path.rpartition("/")[0] == parent]
         return {"folders": folders, "total": len(folders)}
 
     def list_collection_folders(self, collection_id: str) -> dict[str, Any]:
-        self._require_collection(collection_id, "Failed to list folders")
         counts: Counter = Counter()
-        for meta in self._documents_in(collection_id):
-            folder = _path(meta).rpartition("/")[0]
+        for meta in self._documents_in(collection_id, "Failed to list folders"):
+            folder = meta["folder"]
             while folder:
                 counts[folder] += 1
                 folder = folder.rpartition("/")[0]
@@ -925,37 +896,27 @@ class LocalAPI:
 
     def delete_folder(self, folder_id: str) -> dict[str, Any]:
         prefix = "Failed to delete folder"
-        with self._store.lock():
+        with self._lock():
             folder = self._folder_path(folder_id, prefix)
             if not folder:
                 raise PageIndexAPIError(f"{prefix}: the library root is not a folder.")
-            documents = sum(_in_folder(meta.get("folderId"), folder, True)
-                            for meta in self._store.list_metas())
-            folders = sum(_in_folder(path, folder, True) for path in self._store.folders())
-            self._store.delete_folder(folder)
+            folders = sum(_in_folder(path, folder) for path in self._folders())
+            documents = self._own().delete_folder(folder, recursive=True)
         return {"folder_id": folder_id, "deleted": True, "deleted_documents": documents,
                 "deleted_folders": folders, "surviving_folders": 0}
 
     # ── collections ──
 
-    def _require_collection(self, collection_id: str, error_prefix: str) -> None:
-        if collection_id not in self._store.collections():
-            raise PageIndexAPIError(
-                f"{error_prefix}: Collection not found: {collection_id!r}.",
-                status_code=404)
-
     def _check_fields(self, metadata: dict | None, collection_id: str | None,
                       error_prefix: str) -> None:
         """That a document's collection is there, and that its metadata has only the
-        fields declared for its place, of their types. In a collection with none
-        declared, each value is of the type which the documents there have it in."""
-        if collection_id is not None:
-            self._require_collection(collection_id, error_prefix)
-        declared = self._declared(collection_id)
-        if declared is None and collection_id is None:
+        fields declared for it, of their types. In a collection with none declared,
+        each value is of the type which the documents there have it in."""
+        if collection_id is None:
             return
-        fields = (_fields(self._documents_in(collection_id)) if declared is None
-                  else declared)
+        declared = self._collection(collection_id, error_prefix).metadata.get("fields")
+        fields = (_fields(self._documents_in(collection_id, error_prefix))
+                  if declared is None else declared)
         for key, value in (metadata or {}).items():
             if declared is not None and key not in declared:
                 raise PageIndexAPIError(
@@ -969,37 +930,41 @@ class LocalAPI:
                     f"{wanted or 'string, number or boolean'}, got "
                     f"{type(value).__name__}", status_code=400)
 
-    def _documents_in(self, collection_id: str) -> list[dict]:
-        return [meta for meta in self._store.list_metas()
-                if meta.get("collectionId") == collection_id]
+    def _documents_in(self, collection_id: str, error_prefix: str, folder: str = "",
+                      recursive: bool = True) -> list[dict]:
+        return self._listed({collection_id: self._collection(collection_id, error_prefix)},
+                            folder, recursive)
 
-    def create_collection(self, name: str,
-                          description: str | None = None) -> dict[str, Any]:
-        with self._store.lock():
+    def create_collection(self, name: str, description: str | None = None,
+                          fields: dict | None = None) -> dict[str, Any]:
+        prefix = "Failed to create collection"
+        _check_declaration(fields or {}, prefix)
+        with self._lock():
             collection_id = "col-" + uuid.uuid4().hex
-            row = {"name": self._collection_name(
-                name, collection_id, "Failed to create collection"),
-                "description": description}
-            self._store.save_collection(collection_id, {**row, "createdAt": _now_iso()})
-        return {"collection": {"id": collection_id, **row}}
+            name = self._collection_name(name, collection_id, prefix)
+            self._own()  # the older of the two, should this one have the folder's name
+            self._db().create_collection(name, id=collection_id, metadata=_encodable({
+                "description": description, "createdAt": _now_iso(),
+                **({} if fields is None else {"fields": fields})}))
+        return {"collection": {"id": collection_id, "name": name,
+                               "description": description}}
 
     def update_collection(self, collection_id: str, name: str | None = None,
                           description: str | None = None) -> dict[str, Any]:
         prefix = "Failed to update collection"
-        with self._store.lock():
-            self._require_collection(collection_id, prefix)
-            row = dict(self._store.collections()[collection_id])
+        with self._lock():
+            place = self._collection(collection_id, prefix)
             if name is not None:
-                row["name"] = self._collection_name(name, collection_id, prefix)
-            if description is not None:
-                row["description"] = description
-            self._store.save_collection(collection_id, row)
-        return {"collection": {"id": collection_id, "name": row["name"],
-                               "description": row["description"]}}
+                name = self._collection_name(name, collection_id, prefix)
+            place = self._db().update_collection(
+                collection_id, name=name, metadata=None if description is None else
+                _encodable({**place.metadata, "description": description}))
+        return {"collection": {"id": collection_id, "name": place.name,
+                               "description": place.metadata.get("description")}}
 
     def _collection_name(self, name: str, collection_id: str, error_prefix: str) -> str:
         """``name`` as the collection takes it, once no other collection has it."""
-        name = name.strip()
+        name = _encodable(name.strip())
         if not 1 <= len(name) <= 255:
             raise PageIndexAPIError(
                 f"{error_prefix}: name must be 1-255 characters.", status_code=400)
@@ -1012,126 +977,59 @@ class LocalAPI:
 
     def collection_names(self) -> dict[str, str]:
         """Each collection's name, by its id."""
-        return {key: row["name"] for key, row in self._store.collections().items()}
+        return {key: place.name for key, place in self._places().items() if key}
 
     def list_collections(self) -> dict[str, Any]:
-        rows = self._store.collections()
-        documents: dict[str, list[dict]] = {collection_id: [] for collection_id in rows}
-        for meta in self._store.list_metas():
-            if meta.get("collectionId") in documents:
-                documents[meta["collectionId"]].append(meta)
         collections = [{
             "id": collection_id,
-            "name": row["name"],
-            "description": row["description"],
-            "metadata_schema": {"fields": row["fields"]} if "fields" in row else _learned({
+            "name": place.name,
+            "description": place.metadata.get("description"),
+            "metadata_schema": {"fields": place.metadata["fields"]}
+            if "fields" in place.metadata else _learned({
                 key: {"type": field["type"]}
-                for key, field in _fields(documents[collection_id]).items()}),
-            "created_at": row["createdAt"],
-            "document_count": len(documents[collection_id]),
-        } for collection_id, row in reversed(rows.items())]
+                for key, field in _fields(self._listed({collection_id: place})).items()}),
+            "created_at": place.metadata.get("createdAt") or place.created_at,
+            "document_count": place.document_count,
+        } for collection_id, place in reversed(self._places().items()) if collection_id]
         return {"collections": collections, "total": len(collections)}
 
     def delete_collection(self, collection_id: str) -> dict[str, Any]:
-        with self._store.lock():
-            self._require_collection(collection_id, "Failed to delete collection")
-            documents = len(self._documents_in(collection_id))
-            self._store.delete_collection(collection_id)
+        with self._lock():
+            documents = self._collection(
+                collection_id, "Failed to delete collection").document_count
+            self._db().delete_collection(collection_id)
         return {"collection_id": collection_id, "deleted": True,
                 "deleted_documents": documents}
 
-    # ── metadata fields: a collection's, or the library's, for every document in none ──
-
-    def _declared(self, collection_id: str | None) -> dict | None:
-        """The fields declared for a collection, or for the library."""
-        row = (self._store.details() if collection_id is None
-               else self._store.collections()[collection_id])
-        return row.get("fields")
+    # ── metadata fields: only a collection declares them ──
 
     def field_descriptions(self, collection_id: str | None = None) -> dict[str, str]:
-        """What declared fields mean, by name: the collection's, or the whole library's
-        that are described in one way everywhere."""
-        collections = self._store.collections()
+        """What declared fields mean, by name: the collection's, or those of every
+        collection that are described in one way everywhere."""
         said: dict[str, set[str]] = {}
-        for row in ([*collections.values(), self._store.details()]
-                    if collection_id is None else [collections[collection_id]]):
-            for key, field in row.get("fields", {}).items():
+        for place_id, place in self._places().items():
+            if collection_id not in (None, place_id):
+                continue
+            for key, field in place.metadata.get("fields", {}).items():
                 if field.get("description"):
                     said.setdefault(key, set()).add(field["description"])
         return {key: texts.pop() for key, texts in said.items() if len(texts) == 1}
 
-    def _declare(self, folder_id: str | None, collection_id: str | None,
-                 fields: dict | None, error_prefix: str) -> list[dict]:
-        """Keeps the fields, or with None drops those there are; the documents the
-        fields apply to."""
-        if collection_id is not None:
-            self._require_collection(collection_id, error_prefix)
-            row, documents = (self._store.collections()[collection_id],
-                              self._documents_in(collection_id))
-        else:
-            if self._folder_path(folder_id, error_prefix):
-                raise PageIndexAPIError(
-                    f"{error_prefix}: a local folder has no metadata fields of its own. "
-                    'Pass folder_id="root", for every document that is in no '
-                    "collection, or a collection_id.", status_code=400)
-            row = self._store.details()
-            documents = [meta for meta in self._store.list_metas()
-                         if not meta.get("collectionId")]
-        if fields is not None and "fields" in row:
-            raise PageIndexAPIError(
-                f"{error_prefix}: it has fields already; to replace them, call "
-                "delete_metadata_schema() first.", status_code=409)
-        row = {key: value for key, value in row.items() if key != "fields"}
-        if fields is not None:
-            row["fields"] = fields
-        if collection_id is not None:
-            self._store.save_collection(collection_id, row)
-        else:
-            self._store.save_details(row)
-        return documents
-
-    def create_metadata_schema(self, folder_id: str | None = None,
-                               fields: dict | None = None,
-                               collection_id: str | None = None) -> dict[str, Any]:
-        prefix = "Failed to create metadata schema"
-        owner = _schema_owner(folder_id, collection_id)
-        _check_declaration(fields, prefix)
-        with self._store.lock():
-            for meta in self._declare(folder_id, collection_id, fields, prefix):
-                metadata = meta.get("metadata") or {}
-                fitting = {key: value for key, value in metadata.items()
-                           if key in fields and _type(value) == fields[key]["type"]}
-                if fitting != metadata:
-                    self._store.update_meta(meta["id"], metadata=fitting)
-        return {**owner, "schema": {"fields": fields}}
-
     def get_metadata_schema(self, folder_id: str | None = None,
                             collection_id: str | None = None) -> dict[str, Any]:
+        if collection_id is None or folder_id is not None:
+            raise PageIndexAPIError(
+                "Locally only collections have metadata fields; documents in folders take "
+                "any metadata. Pass collection_id alone.")
         prefix = "Failed to get metadata schema"
-        owner = _schema_owner(folder_id, collection_id)
-        if collection_id is not None:
-            self._require_collection(collection_id, prefix)
-            documents = self._documents_in(collection_id)
-            declared, fields = self._declared(collection_id), _fields(documents)
-            nothing = {"number": {"min": None, "max": None}, "string": {"values": []}}
-            return {**owner, "documents": len(documents), "schema": (
-                _learned(fields) if declared is None else {"fields": {
-                    key: {**field, "documents": 0, **nothing.get(field["type"], {}),
-                          **fields.get(key, {})} for key, field in declared.items()}})}
-        folder = self._folder_path(folder_id, prefix)
-        fields = self._declared(None)
-        return {**owner,
-                "workspace_id": self._folder_ids()(folder.partition("/")[0]) or "root",
-                "inherited": bool(folder),
-                "schema": None if fields is None else {"fields": fields}}
-
-    def delete_metadata_schema(self, folder_id: str | None = None,
-                               collection_id: str | None = None) -> dict[str, Any]:
-        owner = _schema_owner(folder_id, collection_id)
-        with self._store.lock():
-            self._declare(
-                folder_id, collection_id, None, "Failed to delete metadata schema")
-        return {**owner, "deleted": True}
+        documents = self._documents_in(collection_id, prefix)
+        declared = self._collection(collection_id, prefix).metadata.get("fields")
+        fields = _fields(documents)
+        nothing = {"number": {"min": None, "max": None}, "string": {"values": []}}
+        return {"collection_id": collection_id, "documents": len(documents), "schema": (
+            _learned(fields) if declared is None else {"fields": {
+                key: {**field, "documents": 0, **nothing.get(field["type"], {}),
+                      **fields.get(key, {})} for key, field in declared.items()}})}
 
 
 def _usage() -> dict[str, Any]:
@@ -1141,12 +1039,90 @@ def _usage() -> dict[str, Any]:
             "completion_tokens_details": {"reasoning_tokens": 0}}
 
 
-def _path(meta: dict) -> str:
-    """Where a document is: in a collection the path it has there, its file name when
-    it was given none; in the library its folder's path and its name."""
-    if meta.get("collectionId"):
-        return meta.get("path") or meta["name"]
-    return "/".join(filter(None, (meta.get("folderId"), meta["name"])))
+@contextmanager
+def _locked(folder: Path):
+    """Cross-process mutex for check-then-write sequences (name
+    uniquing before save). fcntl is absent on Windows, where the
+    pre-existing best-effort behavior stays."""
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    folder.mkdir(parents=True, exist_ok=True)
+    with open(folder / ".lock", "w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _ours(document) -> dict:
+    """What this SDK keeps of a document: its ``metadata``, description and so on. Of one
+    another program added, PageDB's metadata is that."""
+    return document.metadata.get(_OURS) or {"metadata": document.metadata or None}
+
+
+def _keep(document, **ours) -> None:
+    document.update_metadata({_OURS: _encodable(ours)})
+
+
+def _meta(document, collection_id: str | None) -> dict[str, Any]:
+    ours, folder = _ours(document), document.path.rpartition("/")[0]
+    return {
+        "id": document.id,
+        "name": document.name,
+        "description": ours.get("description"),
+        "status": "completed" if document.status == "ready" else document.status,
+        "error": document.error,
+        "createdAt": ours.get("createdAt") or document.created_at,
+        "pageNum": document.page_count or 0,
+        "collectionId": collection_id,
+        "path": document.path,
+        "folder": folder,
+        "metadata": ours.get("metadata"),
+    }
+
+
+def _tree(document) -> list:
+    # Only a document submitted here has its time there: a change of another program's
+    # document adds the key too.
+    if "createdAt" in _ours(document):
+        return document.get_outline("json") or []
+    # Another program's outline may have any shape: PageDB finds the headings.
+    return _nested(document.get_outline("headings") or [], document.page_count or 0)
+
+
+def _nested(headings: list[dict], page_count: int) -> list:
+    """PageDB's {title, level, page} headings as a tree. A section ends on the page where
+    the next at its level or above starts, which the two may share, or on the last. A
+    page that the document does not have counts as none."""
+    pages = [heading["page"] if heading["page"] in range(1, page_count + 1) else None
+             for heading in headings]
+    tree: list = []
+    above: list[tuple[int, list]] = []
+    for i, heading in enumerate(headings):
+        level, start = heading["level"], pages[i]
+        while above and above[-1][0] >= level:
+            above.pop()
+        node = {"title": heading["title"], "start_index": start, "nodes": []}
+        if start is not None:
+            node["end_index"] = max(start, next(
+                (pages[j] for j in range(i + 1, len(headings))
+                 if headings[j]["level"] <= level and pages[j] is not None), page_count))
+        (above[-1][1] if above else tree).append(node)
+        above.append((level, node["nodes"]))
+    return tree
+
+
+def _encodable(value):
+    """``value`` with each lone surrogate replaced, which PageDB refuses."""
+    return json.loads(json.dumps(value, ensure_ascii=False).encode("utf-8", "replace"))
+
+
+def _joined_path(folder: str, name: str) -> str:
+    return f"{folder}/{name}" if folder else name
 
 
 def _collection_path(path: str, error_prefix: str) -> str:
@@ -1179,12 +1155,9 @@ def _place_named(path: str, error_prefix: str) -> str:
     return path
 
 
-def _in_folder(folder_id: str | None, folder: str, recursive: bool) -> bool:
-    """Whether a document's folder is ``folder`` ("" for the library root) or, with
-    ``recursive``, one under it."""
-    if recursive and (not folder or (folder_id or "").startswith(f"{folder}/")):
-        return True
-    return (folder_id or "") == folder
+def _in_folder(path: str, folder: str) -> bool:
+    """Whether the path is ``folder`` or under it."""
+    return path == folder or path.startswith(f"{folder}/")
 
 
 def _fields(documents: list[dict], most: int | None = 20,
@@ -1217,21 +1190,7 @@ def _fields(documents: list[dict], most: int | None = 20,
     return fields
 
 
-def _schema_owner(folder_id: str | None, collection_id: str | None) -> dict[str, str]:
-    """Whose metadata fields are meant, as the answers name it."""
-    if (folder_id is None) == (collection_id is None):
-        raise PageIndexAPIError(
-            "A metadata schema belongs to a folder or to a collection: "
-            "pass exactly one of folder_id and collection_id.")
-    return ({"folder_id": folder_id} if collection_id is None
-            else {"collection_id": collection_id})
-
-
-def _check_declaration(fields, error_prefix: str) -> None:
-    if fields is None:
-        raise PageIndexAPIError(f"{error_prefix}: fields is required.")
-    if not isinstance(fields, dict):
-        raise PageIndexAPIError(f"{error_prefix}: fields must be a dict.")
+def _check_declaration(fields: dict, error_prefix: str) -> None:
     for name, field in fields.items():
         if not (isinstance(name, str) and name and isinstance(field, dict)
                 and field.keys() <= {"type", "description"}
@@ -1322,24 +1281,3 @@ def _check_metadata(metadata, error_prefix: str) -> None:
     except (TypeError, ValueError) as e:
         raise PageIndexAPIError(
             f"{error_prefix}: metadata must be valid JSON. {e}") from e
-
-
-def _format_tree_node(node: dict, node_summary: bool) -> dict:
-    children = node.get("nodes") or []
-    out = {
-        "title": node.get("title", ""),
-        "node_id": node.get("node_id"),
-        "start_index": node.get("start_index"),
-        "end_index": node.get("end_index"),
-    }
-    if node.get("key_items"):
-        out["key_items"] = node["key_items"]
-    if node_summary:
-        summary = node.get("summary")
-        if summary is not None:
-            out["summary"] = summary
-    if "text" in node:
-        out["text"] = node["text"]
-    if children:
-        out["nodes"] = [_format_tree_node(child, node_summary) for child in children]
-    return out

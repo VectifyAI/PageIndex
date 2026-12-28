@@ -121,7 +121,7 @@ class PageExtractClient:
             ``cite_sources`` the page of each value by its JSON Pointer, as
             ``{"/rows/0/total": {"page": 3}}``; with "box" also its
             ``"box"``, [left, top, right, bottom] in fractions of the page
-            from its top left, which ``page_image(box=)`` takes; with
+            from its top left, which ``get_page_image(box=)`` takes; with
             ``confidence_scores`` each value's ``"confidence"``) and 'usage'
             ({'pages', 'credits'}); failed, 'error_message'.
         """

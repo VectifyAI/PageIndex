@@ -247,7 +247,7 @@ class CloudAPI:
                 return img["url"]
         raise PageIndexAPIError(f"No image URL returned for page {page}.")
 
-    def page_image(self, doc_id: str, page: int, box: Optional[Sequence[float]] = None) -> bytes:
+    def get_page_image(self, doc_id: str, page: int, box: Optional[Sequence[float]] = None) -> bytes:
         """A rendered page as JPEG bytes.
 
         Args:
@@ -875,13 +875,17 @@ class CloudAPI:
 
     # ---------- COLLECTION MANAGEMENT ----------
 
-    def create_collection(self, name: str, description: Optional[str] = None) -> Dict[str, Any]:
+    def create_collection(self, name: str, description: Optional[str] = None,
+                          fields: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """
-        Create a new, empty collection.
+        Create a new, empty collection. When its fields are refused, it is
+        deleted again.
 
         Args:
             name (str): Collection name, unique among your collections.
             description (str, optional): Collection description. Defaults to None.
+            fields (dict, optional): Its metadata fields, as
+                create_metadata_schema() takes them.
 
         Returns:
             dict: {"collection": {"id", "name", "description"}}
@@ -900,7 +904,15 @@ class CloudAPI:
             raise PageIndexAPIError(
                 f"Failed to create collection: {response.text}",
                 status_code=response.status_code)
-        return response.json()
+        created = response.json()
+        if fields is not None:
+            collection_id = created["collection"]["id"]
+            try:
+                self.create_metadata_schema(fields=fields, collection_id=collection_id)
+            except Exception:
+                self.delete_collection(collection_id)
+                raise
+        return created
 
     def update_collection(self, collection_id: str, name: Optional[str] = None,
                           description: Optional[str] = None) -> Dict[str, Any]:

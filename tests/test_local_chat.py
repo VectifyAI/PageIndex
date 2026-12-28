@@ -26,19 +26,15 @@ except ImportError:  # older anthropic rides classic httpx
     anthropic_httpx = httpx
 
 import pageindex.local_chat as local_chat
+from conftest import keep_document
 from pageindex import (PageIndexAPIError, PageIndexClient,
                        PageIndexCloudClient, PageIndexLocalClient,
                        ChatObject)
 from pageindex.agent_tools import AGENT_INSTRUCTIONS, tool_names
 from pageindex.local_chat import CHAT_HEADER
-from pageindex.local_store import DocStore
-
-# seed_doc writes JSON documents.
-pytestmark = pytest.mark.usefixtures("without_pagedb")
 
 
 def seed_doc(storage_path, doc_id, name):
-    pages = [{"page_index": 1, "markdown": "Page one text about apples"}]
     tree = [{"title": "Doc", "node_id": "0000", "start_index": 1,
              "end_index": 1, "summary": "root summary", "text": "ROOT"}]
     meta = {
@@ -46,7 +42,7 @@ def seed_doc(storage_path, doc_id, name):
         "status": "completed", "createdAt": "2026-08-01T10:00:00.123000",
         "pageNum": 1, "folderId": None, "metadata": None, "mode": "standard",
     }
-    DocStore(storage_path).save_document(doc_id, meta, tree, pages)
+    keep_document(storage_path, meta, tree, ["Page one text about apples"])
     return doc_id
 
 
@@ -6237,7 +6233,7 @@ def test_targeting_block_orders_folder_before_documents(bridge_client,
     assert both is not None and collection is None
     folder, doc = both.split("\n\n")
     assert folder.startswith("The user has specified folder: Team\n")
-    assert 'Folder metadata: {"id": "f-1", "name": "Team"}\n' in folder
+    assert 'Folder info: {"id": "f-1", "name": "Team"}\n' in folder
     assert doc.startswith("The user has specified document: r.pdf\n")
     assert targeting_block(client, "pi-a", "root") == (doc, None)
     assert targeting_block(client, None, "f-1") == (folder, None)
@@ -6402,7 +6398,7 @@ def test_targeting_block_scopes_one_collection(bridge_client, monkeypatch):
     assert collection == 'Q3 "final"'
     assert block == (
         'The user has specified collection: Q3 "final"\n'
-        'Collection metadata: {"id": "c-1", "name": "Q3 \\"final\\"", '
+        'Collection info: {"id": "c-1", "name": "Q3 \\"final\\"", '
         '"description": "filings"}\n'
         'Discover its documents with list_documents(collection="Q3 '
         '\\"final\\"") or search_documents(questions, collection="Q3 '
@@ -6451,12 +6447,12 @@ def test_bridge_collection_id_leads_the_openai_lanes(bridge_client, fake_model,
 @needs_agents
 def test_a_local_chat_is_held_to_its_collection(client, store_path, fake_model):
     papers = client.create_collection("Papers")["collection"]["id"]
-    DocStore(store_path).save_document(
-        "pi-in", {"id": "pi-in", "name": "inside.pdf", "description": None,
+    keep_document(
+        store_path, {"id": "pi-in", "name": "inside.pdf", "description": None,
                   "status": "completed", "createdAt": "2026-08-01T10:00:00",
                   "pageNum": 1, "folderId": None, "collectionId": papers,
-                  "metadata": None, "mode": "flash"},
-        [], [{"page_index": 1, "markdown": "Apples"}])
+                  "path": "inside.pdf", "metadata": None, "mode": "flash"},
+        [], ["Apples"])
     fake = fake_model([[_call_item("list_documents", {})], [_msg_item("ok")]])
     client.chat("q", collection_id=papers)
     assert fake.inputs[0][0]["content"].startswith(

@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+from conftest import keep_document
+
 import pageindex.agent_tools as agent_tools_module
 import pageindex.client as client_module
 from pageindex import PageIndexAPIError, PageIndexCloudClient, PageIndexLocalClient
@@ -21,10 +23,6 @@ from pageindex.agent_tools import (
     call_tool,
     tool_names,
 )
-from pageindex.local_store import DocStore
-
-# seed_doc writes JSON documents; test_local_stores.py runs the tools on both stores.
-pytestmark = pytest.mark.usefixtures("without_pagedb")
 
 
 def seed_doc(storage_path, doc_id, name, *, created_at="2026-08-01T10:00:00.123000",
@@ -50,7 +48,7 @@ def seed_doc(storage_path, doc_id, name, *, created_at="2026-08-01T10:00:00.1230
         "pageNum": page_num if page_num is not None else len(pages),
         "folderId": None, "metadata": metadata, "mode": "standard",
     }
-    DocStore(storage_path).save_document(doc_id, meta, tree, pages)
+    keep_document(storage_path, meta, tree, [page["markdown"] for page in pages])
     return doc_id
 
 
@@ -250,15 +248,6 @@ def test_get_document_not_found_suggests_similar(client, store_path):
     assert "Did you mean" in payload["error"]
 
 
-def test_get_document_duplicate_names_resolve_newest(client, store_path):
-    seed_doc(store_path, "pi-old", "same.pdf", description="old copy",
-             created_at="2026-08-01T10:00:00.000000")
-    seed_doc(store_path, "pi-new", "same.pdf", description="new copy",
-             created_at="2026-08-02T10:00:00.000000")
-    payload, _ = run(client, "get_document", path="same.pdf")
-    assert payload["description"] == "new copy"
-
-
 # ── get_outline ──
 
 def test_outline_is_the_cloud_outline_text(client, store_path):
@@ -429,14 +418,15 @@ def test_created_at_accepts_z_suffixed_input(client, store_path):
     assert payload["documents"][0]["created_at"] == "2026-08-01T10:00:00.123Z"
 
 
-def test_page_content_char_budget(client, store_path):
+def test_page_content_char_budget(client, store_path, monkeypatch):
     # Escape-dense pages: raw length fits the budget, JSON-serialized
     # length does not — the budget must count emitted characters.
     pages = [
         {"page_index": 1, "markdown": '"' * 30_000},
         {"page_index": 2, "markdown": '"' * 20_000},
     ]
-    seed_doc(store_path, "pi-a", "huge.pdf", pages=pages)
+    seed_doc(store_path, "pi-a", "huge.pdf")
+    monkeypatch.setattr(client._api, "get_ocr", lambda *a, **k: {"result": pages})
     payload, is_error = run(client, "read_pages", mode="text", path="huge.pdf",
                             pages="1-2")
     assert not is_error
@@ -562,7 +552,7 @@ def test_call_tool_scope_channel_not_injectable(client, store_path):
 
 def test_tools_never_raise(client, store_path, monkeypatch):
     seed_doc(store_path, "pi-a", "report.pdf")
-    monkeypatch.setattr(client._api._store, "get_tree",
+    monkeypatch.setattr(client._api, "get_tree",
                         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
     payload, is_error = run(client, "get_outline", path="report.pdf")
     assert is_error
@@ -592,7 +582,7 @@ def test_execution_type_error_is_internal_not_invalid_input(client, store_path,
     """Only bind-time TypeErrors are argument errors; a TypeError raised
     mid-execution must not masquerade as an input rejection."""
     seed_doc(store_path, "pi-a", "report.pdf")
-    monkeypatch.setattr(client._api._store, "get_tree",
+    monkeypatch.setattr(client._api, "get_tree",
                         lambda *a, **k: (_ for _ in ()).throw(
                             TypeError("wrong shape")))
     payload, is_error = run(client, "get_outline", path="report.pdf")

@@ -8,10 +8,10 @@ from types import SimpleNamespace
 import pytest
 
 from conftest import build_pdf
-from pageindex import PageIndexAPIError, PageIndexClient, cli, pagedb_store
+from pageindex import PageIndexAPIError, PageIndexClient, cli
 from pageindex.agent_tools import AGENT_INSTRUCTIONS, call_tool, tool_names
 from pageindex.library_mcp import _Reader
-from pageindex.local_api import LocalAPI
+from pageindex.local_api import LocalAPI, library_in
 
 TREE = [{"title": "Fruit", "node_id": "0000", "start_index": 1, "end_index": 2,
          "summary": "About fruit.",
@@ -24,7 +24,7 @@ LINES = [(40, 740 - 14 * line, 10, f"Line {line}: the harvest costs of apples.")
 @pytest.fixture
 def collection(tmp_path):
     """A library that another program keeps, with a document in each state."""
-    pagedb = pytest.importorskip("pagedb")
+    import pagedb
     library = pagedb.PageDB(tmp_path / "lib" / "library").create_collection("library")
 
     def add(path, **options):
@@ -45,7 +45,7 @@ def collection(tmp_path):
 
 @pytest.fixture
 def call(collection, tmp_path):
-    reader = _Reader(pagedb_store.open_library(tmp_path / "lib" / "library"))
+    reader = _Reader(library_in(tmp_path / "lib" / "library"))
 
     def _call(name, **arguments):
         text, is_error = call_tool(reader, name, arguments)
@@ -103,11 +103,10 @@ def test_an_outline_page_that_the_document_does_not_have_is_no_page(collection, 
     document = collection.add_document(build_pdf([LINES] * 3), path="book.pdf", outline=[
         {"title": "Cover", "page": 0}, {"title": "One", "page": 1},
         {"title": "Index", "page": 12}])
-    tree = LocalAPI("", store=pagedb_store.open_library(tmp_path / "lib" / "library")).get_tree(
-        document.id)["result"]
+    tree = LocalAPI("", library=library_in(tmp_path / "lib" / "library")).get_tree(
+        document.id)
     assert [(node["title"], node.get("start_index"), node.get("end_index"))
             for node in tree] == [("Cover", None, None), ("One", 1, 3), ("Index", None, None)]
-    assert "apples" in tree[1]["text"]
 
 
 def test_an_outline_is_waited_for(collection, call, monkeypatch):
@@ -146,10 +145,9 @@ def test_a_library_that_is_not_there_is_not_made(tmp_path, capsys):
 
 
 def test_a_folder_that_is_no_library(tmp_path):
-    pytest.importorskip("pagedb")
     (tmp_path / "collection.db").write_text("not a database")
     with pytest.raises(PageIndexAPIError, match="Cannot open the library"):
-        pagedb_store.open_library(tmp_path)
+        library_in(tmp_path)
 
 
 def test_relevance_search_needs_a_key(tmp_path, capsys):
@@ -160,9 +158,8 @@ def test_relevance_search_needs_a_key(tmp_path, capsys):
 
 def test_which_search_the_command_gets(monkeypatch):
     keys = []
-    monkeypatch.setattr("pageindex.local_store.open_store",
-                        lambda path: SimpleNamespace(exists=lambda: True))
-    monkeypatch.setattr("pageindex.library_mcp.serve", lambda store, _manage, key: keys.append(key))
+    monkeypatch.setattr("pageindex.local_api.is_library", lambda library: True)
+    monkeypatch.setattr("pageindex.library_mcp.serve", lambda library, _manage, key: keys.append(key))
     assert cli.main(["mcp"]) == cli.main(["mcp", "--search", "keyword"]) == 0
     assert keys == [None, None]
     # Without its newline: requests refuses a header with one, and its error quotes it.
@@ -177,7 +174,7 @@ def test_a_refused_relevance_search_names_the_command_s_way_out(monkeypatch, tmp
     client = PageIndexClient(storage_path=str(tmp_path / "store"))
     (tmp_path / "report.pdf").write_bytes(build_pdf([LINES, "A chart of pears"]))
     client.submit_document(str(tmp_path / "report.pdf"))
-    reader = _Reader(client._api._store, "not a key")
+    reader = _Reader(client._api._library, "not a key")
     answer = json.loads(call_tool(reader, "search_documents", {"questions": ["pears"]})[0])
     assert "PAGEINDEX_API_KEY is not a PageIndex API key" in answer["error"]
     assert "set --search keyword." in answer["next_steps"]["options"][1]
@@ -202,12 +199,8 @@ async def _talk(*options):
             return about, tools, seen, wrong
 
 
-@pytest.mark.parametrize("kind", ["json", "pagedb"])
-def test_pageindex_mcp_over_stdio(kind, tmp_path, monkeypatch):
+def test_pageindex_mcp_over_stdio(tmp_path, monkeypatch):
     import anyio
-    if kind == "pagedb":
-        pytest.importorskip("pagedb")
-    monkeypatch.setattr(pagedb_store, "installed", lambda: kind == "pagedb")
     monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (TREE, None))
     client = PageIndexClient(storage_path=str(tmp_path / "store"))
     client.create_folder("Research")
@@ -258,14 +251,14 @@ def test_pageindex_add(tmp_path, monkeypatch, capsys):
     store = str(tmp_path / "store")
     assert cli.main(["add", str(good), "--storage-path", store]) == 0
     assert capsys.readouterr().out == "report.pdf\n"
-    # One that fails is told, and does not keep the others out.
+    # One that fails is told, and does not keep the others out. One that is there stays.
     assert cli.main(["add", str(tmp_path / "gone.pdf"), str(bad), str(good),
                      "--storage-path", store]) == 1
     out, err = capsys.readouterr()
-    assert out == "report_1.pdf\n"
+    assert out == "report.pdf\n"
     assert "gone.pdf" in err and "only PDF files" in err
     names = [d["name"] for d in PageIndexClient(storage_path=store).list_documents()["documents"]]
-    assert sorted(names) == ["report.pdf", "report_1.pdf"]
+    assert names == ["report.pdf"]
 
 
 def test_pageindex_mcp_of_another_programs_library(collection, tmp_path):
@@ -278,10 +271,10 @@ def test_pageindex_mcp_of_another_programs_library(collection, tmp_path):
 
 def test_serving_a_library_loads_no_llm_client(tmp_path):
     probe = ("import sys, pageindex.cli, pageindex.library_mcp as m; "
-             "from pageindex.local_store import DocStore; "
+             "from pageindex.local_api import library_at; "
              "from pageindex.agent_tools import call_tool; "
-             "store = DocStore(sys.argv[1]); m.server(store); "
-             "call_tool(m._Reader(store), 'list_documents', {}); "
+             "library = library_at(sys.argv[1]); m.server(library); "
+             "call_tool(m._Reader(library), 'list_documents', {}); "
              "print([n for n in ('openai', 'litellm', 'agents', 'anthropic', 'PyPDF2', "
              "'pageindex.utils') if n in sys.modules])")
     out = subprocess.run([sys.executable, "-c", probe, str(tmp_path)], capture_output=True,

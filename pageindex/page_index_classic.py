@@ -1248,6 +1248,8 @@ async def tree_parser(page_list, opt, doc=None, logger=None):
 
 
 def page_index_main(doc, opt=None, logger=None, page_list=None):
+    """Legacy, and will be removed: use ``PageIndexClient().submit_document()``,
+    or ``page_index_flash()`` for the tree alone. What ``page_index()`` runs."""
     from .integrations.claude_agent_sdk import is_claude_code
     if any(is_claude_code(getattr(opt, name, None))
            for name in ("model", "summary_model")):
@@ -1256,7 +1258,7 @@ def page_index_main(doc, opt=None, logger=None, page_list=None):
         raise ValueError("claude-code/ models index in flash mode only; "
                          "page_index() and page_index_main() need an API model.")
     warnings.warn(
-        "page_index() and page_index_main() are deprecated and will be removed in a "
+        "page_index() and page_index_main() are legacy, and will be removed in a "
         "future release. Use PageIndexClient().submit_document(), or "
         "page_index_flash() for the tree alone.",
         FutureWarning, stacklevel=2)
@@ -1310,7 +1312,9 @@ def page_index_main(doc, opt=None, logger=None, page_list=None):
 
 def page_index(doc, model=None, toc_check_page_num=None, max_page_num_each_node=None, max_token_num_each_node=None,
                if_add_node_id=None, if_add_node_summary=None, if_add_doc_description=None, if_add_node_text=None):
-    
+    """Legacy, and will be removed: use ``PageIndexClient().submit_document()``,
+    or ``page_index_flash()`` for the tree alone. The first PageIndex algorithm: a
+    model you pay for reads the whole PDF to build the tree."""
     user_opt = {
         arg: value for arg, value in locals().items()
         if arg != "doc" and value is not None

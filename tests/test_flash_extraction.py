@@ -1530,10 +1530,10 @@ def test_preface_page_is_retrievable(tmp_path, monkeypatch):
                                  ("Team", ["The lead is Ada."])]))
     client = PageIndexClient(storage_path=str(tmp_path / "store"))
     doc_id = client.submit_document(str(pdf), mode="flash")["doc_id"]
-    tree = client.get_tree(doc_id)["result"]
+    tree = client._api.get_tree(doc_id)
     assert [(node["title"], node["start_index"], node["end_index"]) for node in tree] == [
         ("Preface", 1, 1), ("Budget", 2, 2), ("Team", 3, 3)]
-    assert "Skylark" in tree[0]["text"]
+    assert "Skylark" in client.get_page_content(doc_id, "1")[0]["text"]
 
 
 @pytest.mark.parametrize("name", ["hi_report.pdf", "ar_report.pdf"])

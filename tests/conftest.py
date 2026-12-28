@@ -103,8 +103,15 @@ def sample_pdf(tmp_path):
     return str(path)
 
 
-@pytest.fixture
-def without_pagedb(monkeypatch):
-    """A machine pagedb has no wheel for: documents kept as JSON, their page text PyPDF2's."""
-    from pageindex import pagedb_store
-    monkeypatch.setattr(pagedb_store, "installed", lambda: False)
+def keep_document(storage_path, meta, tree, page_texts):
+    """Puts a document in the library as if it had been submitted and indexed."""
+    import pagedb
+    from pageindex.local_api import library_at
+    library = library_at(storage_path)
+    db = pagedb.PageDB(library)
+    own = db.create_collection("PageIndex library", id=library.name, exist_ok=True)
+    (db.get_collection(meta["collectionId"]) if meta.get("collectionId") else own).add_document(
+        build_pdf(page_texts), id=meta["id"], outline=tree,
+        path=meta.get("path") or "/".join(filter(None, (meta.get("folderId"), meta["name"]))),
+        metadata={"pageindex": {key: meta[key] for key in (
+            "description", "createdAt", "metadata", "mode") if key in meta}})

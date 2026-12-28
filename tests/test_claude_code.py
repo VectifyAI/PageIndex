@@ -14,9 +14,9 @@ from types import SimpleNamespace
 import pytest
 
 import pageindex.integrations.claude_agent_sdk as cc
+from conftest import keep_document
 from pageindex import PageIndexAPIError, PageIndexLocalClient
 from pageindex.local_chat import CHAT_HEADER
-from pageindex.local_store import DocStore
 from pageindex.utils import (LLMRetriesExhausted, _is_unrecoverable,
                              llm_acompletion, llm_completion)
 
@@ -40,8 +40,7 @@ def chat_client(tmp_path):
             "pageNum": 1, "folderId": None, "metadata": None, "mode": "flash"}
     tree = [{"title": "Fruit", "node_id": "0000", "start_index": 1,
              "end_index": 1, "summary": "apples"}]
-    DocStore(store).save_document("pi-doc1", meta, tree,
-                                  [{"page_index": 1, "markdown": "Apples"}])
+    keep_document(store, meta, tree, ["Apples"])
     return PageIndexLocalClient(storage_path=store,
                                 chat_model="claude-code/haiku")
 
@@ -127,7 +126,7 @@ def fake_sdk_version(monkeypatch, installed):
 @pytest.mark.parametrize("workflow", [False, True])
 @pytest.mark.parametrize("installed", ["0.1.53", "0.2.165", None])
 def test_indexing_names_an_old_or_missing_agent_sdk(
-        monkeypatch, without_pagedb, tmp_path, sample_pdf, installed, workflow):
+        monkeypatch, tmp_path, sample_pdf, installed, workflow):
     """Before 0.2.158 the route failed deep inside, on a TypeError about
     verbatim_prompts; below 0.2.166 it is unverified."""
     fake_sdk_version(monkeypatch, installed)

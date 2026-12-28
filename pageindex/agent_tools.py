@@ -300,9 +300,8 @@ def _resolve_document(
     collection: Optional[str] = None,
 ) -> "tuple[Optional[dict[str, Any]], Optional[_ToolResult]]":
     """Resolve path, the one in the collection when one is given, to a list entry.
-    Same-path duplicates resolve to the newest match, and a file name alone to
-    the one document in a folder, or in the collection, that has it. Returns
-    (entry, None) or (None, error_payload_pair)."""
+    A file name alone resolves to the one document in a folder, or in the
+    collection, that has it. Returns (entry, None) or (None, error_payload_pair)."""
     if documents is None:
         scope, error = _resolve_scope(client, "", True, collection)
         if error is not None:
@@ -338,12 +337,10 @@ def _resolve_document(
             "NOT_FOUND",
         )
     documents = [doc for doc in documents if not doc.get("collectionId")]
-    matches = [doc for doc in documents if doc["path"] == path]
-    if matches:
-        return max(matches, key=lambda d: d.get("createdAt") or ""), None
-    named = [doc for doc in documents if doc.get("name") == path]
-    if len(named) == 1:
-        return named[0], None
+    found = ([doc for doc in documents if doc["path"] == path]
+             or [doc for doc in documents if doc["name"] == path])
+    if len(found) == 1:
+        return found[0], None
     similar = _similar_paths(documents, path)
     message = (
         f"Document not found. {_did_you_mean(similar)}"
@@ -1417,8 +1414,7 @@ def _get_document(client, path: str, wait_for_completion: bool = False,
     page_num = entry.get("pageNum") or 0
     outline = None
     if is_ready:
-        tree = client.get_tree(entry["id"], include_text=False).get("result")
-        outline = ("ready" if _headings(tree) else
+        outline = ("ready" if _headings(client._api.get_tree(entry["id"])) else
                    "building" if client._api.outline_building(entry["id"]) else "none")
     address = (f'path: "{path}"' if collection is None else
                f'collection: "{collection}", path: "{path}"')
@@ -1490,9 +1486,7 @@ def _get_outline(client, path: str, part: int = 1, wait_for_completion: bool = F
         while True:
             # Asked before the outline is read: one finished in between is read.
             building = client._api.outline_building(entry["id"])
-            parts = _outline_parts(client.get_tree(
-                entry["id"], node_summary=True, include_text=False).get("result"),
-                _CHAR_BUDGET)
+            parts = _outline_parts(client._api.get_tree(entry["id"]), _CHAR_BUDGET)
             if (parts or not (building and wait_for_completion)
                     or time.monotonic() >= deadline):
                 break
@@ -1568,7 +1562,7 @@ def _read_text(client, path: str, pages: str, wait_for_completion: bool = False,
 
     doc_id = entry["id"]
     try:
-        page_data = client.get_ocr(doc_id, format="page").get("result") or []
+        page_data = client._ocr(doc_id).get("result") or []
     except PageIndexAPIError as exc:
         return _failure(
             f"Failed to retrieve page content: {exc}",
@@ -2712,45 +2706,6 @@ def doc_targeting_block(client, doc_id) -> Optional[str]:
     )
 
 
-def library_block(client) -> str:
-    """What get_folder_structure(), list_collections() and get_metadata_schema() tell
-    of a local library, as text for an agent's prompt."""
-    from .local_api import _fields
-    documents = _all_documents(client)
-    folders = client.list_folders()["folders"]
-    lines = [f"The library holds {len(documents)} document(s)."]
-
-    def section(title: str, rows: list[str]) -> None:
-        if rows:
-            lines.extend([title, *rows[:_CONTEXT_ROWS]])
-        if len(rows) > _CONTEXT_ROWS:
-            lines.append(f"- and {len(rows) - _CONTEXT_ROWS} more")
-
-    section("Its folders, each with how many documents are in it and under it:",
-            [f"- {row['path']} ({row['document_count']})"
-             + (f": {row['description']}" if row["description"] else "")
-             for row in folders])
-    section("Its collections, each with how many documents it has:",
-            [f"- {row['name']} ({row['document_count']})"
-             + (f": {row['description']}" if row["description"] else "")
-             for row in _collections(client)])
-    rows = []
-    said = client._api.field_descriptions()
-    for key, field in _fields(documents).items():
-        known = [json.dumps(row["value"], ensure_ascii=False)
-                 for row in field.get("values", ())
-                 if len(row["value"]) <= _VALUE_CHARACTERS]
-        kind = f"list of {field['items']['type']}" if "items" in field else field["type"]
-        rows.append(
-            f"- {json.dumps(key, ensure_ascii=False)} ({kind}, in {field['documents']}"
-            + (f"; {said[key]}" if key in said else "") + ")"
-            + (f": {field['min']} to {field['max']}" if "min" in field else
-               f": {', '.join(known[:5])}{', …' if len(known) > 5 else ''}" if known
-               else ""))
-    section("The metadata of its documents, for `filter` and `order_by`:", rows)
-    return "\n".join(lines)
-
-
 def folder_targeting_block(client, folder_id) -> Optional[str]:
     """The folder_id targeting text, rendered as the cloud's managed chat
     renders its own: the folder's name and metadata and the directive to
@@ -2772,7 +2727,7 @@ def folder_targeting_block(client, folder_id) -> Optional[str]:
         described = {key: folder[key] for key in ("description",) if folder[key]}
         return (
             f"The user has specified folder: {folder['path']}\n"
-            + (f"Folder metadata: {json.dumps(described, ensure_ascii=False)}\n"
+            + (f"Folder info: {json.dumps(described, ensure_ascii=False)}\n"
                if described else "") +
             f"Discover its documents with list_documents(path={path}, "
             f"recursive=true) or search_documents(questions, path={path})."
@@ -2781,7 +2736,7 @@ def folder_targeting_block(client, folder_id) -> Optional[str]:
                 if folder.get(key)}
     return (
         f"The user has specified folder: {folder.get('name')}\n"
-        f"Folder metadata: {json.dumps(metadata, ensure_ascii=False)}\n"
+        f"Folder info: {json.dumps(metadata, ensure_ascii=False)}\n"
         "Discover its documents by listing or searching with "
         f'folder_id="{folder_id}", recursive=true.'
     )
@@ -2818,10 +2773,44 @@ def collection_targeting_block(client, collection_id, path=None,
         all_of_it = ", recursive=true"
     return (
         f"The user has specified {said}\n"
-        f"Collection metadata: {json.dumps(metadata, ensure_ascii=False)}\n"
+        f"Collection info: {json.dumps(metadata, ensure_ascii=False)}\n"
         f"Discover its documents with list_documents({place}{all_of_it}) "
         f"or search_documents(questions, {place})."
     ), collection.get("name")
+
+
+def collection_block(client, collection_id) -> str:
+    """The collection_id targeting text, and what get_folder_structure() and
+    get_metadata_schema() tell of the collection."""
+    block, _ = collection_targeting_block(client, collection_id)
+    held = client.get_metadata_schema(collection_id=collection_id)
+    lines = [str(block), f"It holds {held['documents']} document(s)."]
+
+    def section(title: str, rows: list[str]) -> None:
+        if rows:
+            lines.extend([title, *rows[:_CONTEXT_ROWS]])
+        if len(rows) > _CONTEXT_ROWS:
+            lines.append(f"- and {len(rows) - _CONTEXT_ROWS} more")
+
+    section("Its folders, each with how many documents are in it and under it:",
+            [f"- {row['path']} ({row['document_count']})"
+             for row in client.list_folders(collection_id=collection_id)["folders"]])
+    rows = []
+    for key, field in ((held["schema"] or {}).get("fields") or {}).items():
+        known = [json.dumps(row["value"], ensure_ascii=False)
+                 for row in field.get("values") or ()
+                 if len(row["value"]) <= _VALUE_CHARACTERS]
+        least, most = field.get("min"), field.get("max")
+        rows.append(
+            f"- {json.dumps(key, ensure_ascii=False)} "
+            f"({field['type']}, in {field['documents']}"
+            + (f"; {field['description']}" if field.get("description") else "") + ")"
+            + (f": {least}" + (f" to {most}" if most != least else "")
+               if least is not None else
+               f": {', '.join(known[:5])}{', …' if len(known) > 5 else ''}" if known
+               else ""))
+    section("The metadata of its documents, for `filter` and `order_by`:", rows)
+    return "\n".join(lines)
 
 
 def targeting_block(client, doc_id, folder_id=None, collection_id=None, path=None,

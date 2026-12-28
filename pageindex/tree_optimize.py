@@ -61,6 +61,7 @@ import os
 import re
 import sys
 import unicodedata
+import warnings
 from types import SimpleNamespace
 
 from .utils import (SUMMARY_MAX_WORDS, TOKENS_PER_WORD, ConfigLoader, _is_unrecoverable,
@@ -1005,12 +1006,17 @@ async def optimize(structure, pages, lines, model=None, routing=ROUTING_COST,
 
 
 def optimize_tree(doc, pdf_path=None, model=None, do_expand=None, **kwargs):
-    """Synchronous entry point over a loaded structure dict or a JSON path.
+    """Legacy, and will be removed: ``page_index_flash()`` optimizes the tree it
+    builds. Synchronous entry point over a loaded structure dict or a JSON path.
 
     `doc` is the {"structure": [...]} dict produced by the tree builders (other
     keys are preserved). Without `pdf_path` only merge runs; expand needs the
     page text. Returns the run summary; the refined tree is doc["structure"].
     """
+    warnings.warn(
+        "optimize_tree() is legacy, and will be removed in a future release. "
+        "page_index_flash() optimizes the tree it builds.",
+        FutureWarning, stacklevel=2)
     if isinstance(doc, str):
         doc = json.load(open(doc))
     structure = doc["structure"]

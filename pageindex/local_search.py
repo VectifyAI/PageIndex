@@ -1,6 +1,5 @@
-"""Keyword Search over pages read into memory: SQLite's FTS5 ranks them (BM25). A
-library in JSON files is searched so; one in PageDB has an index, and takes from
-here a question's words that count and the passages its pages are found by."""
+"""What Keyword Search takes beside PageDB's index: a question's words that count, and
+the passages of the pages found that have them, by SQLite's FTS5."""
 from __future__ import annotations
 
 import re
@@ -9,9 +8,6 @@ import unicodedata
 from contextlib import closing
 from string import punctuation
 from typing import Iterable
-
-#: (document id, page number, score): a higher score is a better match.
-Hit = tuple[str, int, float]
 
 # Characters of the languages written without spaces, each a word of its own here.
 _UNSPACED = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f"
@@ -36,20 +32,12 @@ def without_common_words(question: str) -> str:
                     if not _is_common(word.strip(punctuation)))
 
 
-def search(questions: "list[str]", pages: "Iterable[tuple[str, int, str]]") -> "list[list[Hit]]":
-    """The (document id, page number, text) ``pages`` with each question's words,
-    best first."""
-    with closing(_index(pages)) as db:
-        return [[(doc_id, page, -rank) for doc_id, page, rank in _matches(
-            db, "doc_id, page, rank", question)] for question in questions]
-
-
 def passages(question: str, pages: "dict[int, str]") -> "dict[int, str]":
     """Where each of these pages, a text by its number, has the question's words. Its
     beginning, when PageDB found it by a form of them that FTS5 does not match:
     traditional characters for simplified, or part of a Korean word."""
     length = _UNSPACED_PASSAGE_WORDS if _is_unspaced(question) else _PASSAGE_WORDS
-    with closing(_index(("", page, text) for page, text in pages.items())) as db:
+    with closing(_index(pages)) as db:
         found = dict(_matches(
             db, f"page, snippet(pages, 0, '', '', '…', {length})", question))
     return {page: _joined(found[page]) if page in found
@@ -57,15 +45,15 @@ def passages(question: str, pages: "dict[int, str]") -> "dict[int, str]":
             for page, text in pages.items()}
 
 
-def _index(pages: "Iterable[tuple[str, int, str]]") -> sqlite3.Connection:
+def _index(pages: "dict[int, str]") -> sqlite3.Connection:
     db = sqlite3.connect(":memory:")
     diacritics = 2 if sqlite3.sqlite_version_info >= (3, 27) else 1  # 2 is new in 3.27
     db.execute("CREATE VIRTUAL TABLE pages USING fts5("
-               "text, doc_id UNINDEXED, page UNINDEXED, "
+               "text, page UNINDEXED, "
                f"tokenize = 'porter unicode61 remove_diacritics {diacritics}')")
-    db.executemany("INSERT INTO pages VALUES (?, ?, ?)", (
-        (re.sub(f"([{_UNSPACED}])", r" \1 ", _spelled_out(text)), doc_id, page)
-        for doc_id, page, text in pages))
+    db.executemany("INSERT INTO pages VALUES (?, ?)", (
+        (re.sub(f"([{_UNSPACED}])", r" \1 ", _spelled_out(text)), page)
+        for page, text in pages.items()))
     return db
 
 
@@ -78,7 +66,7 @@ def _matches(db: sqlite3.Connection, columns: str, question: str) -> "Iterable[t
         # Neighbours as phrases, of two scripts too ("A股", "5月"): a whole run of
         # characters is seldom repeated.
         terms += [f'"{a} {b}"' for a, b in zip(units, units[1:])]
-    return db.execute(f"SELECT {columns} FROM pages WHERE pages MATCH ? ORDER BY rank",
+    return db.execute(f"SELECT {columns} FROM pages WHERE pages MATCH ?",
                       (" OR ".join(terms),)) if terms else ()
 
 
