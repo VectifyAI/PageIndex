@@ -110,7 +110,9 @@ class PageDBStore:
         document = self._document(doc_id)
         if document is None:
             return None
-        if _OURS in document.metadata:
+        # Only a document submitted here has its time there: a change of another program's
+        # document adds the key too.
+        if "createdAt" in document.metadata.get(_OURS, {}):
             return document.get_outline("json") or []
         # Another program's outline may have any shape: PageDB finds the headings.
         return _nested(document.get_outline("headings") or [], document.page_count or 0)
