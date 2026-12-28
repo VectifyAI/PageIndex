@@ -7,11 +7,13 @@ import re
 import threading
 import time
 import warnings
+from collections import Counter
 from typing import (TYPE_CHECKING, Any, Callable, Iterator, Literal, Mapping,
                     Optional, Sequence, Union, cast, overload)
 
 from .chat_stream import ChatStream, MessagesStream, ChatObject
 from .errors import PageIndexAPIError
+from .naming import normalize_filename
 
 
 _litellm_preload_started = False
@@ -1050,6 +1052,7 @@ class PageIndexClient:
         outline_structure: Optional[Literal["flat", "hierarchical"]] = None,
         timeout: float = 1800.0,
         tier: Optional[Literal["lite", "standard", "pro"]] = None,
+        path: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Submit a PDF document for processing. Returns {'doc_id': ..., 'name': ...}.
@@ -1073,7 +1076,7 @@ class PageIndexClient:
                 cloud pipeline, or "flash".
             beta_headers (list[str], optional): Cloud-only beta feature headers.
             folder_id (str, optional): The ID of the folder (workspace) to
-                put the document in; in local mode, its path.
+                put the document in, as ``path`` does by its path.
             metadata (dict, optional): Your own JSON-serializable tags for the
                 document; returned in get_document/get_tree/get_ocr responses
                 and list_documents entries (both modes). Cloud: a metadata
@@ -1112,26 +1115,80 @@ class PageIndexClient:
                 "standard" (the default), a model reading each page, at $1
                 flat and $2 hierarchical; "pro", our most accurate model, at
                 $3 flat and $5 hierarchical.
+            path (str, optional): Where the document goes. In the library, a
+                folder there is, ``"2024/Q3/"``: without the last ``/``, or
+                with a name after it, PageIndexAPIError (HTTP 400). With
+                ``collection_id`` (local-only for now), the document's path in
+                the collection, ``"2024/Q3/report.pdf"``, or a folder of it,
+                ``"2024/Q3/"``; a collection has the folders its documents'
+                paths name, so none is created first. In a folder the document
+                has its file's name. A path is kept in one form however it is
+                written: ``/`` between its parts, none empty, and ``.`` and
+                ``..`` refused.
+                A file name that is taken is numbered (``report_1.pdf``); a
+                name written in ``path`` is not: a path another document has,
+                or one that is a folder where a document is or a document
+                where a folder is, raises PageIndexAPIError (HTTP 409).
+
+        Local mode stores each file it is sent, the same file again too. On
+        the cloud a file that is there already is not stored or charged again:
+        the document it is comes back.
 
         Returns:
             dict: {'doc_id': ..., 'name': ...}. 'name' is the stored document
                 name: a taken name gains a numeric suffix (name_1..name_99)
-                and a UserWarning is emitted. Older cloud servers omit 'name'.
+                and a UserWarning is emitted; with ``path``, its last part.
+                Older cloud servers omit 'name'.
                 Cloud also returns 'status': "queued". With ``wait=True``,
                 the document as ``wait_document()`` gives it, with 'doc_id'
                 added. Local also returns 'usage', the
                 indexing model's tokens summed over every call, in the Chat
                 Completions usage shape LiteLLM returns.
         """
+        placed: dict[str, Any] = {} if path is None else {"path": path}
         return self._upload(
             os.fspath(file_path), wait, timeout, mode=mode, beta_headers=beta_headers,
             folder_id=folder_id, metadata=metadata, collection_id=collection_id,
-            outline_structure=outline_structure, tier=tier)
+            outline_structure=outline_structure, tier=tier, **placed)
+
+    def _local_only(self, call: str) -> None:
+        if getattr(self, "api_key", None):
+            raise PageIndexAPIError(
+                f"{call} is local-only for now: PageIndex Cloud does not keep "
+                "paths in a collection yet.")
+
+    def _folder_at(self, path: str, folder_id: Optional[str]) -> Optional[str]:
+        """The ID of the library's folder at path, None for the library itself."""
+        from .local_api import _collection_path
+        if folder_id is not None:
+            raise PageIndexAPIError(
+                "path and folder_id both name a folder: pass one of them.",
+                status_code=400)
+        place = _collection_path(path, "path")
+        return self.get_folder_id(place) if place else None
+
+    def _folder_for_file(self, path: str, folder_id: Optional[str],
+                         prefix: str) -> Optional[str]:
+        """As ``_folder_at``, of the folder that ``path`` puts a file in."""
+        if not str(path).rstrip().endswith(("/", "\\")):
+            raise PageIndexAPIError(
+                f"{prefix}: path is the folder of the library the file goes in under "
+                f'its own name, and ends in "/": "{path}/". For a path in a collection, '
+                "pass collection_id too.", status_code=400)
+        return self._folder_at(path, folder_id)
 
     def _upload(self, file_path: str, wait: bool, timeout: float = 1800.0,
                 *, stacklevel: int = 3, **options) -> dict[str, Any]:
+        path = options.get("path")
+        if path is not None and options.get("collection_id") is None:
+            options["folder_id"] = self._folder_for_file(
+                options.pop("path"), options.get("folder_id"), "Failed to submit document")
+        elif path is not None:
+            self._local_only("submit_document(collection_id=, path=)")
         result = self._api.submit_document(file_path=file_path, **options)
-        _warn_stored_as(file_path, result.get("name"), stacklevel + 1)
+        # With the name in the path, it is the path's, as asked.
+        if str(options.get("path") or "/").rstrip().endswith(("/", "\\")):
+            _warn_stored_as(file_path, result.get("name"), stacklevel + 1)
         if not wait:
             return result
         deadline = time.monotonic() + timeout
@@ -1664,6 +1721,7 @@ class PageIndexClient:
         show_process: Union[bool, Mapping[str, Any], None] = None,
         folder_id: Optional[str] = None,
         collection_id: Optional[str] = None,
+        path: Optional[str] = None,
         search: Optional[str] = None,
         protocol: None = None,
         instructions: Optional[Union[str, list[dict[str, Any]]]] = None,
@@ -1686,6 +1744,7 @@ class PageIndexClient:
         show_process: Union[bool, Mapping[str, Any], None] = None,
         folder_id: Optional[str] = None,
         collection_id: Optional[str] = None,
+        path: Optional[str] = None,
         search: Optional[str] = None,
         protocol: None = None,
         instructions: Optional[Union[str, list[dict[str, Any]]]] = None,
@@ -1708,6 +1767,7 @@ class PageIndexClient:
         show_process: Union[bool, Mapping[str, Any], None] = None,
         folder_id: Optional[str] = None,
         collection_id: Optional[str] = None,
+        path: Optional[str] = None,
         search: Optional[str] = None,
         protocol: Literal["chat_completions", "responses", "messages"],
         instructions: Optional[Union[str, list[dict[str, Any]]]] = None,
@@ -1730,6 +1790,7 @@ class PageIndexClient:
         show_process: Union[bool, Mapping[str, Any], None] = None,
         folder_id: Optional[str] = None,
         collection_id: Optional[str] = None,
+        path: Optional[str] = None,
         search: Optional[str] = None,
         protocol: Literal["chat_completions", "responses"],
         instructions: Optional[Union[str, list[dict[str, Any]]]] = None,
@@ -1752,6 +1813,7 @@ class PageIndexClient:
         show_process: Union[bool, Mapping[str, Any], None] = None,
         folder_id: Optional[str] = None,
         collection_id: Optional[str] = None,
+        path: Optional[str] = None,
         search: Optional[str] = None,
         protocol: Literal["messages"],
         instructions: Optional[Union[str, list[dict[str, Any]]]] = None,
@@ -1774,6 +1836,7 @@ class PageIndexClient:
         show_process: Union[bool, Mapping[str, Any], None] = None,
         folder_id: Optional[str] = None,
         collection_id: Optional[str] = None,
+        path: Optional[str] = None,
         search: Optional[str] = None,
         protocol: None = None,
         instructions: Optional[Union[str, list[dict[str, Any]]]] = None,
@@ -1796,6 +1859,7 @@ class PageIndexClient:
         show_process: Union[bool, Mapping[str, Any], None] = None,
         folder_id: Optional[str] = None,
         collection_id: Optional[str] = None,
+        path: Optional[str] = None,
         search: Optional[str] = None,
         protocol: Optional[Literal["chat_completions", "responses",
                                    "messages"]] = None,
@@ -1818,6 +1882,7 @@ class PageIndexClient:
         show_process: Union[bool, Mapping[str, Any], None] = None,
         folder_id: Optional[str] = None,
         collection_id: Optional[str] = None,
+        path: Optional[str] = None,
         search: Optional[str] = None,
         protocol: Optional[Literal["chat_completions", "responses",
                                    "messages"]] = None,
@@ -1909,6 +1974,10 @@ class PageIndexClient:
                 collection searches this one.
                 Not with ``doc_id`` or ``folder_id``. Keep it identical
                 across a conversation's calls.
+            path: The path of a folder, ``"2024/Q3"``, to steer discovery
+                toward its documents, those in its sub-folders too: a folder
+                of the library, in place of ``folder_id``, or of the
+                collection ``collection_id`` names.
             search: ``"keyword"`` or ``"relevance"`` — what this call searches
                 with, in place of the client's ``search``.
             stream: Answer lane: return a ``ChatStream`` — iterate it for
@@ -2118,6 +2187,8 @@ class PageIndexClient:
                 "system blocks; the other lanes take a string.")
         if search is not None:
             self = self._searching_with(search)
+        if path is not None and collection_id is None:
+            folder_id, path = self._folder_at(path, folder_id) or "root", None
         from .local_chat import _refuse_skeleton
         _refuse_skeleton(extra_body)
         if (citations and citations is not True
@@ -2165,7 +2236,7 @@ class PageIndexClient:
                         **given.get("reasoning", {})}}
                 return self._responses(
                     messages, model=model, stream=stream, doc_id=doc_id,
-                    folder_id=folder_id, collection_id=collection_id,
+                    folder_id=folder_id, collection_id=collection_id, path=path,
                     instructions=cast(Optional[str], instructions),
                     max_turns=max_turns, extra_body=body,
                     extra_headers=extra_headers, backend=backend)
@@ -2190,7 +2261,7 @@ class PageIndexClient:
                         **given.get("output_config", {})}}
             return self._messages(
                 messages, model=model, stream=stream, doc_id=doc_id,
-                folder_id=folder_id, collection_id=collection_id,
+                folder_id=folder_id, collection_id=collection_id, path=path,
                 system=instructions, max_turns=max_turns, extra_body=body,
                 extra_headers=extra_headers, backend=backend)
         if instructions:
@@ -2208,7 +2279,8 @@ class PageIndexClient:
             return self.chat_completions(
                 messages, stream=stream, stream_metadata=True, doc_id=doc_id,
                 enable_citations=enable_citations, folder_id=folder_id,
-                collection_id=collection_id, model=model, max_turns=max_turns,
+                collection_id=collection_id, path=path, model=model,
+                max_turns=max_turns,
                 reasoning_effort=reasoning_effort, extra_body=extra_body,
                 extra_headers=extra_headers, backend=backend)
         if stream:
@@ -2218,7 +2290,7 @@ class PageIndexClient:
                 from .local_chat import run_chat_stream
                 return run_chat_stream(self, messages, doc_id=doc_id,
                                        folder_id=folder_id,
-                                       collection_id=collection_id,
+                                       collection_id=collection_id, path=path,
                                        model=model,
                                        reasoning_effort=reasoning_effort,
                                        show_process=resolved,
@@ -2231,7 +2303,7 @@ class PageIndexClient:
                                            enable_citations=enable_citations,
                                            doc_id=doc_id, model=model,
                                            folder_id=folder_id,
-                                           collection_id=collection_id,
+                                           collection_id=collection_id, path=path,
                                            reasoning_effort=reasoning_effort,
                                            max_turns=max_turns,
                                            backend=backend,
@@ -2242,7 +2314,7 @@ class PageIndexClient:
         result = self.chat_completions(messages, doc_id=doc_id, model=model,
                                        enable_citations=enable_citations,
                                        folder_id=folder_id,
-                                       collection_id=collection_id,
+                                       collection_id=collection_id, path=path,
                                        reasoning_effort=reasoning_effort,
                                        max_turns=max_turns, backend=backend,
                                        extra_headers=extra_headers,
@@ -2283,6 +2355,7 @@ class PageIndexClient:
         *,
         folder_id: Optional[str] = None,
         collection_id: Optional[str] = None,
+        path: Optional[str] = None,
     ) -> Union[ChatObject, Iterator[str], Iterator[ChatObject]]:
         """
         Kept for existing code — new code calls ``chat()``. Everything
@@ -2361,6 +2434,7 @@ class PageIndexClient:
             collection_id: Collection ID to keep discovery in that
                 collection's documents, as in ``chat()``: own-model
                 chat only, not with ``doc_id`` or ``folder_id``.
+            path: A folder's path, as in ``chat()``.
             temperature: Sampling temperature, passed through to the model.
             stream_metadata: With stream=True, yield chunk dicts instead of
                 text pieces.
@@ -2430,11 +2504,13 @@ class PageIndexClient:
             messages = [{"role": "user", "content": messages}]
         from .local_chat import _refuse_skeleton
         _refuse_skeleton(extra_body)
+        if path is not None and collection_id is None:
+            folder_id, path = self._folder_at(path, folder_id) or "root", None
         if self._local_chat:
             from .local_chat import run_chat_completions
             return run_chat_completions(
                 self, messages, stream=stream, doc_id=doc_id,
-                folder_id=folder_id, collection_id=collection_id,
+                folder_id=folder_id, collection_id=collection_id, path=path,
                 temperature=temperature, stream_metadata=stream_metadata,
                 enable_citations=enable_citations, model=model,
                 max_turns=max_turns, top_p=top_p, max_tokens=max_tokens,
@@ -2503,6 +2579,7 @@ class PageIndexClient:
         *,
         folder_id: Optional[str] = None,
         collection_id: Optional[str] = None,
+        path: Optional[str] = None,
     ) -> Union[ChatObject, Iterator[ChatObject]]:
         """
         The engine behind ``chat(protocol="responses")``: document QA over
@@ -2551,6 +2628,7 @@ class PageIndexClient:
             collection_id: Collection ID to keep discovery in that
                 collection's documents, as in ``chat()``;
                 not with ``doc_id`` or ``folder_id``.
+            path: The path of a folder in that collection.
             instructions: Appended to the managed system prompt.
             temperature / top_p: Passed through to the model.
             max_turns: Cap on agent turns per call.
@@ -2578,7 +2656,7 @@ class PageIndexClient:
         from .local_chat import run_responses
         return run_responses(
             self, input, model=model, stream=stream, doc_id=doc_id,
-            folder_id=folder_id, collection_id=collection_id,
+            folder_id=folder_id, collection_id=collection_id, path=path,
             instructions=instructions, temperature=temperature, top_p=top_p,
             max_turns=max_turns, max_output_tokens=max_output_tokens,
             reasoning=reasoning, extra_body=extra_body,
@@ -2605,6 +2683,7 @@ class PageIndexClient:
         *,
         folder_id: Optional[str] = None,
         collection_id: Optional[str] = None,
+        path: Optional[str] = None,
     ) -> Union[ChatObject, MessagesStream]:
         """
         The engine behind ``chat(protocol="messages")``: document QA over
@@ -2664,6 +2743,7 @@ class PageIndexClient:
             collection_id: Collection ID to keep discovery in that
                 collection's documents, as in ``chat()``;
                 not with ``doc_id`` or ``folder_id``.
+            path: The path of a folder in that collection.
             system: Appended after the managed system blocks.
             temperature / top_p / top_k / stop_sequences: Passed through.
             max_turns: Cap on agent turns per call (default 10, like the
@@ -2696,7 +2776,7 @@ class PageIndexClient:
         return run_messages(
             self, messages, model=wire, route=route, max_tokens=max_tokens,
             stream=stream, doc_id=doc_id, folder_id=folder_id,
-            collection_id=collection_id, system=system,
+            collection_id=collection_id, path=path, system=system,
             temperature=temperature, top_p=top_p, top_k=top_k,
             stop_sequences=stop_sequences, max_turns=max_turns,
             thinking=thinking, extra_body=extra_body,
@@ -2711,7 +2791,8 @@ class PageIndexClient:
         'createdAt', 'pageNum', 'folderId', 'collectionId', 'metadata'}. Status
         is one of "queued", "processing", "completed", "failed" (local
         documents are always "completed"). 'metadata' is your own tags from
-        ``submit_document``, or None.
+        ``submit_document``, or None. Local also gives 'path', as
+        ``list_documents`` does.
 
         'createdAt' is UTC with no timezone marker, in both modes. To show
         it in the user's timezone::
@@ -2722,22 +2803,30 @@ class PageIndexClient:
         """
         return self._api.get_document(doc_id=doc_id)
 
-    def get_document_id(self, name: str) -> str:
+    def get_document_id(self, name: str, collection_id: Optional[str] = None) -> str:
         """
-        Look up a document's ID by its name or path. A path like
-        ``"Research/Papers/attention.pdf"`` is accepted: the folder
-        part is stripped because document names are unique across
-        the library.
+        Look up a document's ID by its name or path, like
+        ``"Research/Papers/attention.pdf"``. The folder part of a
+        library path is not checked, because document names are unique
+        across the library. In a collection several documents may have
+        one file name: its paths are matched whole. ``collection_id`` looks
+        in that collection alone; without it, in the library and every
+        collection.
 
-        Raises PageIndexAPIError if no document with that name exists.
+        Raises PageIndexAPIError if no document has that name or path, or
+        several do, with their IDs.
         """
-        name = name.rsplit("/", 1)[-1] if "/" in name else name
-        result = self._api.list_documents(limit=1, name=name)
-        docs = result.get("documents", [])
-        if docs:
-            return docs[0]["id"]
-        raise PageIndexAPIError(
-            f"No document named {name!r} found.", status_code=404)
+        docs = self._api.list_documents(
+            limit=1 if getattr(self, "api_key", None) and not collection_id else 10_000,
+            name=name.rsplit("/", 1)[-1], collection_id=collection_id).get("documents", [])
+        docs = ([doc for doc in docs if doc.get("path") == name]
+                or [doc for doc in docs if "/" not in name or not doc.get("collectionId")])
+        if not docs:
+            raise PageIndexAPIError(f"No document named {name!r} found.", status_code=404)
+        if len(docs) > 1:
+            ids = ", ".join(doc["id"] for doc in docs)
+            raise PageIndexAPIError(f"{name!r} names {len(docs)} documents ({ids}).")
+        return docs[0]["id"]
 
     def delete_document(self, doc_id: str) -> dict[str, Any]:
         """
@@ -2760,6 +2849,7 @@ class PageIndexClient:
         recursive: bool = False,
         collection_id: Optional[str] = None,
         filter: Optional[dict[str, Any]] = None,
+        path: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         List documents with pagination, newest first.
@@ -2769,44 +2859,73 @@ class PageIndexClient:
             offset (int): Number of documents to skip.
             folder_id (str, optional): List only the documents in this
                 folder; "root" is the library root.
-            recursive (bool): Include documents in ``folder_id``'s
-                descendant folders, flattened into one list.
+            recursive (bool): Include the documents in the sub-folders of
+                ``path`` or ``folder_id``, flattened into one list.
             collection_id (str, optional): List one collection's
-                documents. Passing ``folder_id`` or ``recursive`` too raises
-                PageIndexAPIError (HTTP 400).
+                documents: all of them, or with ``path`` a folder's. Passing
+                ``folder_id`` too raises PageIndexAPIError (HTTP 400).
             filter (dict, optional): List only the documents
                 whose metadata meets it, e.g. ``{"year": {"$gte": 2023}}``.
                 A key alone is equality; the operators are $eq, $ne, $in,
                 $gt, $gte, $lt, $lte, and $and / $or over a list of filters.
                 In local mode a key may have several at once, and a list
                 meets a condition when one of its items does.
+            path (str, optional): List only the documents in this folder,
+                ``"2024/Q3"``, and with ``recursive`` those below it: a folder
+                of the library or, with ``collection_id`` (local-only for
+                now), of the collection, where it may be one document's path
+                too. ``"/"`` is the top. Whole parts are compared, as written:
+                ``"2024"`` takes none of ``"2024-old"``.
+
+        With neither ``path``, ``folder_id`` nor ``collection_id``, every
+        document is listed, those in collections too.
 
         Returns:
             dict: {'documents': [...], 'total', 'limit', 'offset'}.
 
         Each document carries ``path``, its folder chain plus its file
         name, ``"Parent/Child/Q3.pdf"`` — what a flat listing otherwise
-        loses. Just the file name at the library root; None in a
-        collection, and for a folder reached only through a share of
-        something below it.
+        loses. Just the file name at the library root; in a collection,
+        local mode gives the path the document has there, its file name
+        unless ``submit_document(path=)`` said another, and the cloud None,
+        as for a folder reached only through a share of something below it.
         """
+        if path is not None and collection_id is None:
+            folder_id, path = self._folder_at(path, folder_id) or "root", None
+        elif path is not None:
+            self._local_only("list_documents(collection_id=, path=)")
         return self._api.list_documents(limit=limit, offset=offset,
                                         folder_id=folder_id, recursive=recursive,
                                         collection_id=collection_id,
-                                        metadata_filter=filter)
+                                        metadata_filter=filter,
+                                        **({} if path is None else {"path": path}))
 
     def update_document(self, doc_id: str, *,
                         metadata: Optional[dict[str, Any]] = None,
-                        folder_id: Optional[str] = None) -> dict[str, Any]:
+                        folder_id: Optional[str] = None,
+                        path: Optional[str] = None,
+                        collection_id: Optional[str] = None) -> dict[str, Any]:
         """
-        Set metadata keys on a document: a key set to None is removed, and
-        the keys not named stay. The metadata rules of ``submit_document()``
-        apply: a breach raises PageIndexAPIError (HTTP 400). Local: in a
+        Change a document's metadata, move it, or both at once.
+
+            client.update_document(doc_id, metadata={"year": 2025, "draft": None})
+            client.update_document(doc_id, path="2024/Q3/")    # to a folder of the library
+            client.update_document(doc_id, collection_id=papers, path="2024/Q3/")
+            client.update_document(doc_id, collection_id=papers, path="2024/Q3/new-name.pdf")
+
+        ``metadata`` sets keys: a key set to None is removed, and the keys
+        not named stay. The metadata rules of ``submit_document()`` apply,
+        those of the place the document is moved to: a breach raises
+        PageIndexAPIError (HTTP 400), and nothing is changed. Local: in a
         collection, the document's own value counts for a key's type too;
         when no other document has the key, remove it first to set another
         type.
 
-            client.update_document(doc_id, metadata={"year": 2025, "draft": None})
+        ``path`` and ``collection_id`` name the whole place, as in
+        ``submit_document()``: ``path`` alone is a folder of the library, so
+        it takes a document out of its collection. A document keeps its ID,
+        its outline and its name; a name that is taken where it goes is
+        numbered.
 
         On the cloud the client reads the document's metadata, then writes
         the whole of it back, so of two writers at once the later one wins.
@@ -2814,20 +2933,36 @@ class PageIndexClient:
         Args:
             doc_id (str): Document ID.
             metadata (dict, optional): The keys to set. The cloud needs it.
-            folder_id (str, optional): Local-only: the folder to move the
-                document to; "root" is the library root. The cloud API
-                moves no document, so there it raises PageIndexAPIError.
+            folder_id (str, optional): The ID of the library's folder to move
+                the document to, as ``path`` does by its path; "root" is the
+                library itself. Local-only for now, as ``path`` and
+                ``collection_id`` are: on the cloud each raises
+                PageIndexAPIError.
+            path (str, optional): Where to move the document. In the library,
+                a folder there is, ``"2024/Q3/"``, or ``"/"``, the library
+                itself. With ``collection_id``, a folder of the collection, or
+                the document's path there, ``"2024/Q3/new-name.pdf"``, whose
+                last part becomes its name; one that is taken raises
+                PageIndexAPIError (HTTP 409).
+            collection_id (str, optional): The ID of the collection to move
+                the document to. Without ``path`` it goes to the top, or
+                stays where it is when it is in that collection already.
 
         Returns:
             dict: {'doc_id', 'metadata'}: the metadata as it now stands;
-            in local mode also 'folderId'.
+            in local mode also 'folderId', 'collectionId' and 'path'.
         """
         if not getattr(self, "api_key", None):
-            return self._api.update_document(doc_id, metadata, folder_id)
-        if folder_id is not None or metadata is None:
+            if path is not None and collection_id is None:
+                folder_id, path = self._folder_for_file(
+                    path, folder_id, "Failed to update document") or "root", None
+            return self._api.update_document(
+                doc_id, metadata, folder_id, collection_id, path)
+        if (folder_id, path, collection_id) != (None, None, None) or metadata is None:
             raise PageIndexAPIError(
                 "update_document changes a cloud document's metadata: pass "
-                "metadata=, and no folder_id, which is local-only.")
+                "metadata=, and no folder_id, path or collection_id, which are "
+                "local-only.")
         api = self._api
         current = api.get_document(doc_id).get("metadata") or {}
         return api.set_document_metadata(doc_id, {
@@ -3357,9 +3492,9 @@ class PageIndexClient:
                 documents by name or by library path
                 (``Research/2024/Q3.pdf``), and the ids come from here;
                 without it your own library is listed. With it, a cited
-                path matches by its file name. Two documents sharing a
-                cited name raise PageIndexAPIError naming both ids: pass
-                ``doc_id`` to pick.
+                path that none of them is at matches by its file name. Two
+                documents sharing a cited name raise PageIndexAPIError
+                naming both ids: pass ``doc_id`` to pick.
 
         Returns:
             list: One dict per distinct citation: ``{'document', 'doc_id',
@@ -3386,28 +3521,32 @@ class PageIndexClient:
         citations = _parse_citations(answer)
         if not citations:
             return []
-        names: dict[str, list[str]] = {}
+        cloud = bool(getattr(self, "api_key", None))
         if doc_id is not None:
             doc_ids = [doc_id] if isinstance(doc_id, str) else doc_id
-            for one_id in dict.fromkeys(doc_ids):
-                name = self.get_document(one_id)["name"]
-                names.setdefault(name, []).append(one_id)
+            docs = [{**self.get_document(one_id), "id": one_id}
+                    for one_id in dict.fromkeys(doc_ids)]
         else:
             from .agent_tools import _all_documents
-            for doc in _all_documents(self):
-                if doc.get("name") and doc.get("id"):
-                    names.setdefault(doc["name"], []).append(doc["id"])
-                if doc.get("path") and doc.get("id"):
-                    names.setdefault(doc["path"], []).append(doc["id"])
+            docs = _all_documents(self)
+        names: dict[str, list[str]] = {}
+        paths: dict[str, list[str]] = {}
+        for doc in docs:
+            for known, key in ((names, "name"), (paths, "path")):
+                if doc.get(key) and doc.get("id"):
+                    known.setdefault(doc[key], []).append(doc["id"])
         resolved: list[dict[str, Any]] = []
         for citation in citations:
             cited = citation["document"]
-            ids = names.get(cited)
+            ids = paths.get(cited, [])
+            # A cloud answer may name a document in a folder by its name alone.
+            if cloud or not ids:
+                ids = ids + names.get(cited, [])
             if not ids and doc_id is not None:
-                # Document metadata carries no path: a cited path matches
+                # Cloud document metadata carries no path: a cited path matches
                 # by its file name within the scoped documents.
-                ids = names.get(cited.rsplit("/", 1)[-1])
-            ids = list(dict.fromkeys(ids or []))
+                ids = names.get(cited.rsplit("/", 1)[-1], [])
+            ids = list(dict.fromkeys(ids))
             if len(ids) > 1:
                 raise PageIndexAPIError(
                     f"{citation['document']!r} names {len(ids)} documents "
@@ -3534,7 +3673,8 @@ class PageIndexClient:
         is its path, ``"Research/2024"``.
 
         Args:
-            name (str): The folder's name.
+            name (str): The folder's name, or its path, ``"Research/2024"``:
+                a folder of it that is not there yet is created too.
             description (str, optional): What the folder holds.
             parent_folder_id (str, optional): The ID of the folder to create
                 it in. Without it, a top-level folder.
@@ -3544,11 +3684,24 @@ class PageIndexClient:
             'created_at', 'file_count', 'children_count'}}. Local mode keeps
             no 'created_at': it is None.
         """
+        if "/" in name or "\\" in name:
+            from .local_api import _collection_path
+            *above, name = _collection_path(name, "Failed to create folder").split("/")
+            there = {(row.get("parent_folder_id"), row["name"]): row["id"]
+                     for row in self._api.list_folders()["folders"]} if above else {}
+            for parent in above:
+                inside = None if parent_folder_id == "root" else parent_folder_id
+                parent_folder_id = (
+                    there.get((inside, parent))
+                    or there.get((inside, normalize_filename(parent)))
+                    or self._api.create_folder(
+                        name=parent, parent_folder_id=inside)["folder"]["id"])
         return self._api.create_folder(
             name=name, description=description, parent_folder_id=parent_folder_id,
         )
 
-    def list_folders(self, parent_folder_id: Optional[str] = None) -> dict[str, Any]:
+    def list_folders(self, parent_folder_id: Optional[str] = None,
+                     collection_id: Optional[str] = None) -> dict[str, Any]:
         """
         List folders.
 
@@ -3556,28 +3709,104 @@ class PageIndexClient:
             parent_folder_id (str, optional): A folder's ID, for its
                 subfolders; "root" for the top-level folders alone. Without
                 it, every folder.
+            collection_id (str, optional): List a collection's folders, every
+                one at any depth. Local-only for now. Not with
+                ``parent_folder_id`` (HTTP 400).
 
         Returns:
-            dict: {'folders': [...], 'total'}; each folder is {'id', 'name',
-            'description', 'parent_folder_id', 'created_at', 'updated_at',
-            'file_count', 'children_count'}. Local mode keeps no times: both
-            are None.
+            dict: {'folders': [...], 'total'}; each folder has its 'path' and
+            'document_count', the documents in it and in the folders below it.
+            A folder of the library also has 'id', 'name', 'description',
+            'parent_folder_id', 'created_at', 'updated_at' and
+            'children_count'. Local mode keeps no times: both are None. Its
+            'file_count', without the folders below, is there for code from
+            before 'document_count'.
         """
-        return self._api.list_folders(
-            parent_folder_id=parent_folder_id,
-        )
+        if collection_id is not None:
+            if parent_folder_id is not None:
+                raise PageIndexAPIError(
+                    "Failed to list folders: a collection's folders have no IDs: "
+                    "pass collection_id without parent_folder_id.", status_code=400)
+            self._local_only("list_folders(collection_id=)")
+            return cast(Any, self._api).list_collection_folders(collection_id)
+        listing = self._api.list_folders(parent_folder_id=parent_folder_id)
+        every = (listing if parent_folder_id is None
+                 else self._api.list_folders())["folders"]
+        by_id = {row["id"]: row for row in [*every, *listing["folders"]]}
+        above: dict[str, list[str]] = {}  # each folder's IDs, itself first
+        for folder_id in by_id:
+            chain, current = [], folder_id
+            while current in by_id and current not in chain:
+                chain.append(current)
+                current = by_id[current].get("parent_folder_id")
+            above[folder_id] = chain
+        counts: Counter = Counter()
+        for folder_id, chain in above.items():
+            counts.update(dict.fromkeys(chain, by_id[folder_id].get("file_count") or 0))
+        return {**listing, "folders": [
+            {**row, "path": "/".join(by_id[one]["name"] for one in reversed(above[row["id"]])),
+             "document_count": counts[row["id"]]}
+            for row in listing["folders"]]}
 
-    def delete_folder(self, folder_id: str) -> dict[str, Any]:
+    def delete_folder(self, folder_id: Optional[str] = None, path: Optional[str] = None,
+                      collection_id: Optional[str] = None) -> dict[str, Any]:
         """
         Delete a folder, with every document and subfolder in it. A document
         still queued or processing stays, with its folder, while the rest is
         deleted, and PageIndexAPIError (HTTP 409) is raised: call again once
         it has finished.
 
+        Args:
+            folder_id (str, optional): The folder's ID.
+            path (str, optional): Its path instead, ``"2024/Q3"``. ``"/"``,
+                everything there is, raises PageIndexAPIError (HTTP 400).
+            collection_id (str, optional): With ``path``, delete that folder of
+                the collection. Local-only for now.
+
         Returns:
             dict: {'folder_id', 'deleted': True, 'deleted_documents',
-            'deleted_folders', 'surviving_folders'}.
+            'deleted_folders', 'surviving_folders'}; of a collection,
+            {'collection_id', 'path', 'deleted': True, 'deleted_documents'}.
         """
+        prefix = "Failed to delete folder"
+        if collection_id is not None:
+            from .agent_tools import _all_documents
+            from .local_api import _collection_path
+            self._local_only("delete_folder(collection_id=)")
+            place = _collection_path(path or "", prefix)
+            if folder_id is not None or not place:
+                raise PageIndexAPIError(
+                    f"{prefix}: pass the path of a folder of the collection; "
+                    "delete_collection() deletes the whole of it.", status_code=400)
+            documents = [doc for doc in _all_documents(
+                self, collection_id=collection_id, path=place, recursive=True)
+                if doc["path"] != place]
+            if not documents:
+                raise PageIndexAPIError(
+                    f"{prefix}: no folder at path {place!r} in this collection.",
+                    status_code=404)
+            busy = []
+            for doc in documents:
+                try:
+                    self._api.delete_document(doc["id"])
+                except PageIndexAPIError as exc:
+                    if exc.status_code == 409:
+                        busy.append(doc["path"])
+                    elif exc.status_code != 404:  # deleted meanwhile
+                        raise
+            if busy:
+                raise PageIndexAPIError(
+                    f"{prefix}: {len(busy)} of its {len(documents)} documents are still "
+                    f"processing, {busy[0]!r} first: call again once they have "
+                    "finished. The rest are deleted.", status_code=409)
+            return {"collection_id": collection_id, "path": place, "deleted": True,
+                    "deleted_documents": len(documents)}
+        if path is not None:
+            folder_id = self._folder_at(path, folder_id)
+        if folder_id is None:
+            raise PageIndexAPIError(
+                f"{prefix}: pass the path or folder_id of one folder, not of the "
+                "library itself.", status_code=400)
         return self._api.delete_folder(folder_id=folder_id)
 
     # ---------- COLLECTION MANAGEMENT ----------
@@ -3760,23 +3989,18 @@ class PageIndexClient:
     # ---------- PATH HELPERS ----------
 
     def _folder_paths(self) -> dict[str, str]:
-        folders = {f["id"]: f for f in self.list_folders()["folders"]}
-        paths = {}
-        for folder_id in folders:
-            names, current = [], folder_id
-            while current in folders and len(names) < len(folders):
-                names.append(folders[current]["name"])
-                current = folders[current].get("parent_folder_id")
-            paths[folder_id] = "/".join(reversed(names))
-        return paths
+        return {row["id"]: row["path"] for row in self.list_folders()["folders"]}
 
     def get_document_path(self, doc_id: str) -> str:
         """
         A document's path: its folder's path and its name, e.g.
         ``"Research/Papers/attention.pdf"``. Just the name when the
-        document sits outside the API's folders, as at the library root.
+        document sits outside the API's folders, as at the library root. Of
+        a local document in a collection, its path there.
         """
         doc = self.get_document(doc_id)
+        if doc.get("path"):  # a local document's
+            return doc["path"]
         folder = doc.get("folderId") and self._folder_paths().get(doc["folderId"])
         return f"{folder}/{doc['name']}" if folder else doc["name"]
 
@@ -3801,7 +4025,11 @@ class PageIndexClient:
         paths = self._folder_paths()
         ids = [fid for fid, p in paths.items() if p == path]
         if not ids and isinstance(path, str):
-            ids = [fid for fid, p in paths.items() if p == path.strip("/")]
+            bare = path.strip("/")
+            # Creating a folder normalizes its name.
+            named = "/".join(map(normalize_filename, bare.split("/")))
+            ids = [fid for fid, p in paths.items() if p == bare] or [
+                fid for fid, p in paths.items() if p == named]
         if not ids:
             raise PageIndexAPIError(
                 f"No folder at path {path!r}.", status_code=404)

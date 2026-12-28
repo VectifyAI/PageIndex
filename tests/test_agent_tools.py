@@ -119,8 +119,12 @@ def test_local_schema_structure_matches_contract():
         assert not (set(hidden) & set(contract["schema"].get("required", []))), name
         assert set(contract["schema"].get("required", [])) <= set(
             local.get("required", [])) <= set(local["properties"]), name
-        assert stripped(local, drop=_LOCAL_PARAMS.get(name, ())) == stripped(
-            contract["schema"], drop=hidden), name
+        # A parameter of the contract that is described otherwise here is compared too.
+        # One that leaves out a bound of the contract's is its own.
+        own = {param for param, spec in _LOCAL_PARAMS.get(name, {}).items()
+               if param not in contract["schema"]["properties"] or None in spec.values()}
+        assert stripped(local, drop=own) == stripped(
+            contract["schema"], drop={*hidden, *own}), name
 
 
 def test_local_guidance_references_only_local_tools(client):
@@ -176,7 +180,6 @@ def test_list_documents_pagination(client, store_path):
     first, _ = run(client, "list_documents", limit=2)
     assert [d["name"] for d in first["documents"]] == ["doc2.pdf", "doc1.pdf"]
     assert first["has_more"] is True and first["next_offset"] == 2
-    assert "page through the rest" in json.dumps(first["next_steps"])
     # Without the first call's recursive or path, it would page another listing.
     assert any("same arguments and `offset: next_offset`" in option
                for option in first["next_steps"]["options"])
@@ -184,7 +187,7 @@ def test_list_documents_pagination(client, store_path):
     assert [d["name"] for d in second["documents"]] == ["doc0.pdf"]
     assert second["has_more"] is False
     # No paging advice when there is nothing left to page through.
-    assert "page through the rest" not in json.dumps(second["next_steps"])
+    assert "next_offset" not in json.dumps(second["next_steps"])
 
 
 def test_list_documents_scopes_that_are_not_here_are_refused(client, store_path):
@@ -194,7 +197,7 @@ def test_list_documents_scopes_that_are_not_here_are_refused(client, store_path)
     for scope, code in (({"path": "Research"}, "NOT_FOUND"),
                         ({"folder_id": "folder-123"}, "NOT_FOUND"),
                         ({"collection": "papers"}, "NOT_FOUND"),
-                        ({"collection": "papers", "path": "Research"}, "INVALID_INPUT")):
+                        ({"collection": "papers", "path": "Research"}, "NOT_FOUND")):
         payload, is_error = run(client, "list_documents", **scope)
         assert is_error and payload["errorCode"] == code, scope
     bad_sort, is_error = run(client, "list_documents", sort="relevance")
@@ -573,15 +576,15 @@ def test_unknown_argument_is_refused(client, store_path):
             ("list_documents", {"metadata_filter": '{"year": 2024}'}, "metadata_filter"),
             ("get_document", {"path": "report.pdf", "bogus": True}, "bogus"),
             ("get_document", {"doc_name": "report.pdf"}, "doc_name without collection"),
-            ("get_folder_structure", {"collection": "papers"}, "collection")):
+            ("get_metadata_schema", {"path": "Research"}, "path")):
         payload, is_error = run(client, name, **arguments)
         assert is_error and payload["errorCode"] == "INVALID_INPUT"
         assert payload["error"] == f"{name}() does not take {wrong}"
     payload, is_error = run(client, "list_documents", folder_id="root", sort="time")
     assert not is_error  # what the cloud's tools still take
-    scoped, is_error = run(client, "read_pages", mode="text", path="report.pdf",
-                           pages="1", collection="papers")
-    assert is_error and "name the document by `doc_name`" in scoped["error"]
+    scoped, is_error = run(client, "read_pages", mode="text", pages="1",
+                           collection="papers")
+    assert is_error and "name the document by its `path`" in scoped["error"]
 
 
 def test_execution_type_error_is_internal_not_invalid_input(client, store_path,
@@ -3088,7 +3091,7 @@ def test_doc_targeting_is_one_lookup_per_document():
     class Client:
         def get_document(self, doc_id):
             calls.append(doc_id)
-            return {"id": doc_id, "name": f"{doc_id}.pdf",
+            return {"id": doc_id, "name": f"{doc_id}.pdf", "path": f"{doc_id}.pdf",
                     "status": "completed",
                     "metadata": {"quarter": "Q3", "nested": {"x": 1}}}
 

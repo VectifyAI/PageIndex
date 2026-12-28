@@ -8,11 +8,12 @@ import multiprocessing
 import operator
 import os
 import re
+import unicodedata
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 # utils, which loads the LLM libraries, is imported where it is used: reading a
 # library (`pageindex mcp`) takes none of them.
@@ -124,6 +125,7 @@ class LocalAPI:
         collection_id: str | None = None,
         outline_structure: str | None = None,
         tier: str | None = None,
+        path: str | None = None,
     ) -> dict[str, Any]:
         if getattr(multiprocessing.current_process(), "_inheriting", False):
             raise PageIndexAPIError(
@@ -140,6 +142,8 @@ class LocalAPI:
             raise PageIndexAPIError(
                 "Failed to submit document: collection_id cannot be combined with "
                 "folder_id.", status_code=400)
+        if path is not None:
+            path = _place_named(path, "Failed to submit document")
         for name, value in (("outline_structure", outline_structure), ("tier", tier)):
             if value is not None:
                 raise PageIndexAPIError(
@@ -183,20 +187,24 @@ class LocalAPI:
                 "Failed to submit document: the PDF has no text. All pages are "
                 "blank or scans, and scans need PageIndex Cloud."
             )
-        self._unique_doc_name(doc_name)
         self._check_fields(metadata, collection_id, "Failed to submit document")
+        if collection_id is None:
+            self._unique_doc_name(doc_name)
+        else:
+            self._place(collection_id, path, doc_name)
 
         doc_id = "pi-" + uuid.uuid4().hex
         try:
             return self._index(doc_id, file_path, doc_name, page_texts, mode,
-                               folder, metadata, collection_id)
+                               folder, metadata, collection_id, path)
         except BaseException:
             self._store.delete_document(doc_id)
             raise
 
     def _index(self, doc_id: str, file_path: str, doc_name: str,
                page_texts: list[str], mode: str, folder: str,
-               metadata: dict | None, collection_id: str | None) -> dict[str, Any]:
+               metadata: dict | None, collection_id: str | None,
+               path: str | None) -> dict[str, Any]:
         from .utils import LLMRetriesExhausted, remove_fields, run_off_loop
         try:
             # Before the model calls: a PDF the store cannot keep costs none.
@@ -209,10 +217,7 @@ class LocalAPI:
                 f"Failed to submit document: PageDB reads {len(stored_texts)} "
                 f"pages in the PDF where PyPDF2 reads {len(page_texts)}.")
 
-        usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
-                 "prompt_tokens_details": {"cached_tokens": 0,
-                                           "cache_write_tokens": 0},
-                 "completion_tokens_details": {"reasoning_tokens": 0}}
+        usage = _usage()
         try:
             if mode == "flash":
                 structure, description = run_off_loop(
@@ -242,9 +247,16 @@ class LocalAPI:
             # At the library root if its folder was deleted meanwhile.
             folder = folder if folder and folder in self._store.folders() else ""
             self._check_fields(metadata, collection_id, "Failed to submit document")
+            placed = {}
+            if collection_id is None:
+                doc_name = self._unique_doc_name(doc_name)
+            else:
+                path = self._place(collection_id, path, doc_name)
+                doc_name = path.rpartition("/")[2]
+                placed = {"path": path}
             meta = {
                 "id": doc_id,
-                "name": self._unique_doc_name(doc_name),
+                "name": doc_name,
                 "description": description,
                 "status": "completed",
                 "createdAt": _now_iso(),
@@ -253,15 +265,54 @@ class LocalAPI:
                 "collectionId": collection_id,
                 "metadata": metadata,
                 "mode": mode,
+                **placed,
             }
             self._store.save_document(
                 doc_id, meta, remove_fields(structure, fields=["text"]), pages)
         return {"doc_id": doc_id, "name": meta["name"], "usage": usage}
 
-    def _unique_doc_name(self, name: str) -> str:
-        """Mirror the cloud upload: a taken name gets _1.._99 appended,
-        beyond that the submit is rejected."""
-        taken = {meta.get("name") for meta in self._store.list_metas()}
+    def _place(self, collection_id: str, path: str | None, name: str,
+               prefix: str = "Failed to submit document", moved: str | None = None) -> str:
+        """The path a file takes in a collection. The last part of it is its file name,
+        numbered when taken, unless ``path`` has it: ``path`` may be a folder, ending in
+        "/", or None. Refused is a path a document is at, and one that is a folder where
+        a document is or a document where a folder is. ``moved`` is the ID of a document
+        that is moved: where it is now is free."""
+        documents = self._documents_in(collection_id)
+        paths = {_path(meta) for meta in documents if meta["id"] != moved}
+        if path is None or path.endswith("/"):
+            folder = (path or "").lstrip("/")
+            taken = {other[len(folder):].partition("/")[0] for other in paths
+                     if other.startswith(folder)}
+            if path is None:
+                return self._unique_doc_name(name, taken, prefix, moved)
+            path = folder + self._numbered(name, taken, prefix)
+        if path in paths:
+            raise PageIndexAPIError(
+                f"{prefix}: {path!r} is already a document in this collection.",
+                status_code=409)
+        if any(other.startswith(f"{path}/") for other in paths):
+            raise PageIndexAPIError(
+                f"{prefix}: {path!r} is a folder in this collection.", status_code=409)
+        for other in map(_path, documents):
+            if path.startswith(f"{other}/"):
+                raise PageIndexAPIError(
+                    f"{prefix}: {other!r} is a document in this collection, so it "
+                    "cannot hold one.", status_code=409)
+        return path
+
+    def _unique_doc_name(self, name: str, others: Iterable[str] = (),
+                         prefix: str = "Failed to submit document",
+                         moved: str | None = None) -> str:
+        """Mirror the cloud upload: a name the library has is numbered. ``others``
+        are the names it cannot have either: those at the top of its collection."""
+        return self._numbered(name, {
+            meta.get("name") for meta in self._store.list_metas()
+            if meta["id"] != moved}.union(others), prefix)
+
+    @staticmethod
+    def _numbered(name: str, taken: "set[str]", prefix: str) -> str:
+        """``name``, with _1.._99 appended when taken; beyond that it is refused."""
         if name not in taken:
             return name
         for num in range(1, 100):
@@ -269,7 +320,7 @@ class LocalAPI:
             if candidate not in taken:
                 return candidate
         raise PageIndexAPIError(
-            "Failed to submit document: Too many files with similar names. "
+            f"{prefix}: Too many files with similar names. "
             "Please use a different file name."
         )
 
@@ -460,6 +511,7 @@ class LocalAPI:
         return {**{key: meta.get(key) for key in
                    ("id", "name", "description", "status", "createdAt", "pageNum",
                     "folderId", "collectionId", "metadata")},
+                "path": _path(meta),
                 **({"error": meta["error"]} if meta.get("error") else {})}
 
     def page_image(self, doc_id: str, page: int,
@@ -554,17 +606,29 @@ class LocalAPI:
             for page in self._store.get_pages(doc_id) if page["page_index"] in pages})
 
     def update_document(self, doc_id: str, metadata: dict | None = None,
-                        folder_id: str | None = None) -> dict[str, Any]:
+                        folder_id: str | None = None, collection_id: str | None = None,
+                        path: str | None = None) -> dict[str, Any]:
+        """``path`` is a place in the collection ``collection_id`` names."""
         prefix = "Failed to update document"
+        if collection_id is not None and folder_id is not None:
+            raise PageIndexAPIError(
+                f"{prefix}: collection_id cannot be combined with folder_id.",
+                status_code=400)
+        if path is not None:
+            path = _place_named(path, prefix)
         changes: dict[str, Any] = {}
         with self._store.lock():
             meta = self._require_doc(doc_id, prefix)
             if folder_id is not None:
-                if meta.get("collectionId"):
-                    raise PageIndexAPIError(
-                        f"{prefix}: a document in a collection cannot be moved to a "
-                        "folder.", status_code=400)
                 changes["folderId"] = self._folder_path(folder_id, prefix) or None
+                if meta.get("collectionId"):
+                    changes.update(collectionId=None, path=None, name=self._unique_doc_name(
+                        meta["name"], prefix=prefix, moved=doc_id))
+            elif path is not None or collection_id not in (None, meta.get("collectionId")):
+                self._require_collection(collection_id, prefix)
+                path = self._place(collection_id, path, meta["name"], prefix, doc_id)
+                changes.update(folderId=None, collectionId=collection_id, path=path,
+                               name=path.rpartition("/")[2])
             if metadata is not None:
                 _check_metadata(metadata, prefix)
                 changes["metadata"] = {
@@ -575,7 +639,8 @@ class LocalAPI:
             self._check_fields(meta.get("metadata"), meta.get("collectionId"), prefix)
             self._store.update_meta(doc_id, **changes)
         return {"doc_id": doc_id, "metadata": meta.get("metadata"),
-                "folderId": meta.get("folderId")}
+                "folderId": meta.get("folderId"), "collectionId": meta.get("collectionId"),
+                "path": _path(meta)}
 
     def delete_document(self, doc_id: str) -> dict[str, Any]:
         if not self._store.delete_document(doc_id):
@@ -592,6 +657,7 @@ class LocalAPI:
         recursive: bool = False,
         collection_id: str | None = None,
         metadata_filter: dict | None = None,
+        path: str | None = None,
     ) -> dict[str, Any]:
         if limit < 1 or limit > 10000:
             raise ValueError("limit must be between 1 and 10000")
@@ -606,12 +672,16 @@ class LocalAPI:
         metas = sorted(self._store.list_metas(), reverse=True,
                        key=lambda m: m.get("createdAt") or "")
         if collection_id is not None:
-            if folder_id is not None or recursive:
+            if folder_id is not None:
                 raise PageIndexAPIError(
-                    f"{prefix}: collection_id cannot be combined with folder_id or "
-                    "recursive.", status_code=400)
+                    f"{prefix}: collection_id cannot be combined with folder_id.",
+                    status_code=400)
             self._require_collection(collection_id, prefix)
             metas = [m for m in metas if m.get("collectionId") == collection_id]
+            if path is not None:  # the folder's documents, or the one document at it
+                place = _collection_path(path, prefix)
+                metas = [m for m in metas if _path(m) == place
+                         or _in_folder(_path(m).rpartition("/")[0], place, recursive)]
         if name is not None:
             metas = [m for m in metas if m.get("name") == name]
         if folder_id is not None:
@@ -628,8 +698,7 @@ class LocalAPI:
             "pageNum": m.get("pageNum", 0),
             "folderId": m.get("folderId"),
             "collectionId": m.get("collectionId"),
-            "path": (None if m.get("collectionId") else
-                     "/".join(filter(None, (m.get("folderId"), m["name"])))),
+            "path": _path(m),
             "metadata": m.get("metadata"),
             "features": {},
             # Of a document whose processing, by another program, failed.
@@ -694,6 +763,17 @@ class LocalAPI:
         } for path in paths
             if parent_folder_id is None or path.rpartition("/")[0] == parent]
         return {"folders": folders, "total": len(folders)}
+
+    def list_collection_folders(self, collection_id: str) -> dict[str, Any]:
+        self._require_collection(collection_id, "Failed to list folders")
+        counts: Counter = Counter()
+        for meta in self._documents_in(collection_id):
+            folder = _path(meta).rpartition("/")[0]
+            while folder:
+                counts[folder] += 1
+                folder = folder.rpartition("/")[0]
+        return {"folders": [{"path": path, "document_count": counts[path]}
+                            for path in sorted(counts)], "total": len(counts)}
 
     def delete_folder(self, folder_id: str) -> dict[str, Any]:
         prefix = "Failed to delete folder"
@@ -889,6 +969,51 @@ class LocalAPI:
             self._declare(
                 folder_id, collection_id, None, "Failed to delete metadata schema")
         return {**owner, "deleted": True}
+
+
+def _usage() -> dict[str, Any]:
+    """The tokens of no model call, in the shape those of indexing are summed in."""
+    return {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+            "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+            "completion_tokens_details": {"reasoning_tokens": 0}}
+
+
+def _path(meta: dict) -> str:
+    """Where a document is: in a collection the path it has there, its file name when
+    it was given none; in the library its folder's path and its name."""
+    if meta.get("collectionId"):
+        return meta.get("path") or meta["name"]
+    return "/".join(filter(None, (meta.get("folderId"), meta["name"])))
+
+
+def _collection_path(path: str, error_prefix: str) -> str:
+    """A path in a collection in the one form PageDB keeps a path in, however it is
+    written: its parts with "/" between them, none empty or with spaces around it,
+    in composed Unicode. "" is the collection itself."""
+    parts = [part.strip() for part in unicodedata.normalize(
+        "NFC", str(path)).replace("\\", "/").split("/")]
+    parts = [part for part in parts if part]
+    if any(part in (".", "..") for part in parts) or any(
+            unicodedata.category(character) in ("Cc", "Cs")
+            for part in parts for character in part):
+        raise PageIndexAPIError(
+            f'{error_prefix}: a path cannot have ".", ".." or a control character '
+            f"in it: {path!r}.", status_code=400)
+    return "/".join(parts)
+
+
+def _place_named(path: str, error_prefix: str) -> str:
+    """The place in a collection that ``path`` names for a file: ending in a separator,
+    it is a folder, and keeps one to say so."""
+    into_folder = str(path).replace("\\", "/").rstrip().endswith("/")
+    path = _collection_path(path, error_prefix)
+    if into_folder:
+        return path + "/"
+    if not path.lower().endswith(".pdf"):
+        raise PageIndexAPIError(
+            f'{error_prefix}: {path!r} does not end in ".pdf", as the file does. To put '
+            f'the file in that folder, write path="{path}/".', status_code=400)
+    return path
 
 
 def _in_folder(folder_id: str | None, folder: str, recursive: bool) -> bool:

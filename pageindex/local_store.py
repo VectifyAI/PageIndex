@@ -126,6 +126,7 @@ def _is_valid_meta(meta, doc_id: str) -> bool:
         and page_num >= 0
         and (meta.get("folderId") is None
              or isinstance(meta.get("folderId"), str))
+        and (meta.get("path") is None or isinstance(meta.get("path"), str))
         and (meta.get("metadata") is None
              or isinstance(meta.get("metadata"), dict))
         and (meta.get("mode") is None or isinstance(meta.get("mode"), str))
@@ -203,7 +204,8 @@ class DocStore:
         self._write_manifest(manifest)
 
     def update_meta(self, doc_id: str, **changes) -> None:
-        """Changes a document's ``folderId`` or ``metadata``."""
+        """Changes a document's ``metadata``, or its place: ``folderId``, or
+        ``collectionId`` with ``path`` and ``name``."""
         self._write_meta(doc_id, {**self.get_meta(doc_id), **changes})
 
     def _read_doc_file(self, doc_id: str, name: str):

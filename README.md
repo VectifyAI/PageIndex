@@ -250,13 +250,15 @@ docs = client.list_documents()                  # every indexed document
 
 To remove a document, call `client.delete_document(doc_id)`.
 
-Keep them in folders. A local folder's ID is its path:
+Keep them in folders. A folder goes by its path:
 
 ```python
-folder = client.create_folder("Research")["folder"]["id"]     # "Research"
-client.submit_document("paper.pdf", folder_id=folder)         # index into it
-client.update_document(doc_id, folder_id=folder)              # or move a document there
-client.chat("What do these papers agree on?", folder_id=folder)
+client.create_folder("Research/2024")                         # and "Research", when it isn't there yet
+client.submit_document("paper.pdf", path="Research/2024/")    # ends in "/": into this folder
+client.list_documents(path="Research", recursive=True)        # without recursive, no sub-folders
+client.chat("What do these papers agree on?", path="Research")
+client.update_document(doc_id, folder_id="Research")          # move a document: a local folder's ID is its path
+client.delete_folder(path="Research/2024")                    # with the documents in it
 ```
 
 Or keep them in a collection, a set of documents beside the folders that you filter by metadata:
@@ -267,6 +269,16 @@ client.submit_document("paper.pdf", collection_id=papers, metadata={"year": 2024
 client.list_documents(collection_id=papers, filter={"year": {"$gte": 2023}})
 client.chat("What do these papers agree on?", collection_id=papers)
 ```
+
+A document can have a path in its collection, which gives the collection folders:
+
+```python
+client.submit_document("q3.pdf", collection_id=papers, path="2024/Q3/report.pdf")
+client.list_documents(collection_id=papers, path="2024", recursive=True)
+client.list_folders(collection_id=papers)                     # 2024 and 2024/Q3, with their document_count
+```
+
+A path that ends in `/` is a folder, which the file goes in under its own name, numbered when that name is taken. A collection's path may also name the document, as here; that name must be free. A collection's folders are the ones its documents' paths name, so you never create them.
 
 A collection learns its metadata fields from its documents. To allow only the fields you name, declare them. This also removes any other metadata its documents have:
 
