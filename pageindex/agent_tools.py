@@ -461,6 +461,8 @@ def _as_filter(client, text: Any, collection: Optional[str],
         wanted = json.loads(text) if isinstance(text, str) else text
     except ValueError:
         return text
+    if wanted is None:  # "null", which list_documents would take for no filter
+        return text
     scope, _ = _resolve_scope(client, "", True, collection, allowed_ids)
     documents = _scope_documents(_all_documents(client, **scope), allowed_ids)
     fields = dict.fromkeys(
