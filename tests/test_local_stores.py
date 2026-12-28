@@ -6,6 +6,7 @@ import sys
 import threading
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from PyPDF2 import PdfWriter
@@ -15,6 +16,7 @@ from pageindex import PageIndexAPIError, PageIndexClient, agent_tools, pagedb_st
 from pageindex.agent_tools import _tool_specs, call_tool
 from pageindex.flash import page_index_flash
 from pageindex.local_api import LocalAPI
+from pageindex.local_relevance_search import listed
 from pageindex.local_search import passages, search
 from pageindex.local_store import DocStore
 from pageindex.pdf_pages import PDFIUM_LOCK, draw
@@ -1316,3 +1318,141 @@ def test_zoom_in_refuses(client, submit, page_number, bbox, error):
     submit()
     assert error in _run(client, "zoom_in", path="report.pdf",
                          page_number=page_number, bbox=bbox)["error"]
+
+
+# ── Relevance Search ──
+
+@pytest.fixture
+def judge(monkeypatch, client):
+    """The library with Relevance Search, by an API that finds a page or document 0.9
+    likely when it was sent the question, 0.1 when not. ``sent``: each request's body."""
+    import requests
+    judge = SimpleNamespace(sent=[], status=200, fails=())
+
+    def post(self, url, headers, data, timeout):
+        assert headers["api_key"] == "search-key"
+        kind = url.removeprefix("https://api.example/").removesuffix("-search/")
+        body = json.loads(data)
+        judge.sent.append(body)
+        key = {"page": "page", "document": "id"}[kind]
+        items = [item for item in body[f"{kind}s"] if item[key] not in judge.fails]
+        answer = {
+            f"{kind}s": [{key: item[key], "scores": [
+                0.9 if question in item["text"] else 0.1 for question in body["questions"]]}
+                for item in items],
+            f"failed_{kind}s": list(judge.fails)}
+        return SimpleNamespace(status_code=judge.status, json=lambda: answer,
+                               text="Insufficient credits")
+    monkeypatch.setattr(requests.Session, "post", post)
+    client._api = PageIndexClient("search-key", storage=client.storage_path,
+                                  base_url="https://api.example/")._api
+    return judge
+
+
+def test_relevance_search_in_a_document(client, submit, judge):
+    submit(pages=[TEXT, CHART, TEXT])
+    here = {"path": "report.pdf"}
+    found = _run(client, "search_pages", questions=["pears", "zebra"], **here)
+    pears, zebra = found["results"]
+    assert pears["pages"] == [{"page": 2, "relevance": 0.9, "read": "image"}]
+    assert [page["page"] for page in pears["more_pages"]] == [1, 3]
+    assert zebra["pages"] == [] and len(zebra["more_pages"]) == 3
+    texts, chart = judge.sent[0]["pages"][::2], judge.sent[0]["pages"][1]
+    assert all("harvest costs" in page["text"] and "image" not in page for page in texts)
+    assert base64.b64decode(chart["image"]).startswith(b"\xff\xd8")  # a JPEG
+
+    ranged = _run(client, "search_pages", questions=["pears"], start_page=2, end_page=3,
+                  top_k=1, **here)
+    assert [page["page"] for page in judge.sent[-1]["pages"]] == [2, 3]  # it pays for these
+    assert ranged["results"] == [{"question": "pears", "pages": pears["pages"]}]
+    judge.fails = (3,)
+    partly = _run(client, "search_pages", questions=["pears"], **here)
+    assert partly["failed_pages"] == [3] and partly["results"][0]["pages"] == pears["pages"]
+
+
+def test_relevance_search_across_documents(client, submit, judge):
+    papers = client.create_collection("Papers")["collection"]["id"]
+    apples = submit("apples.pdf", metadata={"year": 2026}, collection_id=papers)
+    submit("pears.pdf", [CHART, TEXT])
+    found = _run(client, "search_documents", questions=["Line 3"], collection="Papers")
+    assert found["results"][0]["documents"] == [{
+        "name": "apples.pdf", "collection": "Papers", "page_count": 2,
+        "metadata": {"year": 2026}, "relevance": 0.9}]
+    sent, = judge.sent[0]["documents"]
+    assert (sent["id"], sent["name"], sent["metadata"]) == (apples, "apples.pdf", {"year": 2026})
+    assert "Line 3" in sent["text"] and CHART in sent["text"] and "image" not in sent
+    none = _run(client, "search_documents", questions=["zebra"])["results"][0]
+    assert none["documents"] == [] and len(none["more_documents"]) == 2
+    assert {"image" in document for document in judge.sent[-1]["documents"]} == {True, False}
+
+
+def test_a_relevance_search_too_big_for_a_request_goes_in_several(
+        client, submit, judge, monkeypatch):
+    submit(pages=[TEXT, CHART, TEXT])
+    monkeypatch.setattr("pageindex.local_relevance_search._MAX_BYTES", 5000)
+    found = _run(client, "search_pages", path="report.pdf", questions=["harvest"])
+    assert [[page["page"] for page in body["pages"]] for body in judge.sent] == [[1], [2], [3]]
+    assert [page["page"] for page in found["results"][0]["pages"]] == [1, 3]
+
+
+def test_a_search_of_too_many_documents_can_be_narrowed_to_the_root(
+        client, submit, judge, monkeypatch):
+    """The documents at the root are in no folder and no collection to name."""
+    monkeypatch.setattr("pageindex.local_relevance_search.MAX_DOCUMENTS", 1)
+    papers = client.create_collection("Papers")["collection"]["id"]
+    submit("apples.pdf", collection_id=papers)
+    submit("pears.pdf")
+    refused = _run(client, "search_documents", questions=["Line 3"])
+    assert refused["errorCode"] == "INVALID_INPUT" and not judge.sent
+    assert "`recursive=false`" in refused["next_steps"]["options"][0]
+    found = _run(client, "search_documents", questions=["Line 3"], recursive=False)
+    assert [doc["name"] for doc in found["results"][0]["documents"]] == ["pears.pdf"]
+
+
+def test_a_refused_relevance_search_says_why_and_what_else_there_is(client, submit, judge):
+    submit()
+    judge.status = 402
+    for name, more in (("search_pages", {"path": "report.pdf"}), ("search_documents", {})):
+        answer = _run(client, name, questions=["pears"], **more)
+        assert "Insufficient credits" in answer["error"]
+        assert 'no key or credits: set search="keyword".' in answer["next_steps"]["options"][1]
+
+
+def test_a_wrong_key_in_the_environment_stops_only_a_search(
+        client, submit, judge, monkeypatch):
+    submit()
+    monkeypatch.setenv("PAGEINDEX_API_KEY", "your key here")
+    client = PageIndexClient(storage=client.storage_path)
+    assert client.list_documents()["total"] == 1
+    error = _run(client, "search_documents", questions=["pears"])["error"]
+    assert "PAGEINDEX_API_KEY is not a PageIndex API key" in error
+    assert "your key here" not in error and not judge.sent
+
+
+def test_pages_that_cannot_be_read_are_not_said_to_be_searched(
+        client, submit, judge, monkeypatch):
+    submit()
+    monkeypatch.setattr(type(client._api._store), "get_pages", lambda self, doc_id: None)
+    found = _run(client, "search_pages", path="report.pdf", questions=["pears"])
+    assert "unreadable" in found["error"] and not judge.sent
+
+
+@pytest.mark.parametrize("relevance, top_k, expected", [
+    ([0.1, 0.6, 0.24, 0.3], None, ([1, 3], [2, 0])),
+    ([0.1, 0.31, 0.24, 0.0], None, ([1, 2], [0])),  # few, and none clearly likely
+    ([0.26, 0.31, 0.24, 0.3], None, ([1, 3, 0], [2])),  # as shown: 0.26 is 0.3
+    ([0.1, 0.0, 0.24], 2, ([2, 0], [])),
+    ([], None, ([], []))])
+def test_what_relevance_search_lists(relevance, top_k, expected):
+    assert listed(dict(enumerate(relevance)), top_k) == expected
+
+
+def test_a_search_is_described_as_it_is_done(client, judge, tmp_path):
+    def described(client):
+        return {name: description + json.dumps(schema)
+                for name, description, schema, _ in _tool_specs(client)}
+    by_relevance_search = described(client)
+    by_keyword_search = described(PageIndexClient(storage_path=str(tmp_path / "other")))
+    for name in ("search_pages", "search_documents"):
+        assert "relevance" in by_relevance_search[name] and "not meaning" in by_keyword_search[name]
+    assert "which is priced" in by_relevance_search["list_documents"]
