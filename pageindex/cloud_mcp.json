@@ -53,6 +53,17 @@
         }
       }
     },
+    "list_collections": {
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      },
+      "description": "List your collections: flat sets of documents kept beside the folder tree. Returns each collection's `name`, description and document count. Free. The folder listing of `browse_documents()` and `get_folder_structure()` never show a collection or its documents, so when the question names a collection, find it here, then pass its `name` as `collection` to `browse_documents()` to list its documents, or to `search_documents()` to search them. Its documents have no `path`: read one with the document tools by `collection` and the document's `name` as `doc_name`.",
+      "schema": {
+        "type": "object",
+        "properties": {}
+      }
+    },
     "search_documents": {
       "annotations": {
         "readOnlyHint": true,
@@ -108,6 +119,39 @@
             "description": "A collection's `name`, copied verbatim from a list_collections() response. A collection is a flat set of documents beside the folder tree; its documents have no `path` — address one by this `collection` and its `doc_name`. Exclusive with `path` and `folder_id`.",
             "type": "string",
             "minLength": 1
+          }
+        }
+      }
+    },
+    "get_folder_structure": {
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      },
+      "description": "Show the folder hierarchy as a tree (like `tree -d`), each folder with its `path`. Free. Use it to see how the library is organised and which folder a question is about, then pass that folder's `path` to `browse_documents()` to list it, or to `search_documents()` to search only there. Without a path, returns the entire folder tree; for a folder path, returns that subtree only.",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "folder_id": {
+            "default": "root",
+            "description": "Deprecated: pass `path` instead. Subtree root folder ID (default \"root\" = entire library); ignored when `path` is given.",
+            "type": "string"
+          },
+          "path": {
+            "description": "Subtree root (omit for the entire library). A folder as a library path (e.g. \"Research/2024\"): copy a folder's `path` from a browse_documents() or get_folder_structure() response — a document's `path` names a file, not a folder. \"\" is the library root, and \"Shared with me\" / \"Following\" are the read-only shared folders there. Takes precedence over folder_id.",
+            "type": "string"
+          },
+          "depth": {
+            "description": "Maximum depth to traverse (1-10, default 10). Use a smaller value for very large folder trees.",
+            "default": 10,
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10
+          },
+          "include_counts": {
+            "description": "Include file_count and children_count per folder (default true). Set false to reduce response size; the root node of the tree always carries its counts regardless of this flag.",
+            "default": true,
+            "type": "boolean"
           }
         }
       }
