@@ -21,11 +21,13 @@ tool error re-raise PageIndexAPIError.
 """
 from __future__ import annotations
 
+import base64
 import copy
 import difflib
 import html
 import inspect
 import json
+import logging
 import re
 import threading
 import time
@@ -34,8 +36,11 @@ from typing import Any, Callable, Optional
 
 import requests
 
+from . import local_pages
 from .errors import PageIndexAPIError
 from .mcp_bridge import render_prompt_text, render_text
+
+logger = logging.getLogger(__name__)
 
 TOOL_RESPONSE_CHAR_LIMIT = 100_000
 STRUCTURE_FIRST_PAGE_THRESHOLD = 20
@@ -311,6 +316,68 @@ TOOL_CONTRACT: dict[str, dict[str, Any]] = {
 _READ_TOOLS = ("browse_documents", "get_document", "get_document_structure",
                "get_page_content")
 _MANAGEMENT_TOOLS = ("remove_document",)
+
+_MAX_PAGES_VIEWED = 5
+#: The cloud's view_pages, addressed by doc_name: local mode offers it when
+#: pagedb, which draws the pictures, is installed.
+_VIEW_PAGES: dict[str, Any] = {
+    "annotations": {"readOnlyHint": True, "openWorldHint": False},
+    "description": (
+        "See pages of a document as pictures, with their text: at most "
+        f"{_MAX_PAGES_VIEWED} pages at a time. Use it where how a page looks "
+        "matters, such as a table's layout, a chart, or a scanned page whose "
+        "extracted text is incomplete. Pictures cost many tokens: view only "
+        "the pages you need. If small print or figures are hard to read in a "
+        "page's picture, zoom in: call it again with that one page and a "
+        "`box`, the part of the page to see, drawn again sharper."
+    ),
+    "schema": {
+        "type": "object",
+        "properties": {
+            "doc_name": {
+                "type": "string",
+                "minLength": 1,
+                "description": _DOC_NAME_DESCRIPTION,
+            },
+            "pages": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": r"^(\d+(-\d+)?)(,\s*\d+(-\d+)?)*$",
+                "description": (
+                    f"The pages to view, at most {_MAX_PAGES_VIEWED}: "
+                    '"5", "3,7,10" or "5-7". With `box`, one page: "5".'
+                ),
+            },
+            "box": {
+                "type": "object",
+                "properties": {side: {"type": "number", "minimum": 0, "maximum": 1}
+                               for side in ("x0", "y0", "x1", "y1")},
+                "required": ["x0", "y0", "x1", "y1"],
+                "description": (
+                    "Leave it out to see whole pages. To zoom in, the part of "
+                    "the one page in `pages` to see, drawn again sharper: for "
+                    "small print, a dense table's figures or map labels that "
+                    "are hard to read in the whole page's picture. Fractions "
+                    "of the page: x from 0 at its left edge to 1 at its "
+                    "right, y from 0 at its top to 1 at its bottom; x0, y0 "
+                    "the top left corner, x1, y1 the bottom right. "
+                    '{"x0": 0, "y0": 0.3, "x1": 1, "y1": 0.6} is the band '
+                    "from 30% to 60% of the way down, full width. No larger "
+                    "than about a third of the page. On a large page with "
+                    "small print, such as a map or a drawing, zoom on boxes "
+                    "at most a fifth of the page wide and high, one part "
+                    "after another, until you find what is asked, before "
+                    "concluding it is not there."
+                ),
+            },
+        },
+        "required": ["doc_name", "pages"],
+    },
+}
+
+
+def _contract(name: str) -> dict[str, Any]:
+    return _VIEW_PAGES if name == "view_pages" else TOOL_CONTRACT[name]
 
 
 # ── response envelopes ──
@@ -1012,7 +1079,8 @@ def _get_document_structure(client, doc_name: str,
 def _get_page_content(client, doc_name: str, pages: str,
                       folder_id: Optional[str] = None,
                       wait_for_completion: bool = False,
-                      _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
+                      _allowed_ids: Optional[frozenset] = None,
+                      _pictures: bool = True) -> tuple[dict, bool]:
     if folder_id not in (None, "root"):
         return _folder_unsupported("folder_id")
     entry, error = _resolve_document(client, doc_name, allowed_ids=_allowed_ids)
@@ -1031,8 +1099,9 @@ def _get_page_content(client, doc_name: str, pages: str,
         return error
     assert requested is not None
 
+    doc_id = entry["id"]
     try:
-        page_data = client.get_ocr(entry["id"], format="page").get("result") or []
+        page_data = client.get_ocr(doc_id, format="page").get("result") or []
     except PageIndexAPIError as exc:
         return _failure(
             f"Failed to retrieve page content: {exc}",
@@ -1098,6 +1167,20 @@ def _get_page_content(client, doc_name: str, pages: str,
         "Use get_document_structure() to understand document organization",
         "Request additional pages as needed",
     ]
+    extra: dict[str, Any] = {}
+    if _pictures:
+        picture_pages, attached, pictures = _picture_pages(
+            client, doc_id, doc_name, included)
+        if picture_pages:
+            unattached = [page for page in picture_pages if page not in attached]
+            for item in content:
+                if item["page"] in unattached:
+                    item["note"] = _PICTURE_NOT_SEEN_NOTE
+            options.insert(0, _picture_option(picture_pages, attached, unattached))
+            extra = {"picture_pages": _format_page_spec(picture_pages),
+                     "_pictures": pictures}
+            if attached:
+                extra["attached_picture_pages"] = _format_page_spec(attached)
     if remaining:
         options.insert(0, f"For remaining pages, request: {_format_page_spec(remaining)}")
     if out_of_range:
@@ -1122,10 +1205,135 @@ def _get_page_content(client, doc_name: str, pages: str,
             "total_pages": max_page,
             "requested_pages": _format_page_spec(requested),
             "returned_pages": _format_page_spec(included),
+            **extra,
             "content": content,
         },
         {"summary": summary, "options": options},
     )
+
+
+_PICTURE_NOT_SEEN_NOTE = (
+    "A picture: its text may be incomplete or wrong. See it with view_pages() "
+    "before answering from it.")
+
+
+def _draw(document, doc_name: str, page: int, box=None) -> list:
+    """A label and the picture of a page or, with ``box``, of that part."""
+    row = document.get_page(page)
+    if box is None:
+        part = ""
+        # As on the cloud, only the pages that read as pictures are stored.
+        picture = row.image if row.read_as == "image" else row.render()
+    else:
+        part = ", x0 {:g}, y0 {:g}, x1 {:g}, y1 {:g}".format(*box)
+        picture = row.render(region=box, **local_pages.LARGE)
+    return [{"type": "text", "text": f"Page {page} of {doc_name}{part}:"},
+            {"type": "image", "mimeType": picture.media_type,
+             "data": base64.b64encode(picture.data).decode("ascii")}]
+
+
+def _picture_pages(client, doc_id: str, doc_name: str, pages: list[int],
+                   ) -> "tuple[list[int], list[int], list]":
+    """Those of ``pages`` that are pictures, those whose pictures are attached,
+    and the pictures. A failure here must not cost the caller the text."""
+    pictured: list[int] = []
+    try:
+        document = client._api.pages.get(doc_id)
+        if document is None:
+            return [], [], []
+        pictured = [page.number for page in document.get_page(pages)
+                    if page.read_as == "image"]
+        attached = pictured[:_MAX_PAGES_VIEWED]
+        return pictured, attached, [block for page in attached
+                                    for block in _draw(document, doc_name, page)]
+    except Exception:
+        logger.warning("Page pictures failed for %s", doc_id, exc_info=True)
+        return pictured, [], []
+
+
+def _picture_option(pictured: list[int], attached: list[int],
+                    unattached: list[int]) -> str:
+    option = (f"Picture pages (scans or charts): {_format_page_spec(pictured)}. "
+              "The text of a picture page may be incomplete or wrong")
+    if not attached:
+        return (f"{option}, and the pictures could not be attached just now: see "
+                "them with view_pages() before answering from them.")
+    read_them = ("read what you need from them, zooming in with view_pages() and "
+                 "a `box` where the print is small.")
+    if not unattached:
+        return f"{option}. The pictures follow: {read_them}"
+    return (f"{option}. A call attaches at most {_MAX_PAGES_VIEWED} pictures, so "
+            f"only the pictures of pages {_format_page_spec(attached)} follow: "
+            f"{read_them} See pages {_format_page_spec(unattached)} with "
+            "view_pages() before answering from them.")
+
+
+def _view_pages(client, doc_name: str, pages: str, box: Optional[dict] = None,
+                _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
+    requested, error = _parse_page_spec(pages, doc_name)
+    if error is not None:
+        return error
+    assert requested is not None
+    if len(requested) > _MAX_PAGES_VIEWED:
+        return _failure(
+            f"view_pages() takes at most {_MAX_PAGES_VIEWED} pages at a time, "
+            f"and {len(requested)} were requested", {"doc_name": doc_name},
+            {"summary": "Too many pages requested",
+             "options": [f"Request {_MAX_PAGES_VIEWED} pages or fewer in one call"]},
+            "INVALID_INPUT")
+    region = None
+    if box is not None:
+        if len(requested) != 1:
+            return _failure(
+                "A `box` is part of one page, so `pages` must name a single page",
+                {"doc_name": doc_name, "pages": pages, "box": box},
+                {"summary": "Invalid pages for a box",
+                 "options": ['Pass one page with the box, e.g. pages: "5"',
+                             "To see several whole pages, leave the box out"]},
+                "INVALID_INPUT")
+        try:
+            region = tuple(float(box[side]) for side in ("x0", "y0", "x1", "y1"))
+        except (KeyError, TypeError, ValueError):
+            region = (0.0, 0.0, 0.0, 0.0)
+        if not (0 <= region[0] < region[2] <= 1 and 0 <= region[1] < region[3] <= 1):
+            return _failure(
+                "box is not a part of the page",
+                {"doc_name": doc_name, "page": requested[0], "box": box},
+                {"summary": "Invalid box",
+                 "options": ["Use fractions of the page with x0 < x1 and y0 < y1, "
+                             'e.g. {"x0": 0, "y0": 0.3, "x1": 1, "y1": 0.6}']},
+                "INVALID_INPUT")
+
+    payload, is_error = _get_page_content(client, doc_name, pages, _pictures=False,
+                                          _allowed_ids=_allowed_ids)
+    if is_error:
+        return payload, is_error
+    entry, error = _resolve_document(client, doc_name, allowed_ids=_allowed_ids)
+    if error is not None:
+        return error
+    assert entry is not None
+    document = client._api.pages.get(entry["id"])
+    if document is None:
+        return _failure(
+            "This document has no page pictures", {"doc_name": doc_name},
+            {"summary": "No pictures for this document",
+             "options": ["Read its text with get_page_content()",
+                         "To have pictures, the user can submit the document "
+                         "again with pagedb installed"]},
+            "NOT_FOUND")
+    if region is None:
+        payload["_pictures"] = [
+            block for page in _expand_pages(payload["returned_pages"])
+            for block in _draw(document, doc_name, page)]
+        return payload, False
+    page = requested[0]
+    return _success(
+        {"doc_name": doc_name, "page": page, "box": box,
+         "returned_pages": str(page),
+         "_pictures": _draw(document, doc_name, page, region)},
+        {"summary": f"Zoomed in on page {page}.",
+         "options": ["If what you need is not in this picture, zoom on another "
+                     "part of the page"]})
 
 
 def _remove_document(client, doc_names: list[str],
@@ -1185,12 +1393,14 @@ _IMPLEMENTATIONS: dict[str, Callable[..., tuple[dict, bool]]] = {
     "get_document": _get_document,
     "get_document_structure": _get_document_structure,
     "get_page_content": _get_page_content,
+    "view_pages": _view_pages,
     "remove_document": _remove_document,
 }
 
 
 def tool_names(include_management: bool = False) -> tuple[str, ...]:
-    return _READ_TOOLS + (_MANAGEMENT_TOOLS if include_management else ())
+    return (_READ_TOOLS + (("view_pages",) if local_pages.installed() else ())
+            + (_MANAGEMENT_TOOLS if include_management else ()))
 
 
 def _coerce_bool_args(schema: dict, kwargs: dict[str, Any]) -> None:
@@ -1205,18 +1415,20 @@ def _coerce_bool_args(schema: dict, kwargs: dict[str, Any]) -> None:
 
 
 def call_tool(client, name: str, arguments: dict[str, Any],
-              doc_ids=None) -> tuple[str, bool]:
+              doc_ids=None, pictures: Optional[list] = None) -> tuple[str, bool]:
     """Run one contract tool; returns (envelope_json, is_error). Never raises
     for tool-level failures — unexpected exceptions become error envelopes.
+    ``pictures`` receives the content blocks that follow the envelope.
     ``doc_ids`` restricts every document lookup to that allowlist (the local
     chat surfaces' doc_id scope)."""
     implementation = _IMPLEMENTATIONS.get(name)
     if implementation is None:
+        available = tool_names(include_management=True)
         payload, _ = _failure(
             f"Unknown tool: {name}",
-            {"tool_name": name, "available_tools": list(_IMPLEMENTATIONS)},
+            {"tool_name": name, "available_tools": list(available)},
             {"summary": "Tool not found",
-             "options": [f"Available tools: {', '.join(_IMPLEMENTATIONS)}"]},
+             "options": [f"Available tools: {', '.join(available)}"]},
             "INVALID_INPUT",
         )
         return _dumps(payload), True
@@ -1260,6 +1472,9 @@ def call_tool(client, name: str, arguments: dict[str, Any],
                            "the request again"},
             "INTERNAL_ERROR",
         )
+    drawn = payload.pop("_pictures", [])
+    if pictures is not None:
+        pictures += drawn
     return _dumps(payload), is_error
 
 
@@ -1307,6 +1522,7 @@ _LOCAL_PARAM_DESCRIPTIONS: dict[tuple[str, str], str] = {
     ("get_document", "doc_name"): _LOCAL_DOC_NAME_DESCRIPTION,
     ("get_document_structure", "doc_name"): _LOCAL_DOC_NAME_DESCRIPTION,
     ("get_page_content", "doc_name"): _LOCAL_DOC_NAME_DESCRIPTION,
+    ("view_pages", "doc_name"): _LOCAL_DOC_NAME_DESCRIPTION,
     ("remove_document", "doc_names"): (
         "Array of document names to delete. Each name must be copied "
         "verbatim from the `name` field of a browse_documents() response "
@@ -1317,11 +1533,19 @@ _LOCAL_PARAM_DESCRIPTIONS: dict[tuple[str, str], str] = {
 
 
 def _local_description(name: str) -> str:
-    return _LOCAL_DESCRIPTIONS.get(name) or TOOL_CONTRACT[name]["description"]
+    description = _LOCAL_DESCRIPTIONS.get(name) or _contract(name)["description"]
+    if name == "get_page_content" and local_pages.installed():
+        description += (
+            " A page that is a picture (a scan or a chart, whose text may be "
+            f"incomplete) comes with its picture, at most {_MAX_PAGES_VIEWED} "
+            "pictures a call: the response names any further picture pages for "
+            "`view_pages()`. To see a page of text as a picture, use "
+            "`view_pages()`.")
+    return description
 
 
 def _local_schema(name: str) -> dict[str, Any]:
-    schema = copy.deepcopy(TOOL_CONTRACT[name]["schema"])
+    schema = copy.deepcopy(_contract(name)["schema"])
     for param in _LOCAL_HIDDEN_PARAMS.get(name, ()):
         schema["properties"].pop(param, None)
     for (tool_name, param), text in _LOCAL_PARAM_DESCRIPTIONS.items():
@@ -1612,8 +1836,9 @@ def _tool_specs(client, include_management: bool = False, doc_ids=None,
                 ) -> "list[tuple[str, str, dict, Callable[[dict], tuple[list, bool]]]]":
     """(name, description, schema, invoke) per tool, for adapters that take
     the wire schema verbatim. ``invoke`` returns (content blocks, is_error):
-    the MCP content as the server sent it, one text block from the local
-    tools. Schemas are copies (frameworks keep the dict by reference).
+    the MCP content as the server sent it, or the local tools' text block
+    and page pictures. Schemas are copies (frameworks keep the dict by
+    reference).
     ``doc_ids`` is the local chat scope, already validated and dropped on
     cloud by ``_local_doc_scope``. A dict passed as ``annotations``
     receives each annotated tool's MCP annotations by name: the server's
@@ -1647,15 +1872,16 @@ def _tool_specs(client, include_management: bool = False, doc_ids=None,
 
     def local_invoke(name: str) -> "Callable[[dict], tuple[list, bool]]":
         def invoke(arguments: dict) -> tuple[list, bool]:
+            pictures: list = []
             text, is_error = call_tool(client, name, arguments,
-                                       doc_ids=doc_ids)
-            return [{"type": "text", "text": text}], is_error
+                                       doc_ids=doc_ids, pictures=pictures)
+            return [{"type": "text", "text": text}, *pictures], is_error
         return invoke
 
     if annotations is not None:
-        annotations.update({name: TOOL_CONTRACT[name]["annotations"]
+        annotations.update({name: _contract(name)["annotations"]
                             for name in tool_names(include_management)
-                            if TOOL_CONTRACT[name].get("annotations")})
+                            if _contract(name).get("annotations")})
     return [(name, _local_description(name), _local_schema(name),
              local_invoke(name))
             for name in tool_names(include_management)]
@@ -1668,7 +1894,7 @@ def build_agent_tools(client, include_management: bool = False,
     Cloud: one function per tool of the live cloud MCP tool set, signatures
     synthesized from the server's schemas, calls proxied over MCP. Local:
     the built-in contract tools over the local store. Every function returns
-    the JSON envelope as a string (binary content, such as a cloud page
+    the JSON envelope as a string (binary content, such as a page
     image, as a size stub) and never raises for arguments its
     signature accepts — except a cloud 401/403, a 429/5xx that outlived
     the bridge's retries, an unreachable server or a RATE_LIMITED /

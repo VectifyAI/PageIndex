@@ -99,3 +99,10 @@ def sample_pdf(tmp_path):
     path.write_bytes(build_pdf(["Hello page one about apples",
                                 "Second page about bananas"]))
     return str(path)
+
+
+@pytest.fixture
+def without_pagedb(monkeypatch):
+    """The default install, whose page text is PyPDF2's."""
+    from pageindex import local_pages
+    monkeypatch.setattr(local_pages, "installed", lambda: False)
