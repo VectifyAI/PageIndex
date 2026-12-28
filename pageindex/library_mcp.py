@@ -1,6 +1,6 @@
-"""An MCP server over stdio for a local library: `pageindex mcp`. Its tools are the
-ones a local chat has (agent_tools): those that only read, and with `--manage` the
-one that deletes."""
+"""An MCP server over stdio for a collection of a local library: `pageindex mcp`. Its
+tools are the ones a local chat has (agent_tools): those that only read, and with
+`--manage` the one that deletes."""
 from __future__ import annotations
 
 import json
@@ -36,15 +36,19 @@ def definitions(client=None, include_management: bool = False) -> "list[dict[str
                 client, include_management, annotations=annotations)]
 
 
-def server(library, include_management: bool = False, api_key: "str | None" = None):
-    """The library's tools as a server of the installed mcp, 1.x or 2.x: the two
-    take their handlers differently."""
+def server(library, include_management: bool = False, api_key: "str | None" = None,
+           collection: "str | None" = None):
+    """The tools of the collection of this name, by default the default one, as a
+    server of the installed mcp, 1.x or 2.x: the two take their handlers
+    differently."""
     import anyio.to_thread
     from mcp import types
     from mcp.server.lowlevel import Server
 
     reader = _Reader(library, api_key)
-    invoke = {name: call for name, _, _, call in _tool_specs(reader, include_management)}
+    collection_id = None if collection is None else reader.get_collection_id(collection)
+    invoke = {name: call for name, _, _, call in _tool_specs(
+        reader, include_management, collection=collection_id)}
     tools = types.ListToolsResult.model_validate(
         {"tools": definitions(reader, include_management)})
 
@@ -80,14 +84,14 @@ def server(library, include_management: bool = False, api_key: "str | None" = No
     return Server("pageindex", on_list_tools=list_v2, on_call_tool=call_v2, **about)
 
 
-def serve(library, include_management: bool = False,
-          api_key: "str | None" = None) -> None:
+def serve(library, include_management: bool = False, api_key: "str | None" = None,
+          collection: "str | None" = None) -> None:
     """Serves the library in this folder on stdin and stdout until stdin closes."""
     import anyio
     from mcp.server.stdio import stdio_server
 
     async def run():
-        made = server(library, include_management, api_key)
+        made = server(library, include_management, api_key, collection)
         async with stdio_server() as (read, write):
             await made.run(read, write, made.create_initialization_options())
     anyio.run(run)

@@ -581,36 +581,23 @@ class LocalAPI:
             stage["name"] == _OUTLINE_STAGE and stage["status"] in ("pending", "running")
             for stage in document.get_stages())
 
-    def search(self, questions: list[str], doc_ids: list[str]) -> list:
-        """Per question, the pages of these documents that have its words, best
-        first, as (doc_id, page, score)."""
-        places = self._holding(doc_ids)
-        for place in places[1:]:
-            # Into the index first: a score depends on all that is in it.
-            place.bm25_search_pages("", doc_ids=doc_ids)
+    def search(self, collection_id: str | None, questions: list[str],
+               doc_ids: list[str]) -> list:
+        """Per question, the pages of these documents of the collection that have its
+        words, best first, as (doc_id, page, score)."""
         # No limit: a range of pages may be picked from these, and none be of the best.
-        return [sorted(((hit.doc_id, hit.page, hit.score) for place in places
-                        for hit in place.bm25_search_pages(without_common_words(question),
-                                                           doc_ids=doc_ids, limit=sys.maxsize)),
-                       key=lambda hit: -hit[2])
-                for question in questions]
+        return [[(hit.doc_id, hit.page, hit.score) for hit in self._places()[
+                    collection_id].bm25_search_pages(
+                    without_common_words(question), doc_ids=doc_ids, limit=sys.maxsize)]
+                if doc_ids else [] for question in questions]
 
-    def search_names(self, questions: list[str], doc_ids: list[str]) -> list:
+    def search_names(self, collection_id: str | None, questions: list[str],
+                     doc_ids: list[str]) -> list:
         """Per question, those of these documents whose file names have its words,
         as {doc_id: score}."""
-        places = self._holding(doc_ids)
-        for place in places[1:]:
-            place.bm25_search_names("", doc_ids=doc_ids)
-        return [{doc_id: score for place in places
-                 for doc_id, score in place.bm25_search_names(
-                     without_common_words(question), doc_ids=doc_ids, limit=sys.maxsize)}
-                for question in questions]
-
-    def _holding(self, doc_ids: list[str]) -> list:
-        """The PageDB collections that have any of these documents: a search is of one."""
-        wanted = set(doc_ids)
-        return [place for place in self._places().values() if wanted and not
-                wanted.isdisjoint(document.id for document in place.list_documents())]
+        return [dict(self._places()[collection_id].bm25_search_names(
+                    without_common_words(question), doc_ids=doc_ids, limit=sys.maxsize))
+                if doc_ids else {} for question in questions]
 
     @property
     def relevance_search(self) -> bool:
@@ -1017,17 +1004,15 @@ class LocalAPI:
 
     # ── metadata fields: only a collection declares them ──
 
-    def field_descriptions(self, collection_id: str | None = None) -> dict[str, str]:
-        """What declared fields mean, by name: the collection's, or those of every
-        collection that are described in one way everywhere."""
-        said: dict[str, set[str]] = {}
-        for place_id, place in self._places().items():
-            if collection_id not in (None, place_id):
-                continue
-            for key, field in place.metadata.get("fields", {}).items():
-                if field.get("description"):
-                    said.setdefault(key, set()).add(field["description"])
-        return {key: texts.pop() for key, texts in said.items() if len(texts) == 1}
+    def field_descriptions(self, collection_id: str | None) -> dict[str, str]:
+        """What the fields the collection declares mean, by name: the default one
+        declares none."""
+        if collection_id is None:
+            return {}
+        fields = self._collection(
+            collection_id, "Failed to get metadata fields").metadata.get("fields") or {}
+        return {key: field["description"] for key, field in fields.items()
+                if field.get("description")}
 
     def get_metadata_schema(self, folder_id: str | None = None,
                             collection_id: str | None = None) -> dict[str, Any]:

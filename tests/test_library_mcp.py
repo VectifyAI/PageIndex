@@ -48,7 +48,7 @@ def call(collection, tmp_path):
     reader = _Reader(library_in(tmp_path / "lib" / "library"))
 
     def _call(name, **arguments):
-        text, is_error = call_tool(reader, name, arguments)
+        text, is_error = call_tool(reader, None, name, arguments)
         assert is_error == ("errorCode" in json.loads(text))
         return json.loads(text)
     return _call
@@ -159,7 +159,7 @@ def test_relevance_search_needs_a_key(tmp_path, capsys):
 def test_which_search_the_command_gets(monkeypatch):
     keys = []
     monkeypatch.setattr("pageindex.local_api.is_library", lambda library: True)
-    monkeypatch.setattr("pageindex.library_mcp.serve", lambda library, _manage, key: keys.append(key))
+    monkeypatch.setattr("pageindex.library_mcp.serve", lambda library, _manage, key, _collection: keys.append(key))
     assert cli.main(["mcp"]) == cli.main(["mcp", "--search", "keyword"]) == 0
     assert keys == [None, None]
     # Without its newline: requests refuses a header with one, and its error quotes it.
@@ -175,7 +175,7 @@ def test_a_refused_relevance_search_names_the_command_s_way_out(monkeypatch, tmp
     (tmp_path / "report.pdf").write_bytes(build_pdf([LINES, "A chart of pears"]))
     client.submit_document(str(tmp_path / "report.pdf"))
     reader = _Reader(client._api._library, "not a key")
-    answer = json.loads(call_tool(reader, "search_documents", {"questions": ["pears"]})[0])
+    answer = json.loads(call_tool(reader, None, "search_documents", {"questions": ["pears"]})[0])
     assert "PAGEINDEX_API_KEY is not a PageIndex API key" in answer["error"]
     assert "set --search keyword." in answer["next_steps"]["options"][1]
 
@@ -218,6 +218,21 @@ def test_pageindex_mcp_over_stdio(tmp_path, monkeypatch):
     assert [block["type"] for block in seen["content"]] == ["text", "text", "image"]
     assert all(answer["isError"] for answer in wrong)
     assert client.list_documents()["total"] == 1
+
+
+def test_pageindex_mcp_of_one_collection(tmp_path, monkeypatch, capsys):
+    import anyio
+    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (TREE, None))
+    store = str(tmp_path / "store")
+    client = PageIndexClient(storage_path=store)
+    papers = client.create_collection("Papers")["collection"]["id"]
+    (tmp_path / "report.pdf").write_bytes(build_pdf([LINES, "A chart of pears"]))
+    client.submit_document(str(tmp_path / "report.pdf"), collection_id=papers)
+    # The first document it lists is read: there is none outside the collection.
+    _, _, seen, _ = anyio.run(_talk, "--storage-path", store, "--collection", "papers")
+    assert [block["type"] for block in seen["content"]] == ["text", "text", "image"]
+    assert cli.main(["mcp", "--storage-path", store, "--collection", "Notes"]) == 1
+    assert "No collection named 'Notes'" in capsys.readouterr().err
 
 
 def test_an_mcp_client_deletes_documents_only_with_manage(tmp_path, monkeypatch):
@@ -274,7 +289,7 @@ def test_serving_a_library_loads_no_llm_client(tmp_path):
              "from pageindex.local_api import library_at; "
              "from pageindex.agent_tools import call_tool; "
              "library = library_at(sys.argv[1]); m.server(library); "
-             "call_tool(m._Reader(library), 'list_documents', {}); "
+             "call_tool(m._Reader(library), None, 'list_documents', {}); "
              "print([n for n in ('openai', 'litellm', 'agents', 'anthropic', 'PyPDF2', "
              "'pageindex.utils') if n in sys.modules])")
     out = subprocess.run([sys.executable, "-c", probe, str(tmp_path)], capture_output=True,

@@ -1,5 +1,6 @@
 """Local mode over its store, PageDB: documents, places, search, pictures and outlines."""
 import base64
+import functools
 import json
 import sqlite3
 import sys
@@ -57,21 +58,20 @@ def submit(client, tmp_path):
     return _submit
 
 
-def _run(client, name, **arguments):
-    text, is_error = call_tool(client, name, arguments)
+def _run(client, name, collection_id=None, **arguments):
+    text, is_error = call_tool(client, collection_id, name, arguments)
     assert is_error == ("errorCode" in json.loads(text))
     return json.loads(text)
 
 
-def _pictures(client, name, **arguments):
-    invoke = {spec[0]: spec[3] for spec in _tool_specs(client)}[name]
+def _pictures(client, name, collection_id=None, **arguments):
+    invoke = {spec[0]: spec[3] for spec in _tool_specs(client, collection=collection_id)}[name]
     blocks, _ = invoke(arguments)
     return json.loads(blocks[0]["text"]), blocks[1:]
 
 
 def _paths(answer):
-    return [(document["collection"], document["path"]) if "collection" in document
-            else document["path"] for document in answer["documents"]]
+    return [document["path"] for document in answer["documents"]]
 
 
 # ── the store ──
@@ -411,19 +411,6 @@ def test_a_collection_named_as_the_librarys_folder_is_not_the_library(client, su
     assert _folder_ids(client)["2024"]
 
 
-def test_a_search_ranks_the_pages_of_all_collections_together(client, submit):
-    papers, notes = (client.create_collection(name)["collection"]["id"]
-                     for name in ("Papers", "Notes"))
-    ids = [submit("a.pdf", ["pears and apples and plums", "The end"]),
-           submit("b.pdf", ["pears pears pears", "The end"], collection_id=papers),
-           submit("c.pdf", ["pears once, then much about something else entirely", "The end"],
-                  collection_id=notes)]
-    first, = client._api.search(["pears"], ids)
-    assert [hit[0] for hit in first] == [ids[1], ids[0], ids[2]]
-    assert client._api.search(["pears"], ids) == [first]  # as it was before all were indexed
-    assert [hit[0] for hit in client._api.search(["pears"], ids[2:])[0]] == ids[2:]
-
-
 def test_a_folder_is_found_by_the_name_it_was_created_with(client, submit):
     """A folder's name is kept with its brackets, quotes and spaces in one form."""
     for given, kept in [("合同（2024）", "合同(2024)"), ("Ray’s  notes", "Ray's notes")]:
@@ -565,9 +552,9 @@ def test_a_chat_is_told_of_its_folder(client, submit):
     papers = client.create_collection("Papers")["collection"]["id"]
     submit("a.pdf", collection_id=papers, path="2024/a.pdf")
     text, held_to = targeting_block(client, None, None, papers, "2024/")
-    assert held_to == "Papers" and "folder: 2024, in collection: Papers" in text
-    assert ('list_documents(collection="Papers", path="2024", recursive=true) or '
-            'search_documents(questions, collection="Papers", path="2024")') in text
+    assert held_to == papers and "folder: 2024, in collection: Papers" in text
+    assert ('list_documents(path="2024", recursive=true) or '
+            'search_documents(questions, path="2024")') in text
     with pytest.raises(PageIndexAPIError, match="Folder not found in this collection"):
         targeting_block(client, None, None, papers, "2025")
 
@@ -931,12 +918,11 @@ def test_the_model_is_told_what_fields_and_folders_hold(client, submit):
     submit("r.pdf", path="Research/")
     submit("b.pdf", collection_id=papers, metadata={"day": "4 May", "by": "Li"})
 
-    def told(**scope):
+    def told(collection_id=None):
         return {key: field.get("description") for key, field in
-                _run(client, "get_metadata_schema", **scope)["fields"].items()}
-    # In the whole library "day" means two things.
-    assert told() == {"year": "Fiscal year", "day": None, "by": None}
-    assert told(collection="Papers") == {"day": "Expires on", "by": None}
+                _run(client, "get_metadata_schema", collection_id)["fields"].items()}
+    assert told() == {}
+    assert told(papers) == {"day": "Expires on", "by": None}
     assert '- "year" (number, in 1; Fiscal year): 2024\n' in (
         client.collection_context(deals))
     assert "Papers to read" in agent_tools.folder_targeting_block(
@@ -1078,8 +1064,7 @@ def test_the_tools_pick_documents_by_metadata(client, submit):
     submit("e.pdf", collection_id=papers, metadata={"topic": "rice"})
 
     schema = _run(client, "get_metadata_schema")
-    assert schema["document_count"] == 5
-    assert schema["fields"]["topic"]["values"] == [{"value": "rice", "document_count": 1}]
+    assert schema["document_count"] == 4 and "topic" not in schema["fields"]
     assert schema["fields"]["tags"] == {
         "type": "array", "items": {"type": "string"}, "document_count": 1,
         "values": [{"value": "x", "document_count": 1}, {"value": "y", "document_count": 1}]}
@@ -1088,7 +1073,8 @@ def test_the_tools_pick_documents_by_metadata(client, submit):
     assert schema["fields"]["company"]["values"][0] == {"value": "3M", "document_count": 2}
     assert schema["fields"]["note"] == {"type": "string", "document_count": 1, "values": [],
                                         "examples": ["n" * 100 + "…"]}
-    assert list(_run(client, "get_metadata_schema", collection="papers")["fields"]) == ["topic"]
+    assert _run(client, "get_metadata_schema", papers)["fields"]["topic"]["values"] == [
+        {"value": "rice", "document_count": 1}]
 
     def listed(**arguments):
         return _paths(_run(client, "list_documents", **arguments))
@@ -1097,14 +1083,12 @@ def test_the_tools_pick_documents_by_metadata(client, submit):
     assert (_paths(page), page["total"]) == (["b.pdf"], 2)
     assert page["documents"][0]["metadata"]["tags"] == ["x", "y", "x"]
     assert _run(client, "list_documents", recursive=True, order_by="year",
-                limit=1)["total"] == 5
+                limit=1)["total"] == 4
     assert listed(filter='{"year": {"$gte": 2000}}', recursive=True) == ["Old/c.pdf", "b.pdf"]
-    assert listed(filter='{"topic": "rice"}', recursive=True) == [("Papers", "e.pdf")]
-    assert _run(client, "list_documents", collection="Papers",
-                filter='{"topic": "rice"}')["documents"][0]["name"] == "e.pdf"
-    for wanted, path in (({"company": "Apple"}, "Old/c.pdf"),
-                         ({"topic": "rice"}, ("Papers", "e.pdf"))):
-        found, = _run(client, "search_documents", questions=["apples"],
+    assert listed(collection_id=papers, filter='{"topic": "rice"}') == ["e.pdf"]
+    for collection_id, wanted, path in ((None, {"company": "Apple"}, "Old/c.pdf"),
+                                        (papers, {"topic": "rice"}, "e.pdf")):
+        found, = _run(client, "search_documents", collection_id, questions=["apples"],
                       filter=json.dumps(wanted))["results"]
         assert _paths(found) == [path]
     for tool, more in (("list_documents", {}), ("list_documents", {"recursive": True}),
@@ -1112,19 +1096,19 @@ def test_the_tools_pick_documents_by_metadata(client, submit):
         none = _run(client, tool, filter='{"company": "Sony"}', **more)
         assert "get_metadata_schema()" in json.dumps(none["next_steps"]), (tool, more)
 
-    inside = ("Papers", "e.pdf")
     assert listed(recursive=True, order_by="name") == [
-        "A.pdf", "b.pdf", "Old/c.pdf", "d.pdf", inside]
+        "A.pdf", "b.pdf", "Old/c.pdf", "d.pdf"]
     assert listed(recursive=True, order_by="-year") == [
-        "A.pdf", "b.pdf", "Old/c.pdf", inside, "d.pdf"]
+        "A.pdf", "b.pdf", "Old/c.pdf", "d.pdf"]
     assert listed(recursive=True, order_by="year") == [
-        "Old/c.pdf", "b.pdf", "A.pdf", inside, "d.pdf"]
+        "Old/c.pdf", "b.pdf", "A.pdf", "d.pdf"]
     assert listed(order_by="-page_count", limit=1) == ["A.pdf"]
     # A field that only documents elsewhere have.
+    submit("f.pdf", path="Old/", metadata={"topic": "rice"})
     top = _run(client, "list_documents", order_by="topic")
     assert _paths(top) == ["d.pdf", "A.pdf", "b.pdf"]
     assert [folder["path"] for folder in top["folders"]] == ["Old"]
-    assert listed(recursive=True, order_by="created_at", limit=1, offset=1) == ["A.pdf"]
+    assert listed(recursive=True, order_by="created_at", limit=1, offset=2) == ["Old/c.pdf"]
     for wrong in ({"filter": "year > 2020"}, {"filter": '{"year": {"$near": 1}}'},
                   {"order_by": "price"}, {"order_by": "tags"}):
         refused = _run(client, "list_documents", **wrong)
@@ -1138,7 +1122,7 @@ def test_the_tools_pick_documents_by_metadata(client, submit):
             assert '"fiscal_year"' in refused["error"], (tool, wrong)
             assert '"company"' in refused["error"], (tool, wrong)
         # In a collection, one its documents have.
-        refused = _run(client, tool, collection="Papers", filter='{"company": "3M"}', **more)
+        refused = _run(client, tool, papers, filter='{"company": "3M"}', **more)
         assert refused["error"].endswith('"topic"'), tool
     # No filter lists every document; an empty one of another kind is a mistake.
     for tool, more in (("list_documents", {}), ("search_documents", {"questions": ["3M"]})):
@@ -1176,7 +1160,7 @@ def test_folder_context_takes_a_folder_as_chat_does(client, submit):
     assert client.folder_context(path="/") == ""
     inside = client.folder_context(path="2024/", collection_id=papers)
     assert inside.startswith("The user has specified folder: 2024, in collection: Papers\n")
-    assert 'list_documents(collection="Papers", path="2024", recursive=true)' in inside
+    assert 'list_documents(path="2024", recursive=true)' in inside
     for wrong, said in (({}, "path or folder_id"),
                         ({"folder_id": folder, "path": "Research"}, "pass one of them"),
                         ({"collection_id": papers}, "named by its path"),
@@ -1189,11 +1173,10 @@ def test_folder_context_takes_a_folder_as_chat_does(client, submit):
 
 def test_collection_context(client, submit):
     papers = client.create_collection("Papers", "On rice")["collection"]["id"]
-    place = 'collection="Papers"'
     said = f"""\
 The user has specified collection: Papers
 Collection info: {{"id": "{papers}", "name": "Papers", "description": "On rice"}}
-Discover its documents with list_documents({place}) or search_documents(questions, {place}).
+Discover its documents with list_documents() or search_documents(questions).
 """
     assert client.collection_context(papers) == said + "It holds 0 document(s)."
     submit("a.pdf", collection_id=papers, path="Asia/2024/",
@@ -1216,76 +1199,48 @@ Its folders, each with how many documents are in it and under it:
 
 
 def test_the_tools_in_a_collection(client, submit):
+    """They read the collection that what gives them to the agent names, by default the
+    documents submitted without one, and tell of no other."""
     submit("outside.pdf")
-    assert _run(client, "list_collections")["collections"] == []
     filings = client.create_collection("年报 2024", "Annual reports")["collection"]["id"]
     papers = client.create_collection("Papers")["collection"]["id"]
     submit("harvest.pdf", collection_id=filings, metadata={"year": 2024})
     submit("other.pdf", collection_id=papers)
-    assert _run(client, "list_collections")["collections"] == [
-        {"name": "Papers", "description": None, "document_count": 1},
-        {"name": "年报 2024", "description": "Annual reports", "document_count": 1}]
 
-    # The library's own level shows them beside its folders, with their documents
-    # when it lists every one; a folder has none.
-    root = _run(client, "list_documents")
-    assert _paths(root) == ["outside.pdf"]
-    assert root["collections"] == _run(client, "list_collections")["collections"]
-    assert "1 document(s)" in root["next_steps"]["summary"]
-    assert "2 collection(s)" in root["next_steps"]["summary"]
-    every = _run(client, "list_documents", recursive=True)
-    assert "collections" not in every and _paths(every) == [
-        ("Papers", "other.pdf"), ("年报 2024", "harvest.pdf"), "outside.pdf"]
-    client.create_folder("Empty")
-    for scope in ({"path": "Empty"}, {"path": "Empty", "recursive": True}):
-        nothing = _run(client, "list_documents", **scope)
-        assert "collections" not in nothing and nothing["documents"] == []
-    listing = _run(client, "list_documents", collection="年报 2024")
-    document, = listing["documents"]
-    assert listing["folders"] == [] and document["path"] == "harvest.pdf"
-    assert (document["name"], document["collection"]) == ("harvest.pdf", "年报 2024")
-    found, = _run(client, "search_documents", questions=["harvest costs"],
-                  collection="年报 2024")["results"]
-    assert [d["name"] for d in found["documents"]] == ["harvest.pdf"]
-    everywhere = _run(client, "search_documents", questions=["harvest costs", "apples"])
-    named, alike = map(_paths, everywhere["results"])
-    assert named == [("年报 2024", "harvest.pdf")]
-    assert set(alike) == {named[0], ("Papers", "other.pdf"), "outside.pdf"}
-    assert "`collection`" in everywhere["next_steps"]["options"][0]
-    for scope in ({"path": "Empty"}, {"recursive": False}):
-        found, = _run(client, "search_documents", questions=["harvest costs"],
-                      **scope)["results"]
-        assert _paths(found) == ([] if "path" in scope else ["outside.pdf"])
+    for collection_id, path in ((None, "outside.pdf"), (filings, "harvest.pdf"),
+                                (papers, "other.pdf")):
+        for scope in ({}, {"recursive": True}):
+            listing = _run(client, "list_documents", collection_id, **scope)
+            assert _paths(listing) == [path] and listing["total"] == 1
+            assert "collection" not in json.dumps(listing)
+        found, = _run(client, "search_documents", collection_id, questions=["apples"])["results"]
+        assert _paths(found) == [path]
 
-    here = {"collection": "年报 2024", "path": "harvest.pdf"}
+    here = {"collection_id": filings, "path": "harvest.pdf"}
     details = _run(client, "get_document", **here)
-    assert (details["collection"], details["path"]) == ("年报 2024", "harvest.pdf")
-    assert ('read_pages(collection: "年报 2024", path: "harvest.pdf"'
-            in details["next_steps"]["options"][0])
-    # By the `doc_name` the cloud's tools name it by, too.
-    assert _run(client, "get_document", collection="年报 2024",
-                doc_name="harvest.pdf")["path"] == "harvest.pdf"
+    assert details["path"] == "harvest.pdf" and "collection" not in json.dumps(details)
+    assert 'read_pages(path: "harvest.pdf"' in details["next_steps"]["options"][0]
     assert "Pears" in _run(client, "get_outline", **here)["structure"]
     read = _run(client, "read_pages", mode="text", pages="1", **here)
     assert "apples" in read["content"][0]["text"]
     assert _run(client, "search_pages", questions=["apples"], **here)["results"][0]["pages"]
-    result, pictures = _pictures(client, "read_pages", pages="1", **here)
-    assert result["collection"] == "年报 2024" and pictures
+    _, pictures = _pictures(client, "read_pages", pages="1", **here)
+    assert pictures
     result, pictures = _pictures(client, "zoom_in", page_number=1, bbox=[0, 0, 1, 0.5], **here)
     assert result["doc_name"] == "harvest.pdf" and pictures
 
-    # A collection's document has no path outside it, nor a collection one path for two.
-    for arguments, code in (({"path": "harvest.pdf"}, "NOT_FOUND"),
-                            ({"collection": "Papers", "path": "harvest.pdf"}, "NOT_FOUND"),
-                            ({"collection": "None", "path": "harvest.pdf"}, "NOT_FOUND"),
-                            ({"collection": "Papers"}, "INVALID_INPUT"),
-                            ({**here, "doc_name": "other.pdf"}, "INVALID_INPUT")):
-        assert _run(client, "get_document", **arguments)["errorCode"] == code, arguments
+    # Another collection's document is not there, and the model cannot name another.
+    for collection_id in (None, papers):
+        assert _run(client, "get_document", collection_id,
+                    path="harvest.pdf")["errorCode"] == "NOT_FOUND"
+    for name in ("collection", "collection_id"):
+        text, is_error = call_tool(client, None, "list_documents", {name: filings})
+        assert is_error and json.loads(text)["errorCode"] == "INVALID_INPUT"
 
     refused = _run(client, "remove_document", paths=["harvest.pdf"])["results"]
     assert [row["status"] for row in refused] == ["not_found"]
-    removed = _run(client, "remove_document", collection="年报 2024",
-                   doc_names=["harvest.pdf", "outside.pdf"])["results"]
+    removed = _run(client, "remove_document", filings,
+                   paths=["harvest.pdf", "outside.pdf"])["results"]
     assert [row["status"] for row in removed] == ["deleted", "not_found"]
     assert client.list_documents()["total"] == 2
 
@@ -1299,7 +1254,7 @@ def test_the_tools_in_the_folders_of_a_collection(client, submit):
         submit("a.pdf", (f"apples of {path}", CHART), collection_id=filings, path=path)
 
     def listed(**scope):
-        answer = _run(client, "list_documents", collection="Filings", **scope)
+        answer = _run(client, "list_documents", filings, **scope)
         return (sorted(document["path"] for document in answer["documents"]),
                 [(folder["path"], folder["document_count"])
                  for folder in answer.get("folders", [])])
@@ -1311,84 +1266,95 @@ def test_the_tools_in_the_folders_of_a_collection(client, submit):
         ["2024/Q3/report.pdf", "2024/Q4/report.pdf"], [])
     assert listed(recursive=True)[0] == [
         "2023/summary.pdf", "2024/Q3/report.pdf", "2024/Q4/report.pdf", "readme.pdf"]
-    mistyped = _run(client, "list_documents", collection="Filings", path="2024/q3")
+    mistyped = _run(client, "list_documents", filings, path="2024/q3")
     assert mistyped["similar_folders"][0] == "2024/Q3"
-    assert _run(client, "list_documents", collection="Filings",
+    assert _run(client, "list_documents", filings,
                 path="2025")["errorCode"] == "NOT_FOUND"
 
     # The tree is of the collection's folders, not the library's.
-    answer = _run(client, "get_folder_structure", collection="Filings")
+    answer = _run(client, "get_folder_structure", filings)
     year = {"path": "2024", "document_count": 2, "folders": [
         {"path": "2024/Q3", "document_count": 1}, {"path": "2024/Q4", "document_count": 1}]}
-    assert (answer["collection"], answer["path"], answer["document_count"]) == (
-        "Filings", "", 4)
+    assert (answer["path"], answer["document_count"]) == ("", 4)
     assert answer["folders"] == [{"path": "2023", "document_count": 1}, year]
     assert answer["next_steps"]["summary"] == "4 folder(s), 4 document(s)"
-    assert 'list_documents(collection="Filings", path=…)' in answer["next_steps"]["options"][0]
-    below = _run(client, "get_folder_structure", collection="Filings", path="2024")
+    assert 'list_documents(path=…)' in answer["next_steps"]["options"][0]
+    below = _run(client, "get_folder_structure", filings, path="2024")
     assert {key: below[key] for key in year} == year
     assert [folder["path"] for folder in _run(client, "get_folder_structure")["folders"]] == [
         "2024"]
 
     def found(**scope):
-        result, = _run(client, "search_documents", questions=["apples"],
-                       collection="Filings", **scope)["results"]
+        result, = _run(client, "search_documents", filings, questions=["apples"],
+                       **scope)["results"]
         return sorted(_paths(result) + _paths({"documents": result.get("more_documents", [])}))
-    assert found(path="2024") == [("Filings", "2024/Q3/report.pdf"),
-                                  ("Filings", "2024/Q4/report.pdf")]
-    assert found(recursive=False) == [("Filings", "readme.pdf")]
+    assert found(path="2024") == ["2024/Q3/report.pdf", "2024/Q4/report.pdf"]
+    assert found(recursive=False) == ["readme.pdf"]
 
     # A document by its path in the collection, or by a file name that only it has.
-    here = {"collection": "Filings", "path": "2024/Q3/report.pdf"}
+    here = {"collection_id": filings, "path": "2024/Q3/report.pdf"}
     read = _run(client, "read_pages", mode="text", pages="1", **here)
     assert "apples of 2024/Q3/report.pdf" in read["content"][0]["text"]
-    assert _run(client, "get_document", collection="Filings",
+    assert _run(client, "get_document", filings,
                 path="summary.pdf")["path"] == "2023/summary.pdf"
-    several = _run(client, "get_document", collection="Filings", path="report.pdf")
-    assert several["errorCode"] == "NOT_FOUND" and sorted(several["similar_files"]) == [
+    several = _run(client, "get_document", filings, path="report.pdf")
+    assert several["errorCode"] == "NOT_FOUND" and sorted(several["similar_files"][:2]) == [
         "2024/Q3/report.pdf", "2024/Q4/report.pdf"]
     # A mistyped path, or a file in another folder than the one given: the nearest ones.
     for wrong, meant in (("2023/sumary.pdf", "2023/summary.pdf"),
                          ("2024/readme.pdf", "readme.pdf")):
-        missed = _run(client, "get_document", collection="Filings", path=wrong)
+        missed = _run(client, "get_document", filings, path=wrong)
         assert missed["errorCode"] == "NOT_FOUND"
         assert missed["similar_files"][0] == meant and meant in missed["error"]
-    assert "similar_files" not in _run(client, "get_document", collection="Filings", path="zzz")
+    assert not _run(client, "get_document", filings, path="zzz")["similar_files"]
     assert _run(client, "get_document", path="2024/Q3/report.pdf")["errorCode"] == "NOT_FOUND"
 
-    removed = _run(client, "remove_document", collection="Filings",
+    removed = _run(client, "remove_document", filings,
                    paths=["2024/Q4/report.pdf", "2024/outside.pdf"])["results"]
     assert [row["status"] for row in removed] == ["deleted", "not_found"]
     assert listed(path="2024")[1] == [("2024/Q3", 1)]
 
 
-def test_a_chat_held_to_a_collection(client, submit):
+def test_a_chat_about_documents_of_a_collection(client, submit):
+    """Its tools read the collection that the documents are in."""
+    from pageindex.agent_tools import targeting_block
+    outside = submit("outside.pdf")
+    folder = client.create_folder("2024")["folder"]["id"]
+    papers, notes = (client.create_collection(name)["collection"]["id"]
+                     for name in ("Papers", "Notes"))
+    inside = [submit(name, collection_id=papers, path=f"2024/{name}") for name in ("a.pdf", "b.pdf")]
+    noted = submit("n.pdf", collection_id=notes)
+    text, held_to = targeting_block(client, inside, None)
+    assert "The user has specified documents: 2024/a.pdf, 2024/b.pdf" in text
+    assert held_to == papers and targeting_block(client, outside, None)[1] is None
+    tools = {spec[0]: spec[3] for spec in _tool_specs(
+        client, doc_ids=inside[:1], collection=held_to)}
+    listing = json.loads(tools["list_documents"]({"recursive": True})[0][0]["text"])
+    assert _paths(listing) == ["2024/a.pdf"]
+    for mixed in ([inside[0], outside], [inside[0], noted]):
+        with pytest.raises(PageIndexAPIError, match="different collections"):
+            targeting_block(client, mixed, None)
+        with pytest.raises(PageIndexAPIError, match="different collections"):
+            client.document_context(mixed)
+    with pytest.raises(PageIndexAPIError, match="a folder outside"):
+        targeting_block(client, inside, folder)
+
+
+def test_an_agent_s_tools_are_given_their_collection(client, submit):
     submit("outside.pdf")
     papers = client.create_collection("Papers")["collection"]["id"]
-    inside = submit("inside.pdf", collection_id=papers)
-    assert ('list_documents(collection="Papers")' in client.collection_context(papers))
-    tools = {spec[0]: spec[3] for spec in _tool_specs(client, collection="Papers")}
-    assert "list_collections" not in tools
-
-    def names(tool, **arguments):
-        return json.loads(tools[tool](arguments)[0][0]["text"])
-    assert [d["name"] for d in names("list_documents")["documents"]] == ["inside.pdf"]
-    assert [d["name"] for d in names("search_documents", questions=["apples"])[
-        "results"][0]["documents"]] == ["inside.pdf"]
-    assert names("get_document", path="inside.pdf")["status"] == "completed"
-    assert names("get_document", path="outside.pdf")["errorCode"] == "NOT_FOUND"
-    # Its folder tree is the collection's own.
-    assert names("get_folder_structure")["collection"] == "Papers"
-
-    # Held to a document that is in a collection.
-    text = client.document_context(inside)
-    assert 'inside.pdf (collection "Papers")' in text
-    assert "this document's collection and path" in text
-    tools = {spec[0]: spec[3] for spec in _tool_specs(client, doc_ids=[inside])}
-    document, = names("list_documents")["documents"]
-    assert document["collection"] == "Papers"
-    found, = names("search_documents", questions=["apples"])["results"]
-    assert [d["collection"] for d in found["documents"]] == ["Papers"]
+    submit("inside.pdf", collection_id=papers)
+    for scope, path in (({}, "outside.pdf"), ({"collection_id": papers}, "inside.pdf")):
+        list_documents = {tool.__name__: tool for tool in client.agent_tools(**scope)}[
+            "list_documents"]
+        assert _paths(json.loads(list_documents())) == [path]
+        assert "collection" not in list_documents.__doc__.lower()
+    for method in (client.agent_tools, client.as_openai_tools, client.openai_agent_config,
+                   client.as_anthropic_tools,
+                   functools.partial(client.anthropic_runner_config, model="claude-test"),
+                   client.as_claude_mcp, client.claude_agent_config):
+        with pytest.raises(PageIndexAPIError, match="Collection not found"):
+            method(collection_id="col-0")
 
 
 def test_get_folder_structure(client, submit, monkeypatch):
@@ -1427,25 +1393,6 @@ def test_get_folder_structure(client, submit, monkeypatch):
         client, "get_folder_structure")["next_steps"]["options"][-1]
 
 
-def test_the_folder_tree_tells_of_the_documents_in_collections(client, submit):
-    def told(**arguments):
-        return [option for option in _run(client, "get_folder_structure", **arguments)[
-            "next_steps"]["options"] if "list_collections" in option]
-
-    client.create_folder("Research")
-    submit(path="Research/")
-    papers, filings, _ = (client.create_collection(name)["collection"]["id"]
-                          for name in ("Papers", "Filings", "Empty"))
-    assert told() == []
-    for name, collection in (("a.pdf", papers), ("b.pdf", papers), ("c.pdf", filings)):
-        submit(name, (name, CHART), collection_id=collection)
-    assert told() == ["The library holds 4 document(s): 1 in this tree, and 3 in 2 "
-                      "collection(s), which it does not show. See those with "
-                      "list_collections(), and a collection's own folders with "
-                      "get_folder_structure(collection=…)."]
-    assert told(path="Research") == told(collection="Papers") == []
-
-
 def test_update_document(client, submit):
     doc_id = submit(metadata={"year": 2025, "draft": True})
     archive = client.create_folder("Archive")["folder"]["id"]
@@ -1477,12 +1424,11 @@ def test_list_documents(client, submit):
     assert _paths(inner) == ["Research/2024/deep.pdf"] and inner["folders"] == []
     everything = _run(client, "list_documents", recursive=True)
     assert set(_paths(everything)) == {"top.pdf", "Research/2024/deep.pdf"}
-    # Folders and collections come once, with the first page.
-    client.create_collection("Papers")
+    # Folders come once, with the first page.
     submit("newest.pdf")
     first, second = (_run(client, "list_documents", limit=1, offset=n) for n in (0, 1))
-    assert first["folders"] and first["collections"]
-    assert _paths(second) == ["top.pdf"] and not {"folders", "collections"} & second.keys()
+    assert first["folders"]
+    assert _paths(second) == ["top.pdf"] and "folders" not in second
 
 
 def test_a_mistyped_folder_path_is_answered_with_the_nearest_folders(client, submit):
@@ -1499,7 +1445,7 @@ def test_a_mistyped_folder_path_is_answered_with_the_nearest_folders(client, sub
             assert 'path="Clients/Acme"' in missed["next_steps"]["auto_retry"]
     assert "similar_folders" not in _run(client, "list_documents", path="Marketing")
     # A chat held to some documents is not told what other folders there are.
-    held = call_tool(client, "list_documents", {"path": "Clinets/Acme"}, doc_ids=[mine])[0]
+    held = call_tool(client, None, "list_documents", {"path": "Clinets/Acme"}, doc_ids=[mine])[0]
     assert "NOT_FOUND" in held and "Clients/Acme" not in held
 
 
@@ -1520,7 +1466,7 @@ def test_a_chat_held_to_some_documents_sees_only_those(client, submit):
     submit("other.pdf")
 
     def scoped(name, **arguments):
-        return json.loads(call_tool(client, name, arguments, doc_ids=[mine])[0])
+        return json.loads(call_tool(client, None, name, arguments, doc_ids=[mine])[0])
     assert _paths(scoped("list_documents")) == ["Research/mine.pdf"]
     found = scoped("search_documents", questions=["apple"])["results"][0]
     assert _paths(found) == ["Research/mine.pdf"]
@@ -1574,18 +1520,6 @@ def test_search_documents_leaves_out_those_that_match_far_less(client, submit):
     assert any("top_k" in option for option in found["next_steps"]["options"])
     every = _run(client, "search_documents", top_k=5, **question)
     assert _paths(every["results"][0]) == ["orchard.pdf", "visitors.pdf"]
-
-
-def test_a_small_collection_is_scored_as_the_rest_of_the_library(client, submit):
-    # How rare a word is, which its score is by, is counted over the whole library:
-    # in a small collection no word is rare.
-    submit("report.pdf", ["The lease of the warehouse is short.", *[TEXT] * 7])
-    contracts = client.create_collection("Contracts")["collection"]["id"]
-    submit("acme.pdf", ["The lease of the warehouse in Reno with Acme ends in May.",
-                        "Signed by both."], collection_id=contracts)
-    found, = _run(client, "search_documents", questions=[
-        "When does the lease of the warehouse in Reno with Acme end?"])["results"]
-    assert _paths(found)[0] == ("Contracts", "acme.pdf")
 
 
 def test_search_documents_by_their_descriptions(client, submit, monkeypatch):
@@ -1967,12 +1901,12 @@ def test_relevance_search_in_a_document(client, submit, judge):
 
 
 def test_relevance_search_across_documents(client, submit, judge):
-    papers = client.create_collection("Papers")["collection"]["id"]
-    apples = submit("apples.pdf", metadata={"year": 2026}, collection_id=papers)
+    client.create_folder("Fruit")
+    apples = submit("apples.pdf", metadata={"year": 2026}, path="Fruit/")
     submit("pears.pdf", [CHART, TEXT])
-    found = _run(client, "search_documents", questions=["Line 3"], collection="Papers")
+    found = _run(client, "search_documents", questions=["Line 3"], path="Fruit")
     assert found["results"][0]["documents"] == [{
-        "name": "apples.pdf", "collection": "Papers", "path": "apples.pdf", "page_count": 2,
+        "name": "apples.pdf", "path": "Fruit/apples.pdf", "page_count": 2,
         "metadata": {"year": 2026}, "relevance": 0.9}]
     sent, = judge.sent[0]["documents"]
     assert (sent["id"], sent["name"], sent["metadata"]) == (apples, "apples.pdf", {"year": 2026})
@@ -1993,10 +1927,10 @@ def test_a_relevance_search_too_big_for_a_request_goes_in_several(
 
 def test_a_search_of_too_many_documents_can_be_narrowed_to_the_root(
         client, submit, judge, monkeypatch):
-    """The documents at the root are in no folder and no collection to name."""
+    """The documents at the root are in no folder to name."""
     monkeypatch.setattr("pageindex.local_relevance_search.MAX_DOCUMENTS", 1)
-    papers = client.create_collection("Papers")["collection"]["id"]
-    submit("apples.pdf", collection_id=papers)
+    client.create_folder("Fruit")
+    submit("apples.pdf", path="Fruit/")
     submit("pears.pdf")
     refused = _run(client, "search_documents", questions=["Line 3"])
     assert refused["errorCode"] == "INVALID_INPUT" and not judge.sent

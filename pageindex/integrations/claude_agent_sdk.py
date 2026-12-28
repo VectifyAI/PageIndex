@@ -42,7 +42,8 @@ MAX_BUFFER_SIZE = 16 * 2**20
 
 
 def build_claude_mcp(client, include_management: bool = False, *,
-                     server_name: str = "pageindex"):
+                     server_name: str = "pageindex",
+                     collection: Optional[str] = None):
     # the app's own Agent SDK sessions reap the same probe
     logging.getLogger("asyncio").addFilter(_drop_probe_reaped)
     if getattr(client, "api_key", None):
@@ -51,7 +52,8 @@ def build_claude_mcp(client, include_management: bool = False, *,
         raise PageIndexAPIError(
             "as_claude_mcp requires claude-agent-sdk 0.2.166 or newer — "
             "pip install -U claude-agent-sdk.")
-    return tool_server(client, include_management, server_name=server_name)
+    return tool_server(client, include_management, server_name=server_name,
+                       collection=collection)
 
 
 def tool_server(client, include_management: bool = False, *,

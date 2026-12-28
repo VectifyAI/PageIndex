@@ -6457,7 +6457,6 @@ def test_a_local_chat_is_held_to_its_collection(client, store_path, fake_model):
     client.chat("q", collection_id=papers)
     assert fake.inputs[0][0]["content"].startswith(
         "The user has specified collection: Papers\n")
-    assert '\\"collection\\": \\"Papers\\"' in json.dumps(fake.inputs[1])
     assert "inside.pdf" in json.dumps(fake.inputs[1])
 
 

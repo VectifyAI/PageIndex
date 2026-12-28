@@ -2072,8 +2072,9 @@ class PageIndexClient:
             collection_id: Collection ID to keep discovery in that
                 collection's documents. Own-model chat only: the
                 conversation opens with the collection's name and
-                description, and every tool that takes a collection searches
-                this one.
+                description, and the tools read this one. Local: without it
+                they read the collection ``doc_id`` is in, or the default
+                one, of the documents submitted without a collection.
                 Not with ``doc_id`` or ``folder_id``. Keep it identical
                 across a conversation's calls.
             path: The path of a folder, ``"2024/Q3"``, to steer discovery
@@ -3072,8 +3073,20 @@ class PageIndexClient:
 
     # ---------- AGENT INTEGRATION ----------
 
+    def _tools_collection(self, collection_id: Optional[str]) -> Optional[str]:
+        """The collection a local agent's tools read, None the default one."""
+        if collection_id is None:
+            return None
+        if getattr(self, "api_key", None):
+            raise PageIndexAPIError(
+                "collection_id is for the tools of a local library. In the cloud the "
+                "model names the collection: place collection_context(collection_id) "
+                "in the first message.")
+        return self.get_collection(collection_id)["id"]
+
     def agent_tools(
-        self, include_management: bool = False,
+        self, include_management: bool = False, *,
+        collection_id: Optional[str] = None,
     ) -> list[Callable[..., str]]:
         """
         Plain functions for any agent framework (LangChain, PydanticAI, ...).
@@ -3101,12 +3114,18 @@ class PageIndexClient:
                 is the gate — the default serves what the read-only
                 endpoint (``?tools=read``) registers; True connects to
                 the full ``/mcp`` list (upload, delete, ...).
+            collection_id (str, optional): Local: the collection the tools
+                read, as in ``chat(collection_id=...)``; without it the
+                default one, of the documents submitted without a
+                collection. An agent reads one, and is not told of others.
         """
         from .agent_tools import build_agent_tools
-        return build_agent_tools(self, include_management)
+        return build_agent_tools(self, include_management,
+                                 self._tools_collection(collection_id))
 
     def as_openai_tools(self, include_management: bool = False,
-                        hosted: bool = False) -> list:
+                        hosted: bool = False, *,
+                        collection_id: Optional[str] = None) -> list:
         """
         Tools for the OpenAI Agents SDK — pass to ``Agent(tools=...)``
         (or ``openai_agent_config()`` for all the Agent slots in one
@@ -3147,9 +3166,14 @@ class PageIndexClient:
                 True switches to the full ``/mcp`` list.
             hosted (bool): Cloud only — hand the MCP connection to OpenAI
                 for server-side tool execution (OpenAI models only).
+            collection_id (str, optional): Local: the collection the tools
+                read, as in ``chat(collection_id=...)``; without it the
+                default one, of the documents submitted without a
+                collection. An agent reads one, and is not told of others.
         """
         from .integrations.openai_agents import build_openai_tools
-        return build_openai_tools(self, include_management, hosted)
+        return build_openai_tools(self, include_management, hosted,
+                                  collection=self._tools_collection(collection_id))
 
     def _local_doc_scope(self, doc_id):
         """doc_id for the tool layer: passed through locally (structural
@@ -3168,6 +3192,7 @@ class PageIndexClient:
         model: Optional[str] = None,
         model_settings: Optional[Any] = None,
         name: str = "PageIndex",
+        collection_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Document QA ``Agent`` kwargs for the OpenAI Agents SDK in one
@@ -3206,6 +3231,10 @@ class PageIndexClient:
                 apply.
             name (str): Agent display name; in composition it also seeds
                 the SDK-derived handoff and ``as_tool`` names.
+            collection_id (str, optional): Local: the collection the tools
+                read, as in ``chat(collection_id=...)``; without it the
+                default one, of the documents submitted without a
+                collection. An agent reads one, and is not told of others.
         """
         from .agent_tools import _base_instructions
         config: dict[str, Any] = {
@@ -3235,7 +3264,8 @@ class PageIndexClient:
             pictures = _takes_pictures(model)
         from .integrations.openai_agents import build_openai_tools
         config["tools"] = build_openai_tools(
-            self, include_management, pictures=pictures)
+            self, include_management, pictures=pictures,
+            collection=self._tools_collection(collection_id))
         if model_settings is not None:
             marks = config.get("model_settings")
             config["model_settings"] = (marks.resolve(model_settings)
@@ -3243,7 +3273,8 @@ class PageIndexClient:
         return config
 
     def as_anthropic_tools(self, include_management: bool = False,
-                           asynchronous: bool = False) -> list:
+                           asynchronous: bool = False, *,
+                           collection_id: Optional[str] = None) -> list:
         """
         Runnable tools for the Anthropic SDK's tool runner — pass to
         ``client.beta.messages.tool_runner(tools=...)`` (or
@@ -3286,9 +3317,14 @@ class PageIndexClient:
                 ``AsyncAnthropic`` (each tool call runs in a worker
                 thread, keeping blocking I/O off your event loop). The
                 sync and async runners each accept only their own flavor.
+            collection_id (str, optional): Local: the collection the tools
+                read, as in ``chat(collection_id=...)``; without it the
+                default one, of the documents submitted without a
+                collection. An agent reads one, and is not told of others.
         """
         from .integrations.anthropic_sdk import build_anthropic_tools
-        return build_anthropic_tools(self, include_management, asynchronous)
+        return build_anthropic_tools(self, include_management, asynchronous,
+                                     collection=self._tools_collection(collection_id))
 
     def anthropic_runner_config(
         self,
@@ -3299,6 +3335,7 @@ class PageIndexClient:
         max_tokens: Optional[int] = None,
         max_turns: Optional[int] = None,
         thinking: Optional[dict] = None,
+        collection_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Document QA ``tool_runner`` kwargs for the Anthropic SDK in one
@@ -3344,6 +3381,10 @@ class PageIndexClient:
                 kwargs; an enabled budget also lifts the ``max_tokens``
                 default above it. Pass it here, not alongside the
                 unpacked config, so the default stays valid.
+            collection_id (str, optional): Local: the collection the tools
+                read, as in ``chat(collection_id=...)``; without it the
+                default one, of the documents submitted without a
+                collection. An agent reads one, and is not told of others.
         """
         from .agent_tools import _base_instructions
         from .local_chat import _default_max_tokens, _validate_max_turns
@@ -3368,7 +3409,8 @@ class PageIndexClient:
             "max_tokens": (max_tokens if max_tokens is not None
                            else _default_max_tokens(thinking)),
             "system": _base_instructions(self, include_management),
-            "tools": self.as_anthropic_tools(include_management, asynchronous),
+            "tools": self.as_anthropic_tools(include_management, asynchronous,
+                                             collection_id=collection_id),
             "max_iterations": max_turns if max_turns is not None else 10,
             **({"thinking": thinking} if thinking is not None else {}),
             **({} if route == "bedrock"
@@ -3376,7 +3418,8 @@ class PageIndexClient:
         }
 
     def as_claude_mcp(self, include_management: bool = False, *,
-                      server_name: str = "pageindex"):
+                      server_name: str = "pageindex",
+                      collection_id: Optional[str] = None):
         """
         ``mcp_servers`` entry for the Claude Agent SDK: an in-process SDK
         MCP server, in both modes (requires ``claude-agent-sdk``;
@@ -3390,7 +3433,9 @@ class PageIndexClient:
         default relays the read-only one (``/mcp?tools=read``: the server
         registers only read-only tools), ``True`` the full tool set.
         Local: the agent tools over the local store, gated the same way at
-        registration. ``server_name`` names the server — match it to the
+        registration, reading the collection ``collection_id`` or, without
+        it, the default one, of the documents submitted without a
+        collection. ``server_name`` names the server — match it to the
         key you register the entry under.
 
         Cloud hosts that surface MCP server instructions receive the tool
@@ -3414,7 +3459,8 @@ class PageIndexClient:
         """
         from .integrations.claude_agent_sdk import build_claude_mcp
         return build_claude_mcp(self, include_management,
-                                server_name=server_name)
+                                server_name=server_name,
+                                collection=self._tools_collection(collection_id))
 
     def claude_agent_config(
         self,
@@ -3422,6 +3468,7 @@ class PageIndexClient:
         include_management: bool = False,
         server_name: str = "pageindex",
         model: Optional[str] = None,
+        collection_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Document QA ``ClaudeAgentOptions`` kwargs in one call::
@@ -3462,6 +3509,10 @@ class PageIndexClient:
                 you set is forwarded as written; the stock default, like
                 a managed-chat client, leaves the SDK's own default in
                 place.
+            collection_id (str, optional): Local: the collection the tools
+                read, as in ``chat(collection_id=...)``; without it the
+                default one, of the documents submitted without a
+                collection. An agent reads one, and is not told of others.
         """
         from .agent_tools import _base_instructions
         from .integrations.claude_agent_sdk import (
@@ -3480,7 +3531,8 @@ class PageIndexClient:
         return {
             "system_prompt": _base_instructions(self, include_management),
             "mcp_servers": {server_name: self.as_claude_mcp(
-                include_management, server_name=server_name)},
+                include_management, server_name=server_name,
+                collection_id=collection_id)},
             # Pre-approval only — the server itself is already gated (the
             # read-only endpoint on cloud, the registered set locally).
             "allowed_tools": [f"mcp__{server_name}"],
@@ -3535,8 +3587,9 @@ class PageIndexClient:
         request, so keeping it out of the system prompt leaves the cached
         prefix stable.
 
-        ``doc_id``: a document ID or list of IDs, as in ``chat``. Raises
-        PageIndexAPIError if a document does not exist.
+        ``doc_id``: a document ID or list of IDs, as in ``chat``: local ones
+        of one collection, whose ``collection_id`` the agent's tools take.
+        Raises PageIndexAPIError if a document does not exist.
         """
         from .agent_tools import doc_targeting_block
         if doc_id is None:
@@ -3726,7 +3779,7 @@ class PageIndexClient:
         its own ``folder_id``. ``chat()`` places it for you, and takes the
         folder the same way: its ``path``, like ``"2024/Q3"``, or its
         ``folder_id``; for a folder of a collection, its ``path`` there with
-        ``collection_id``. ``"root"`` is the library itself: ``""``, nothing
+        ``collection_id``, which a local agent's tools take too. ``"root"`` is the library itself: ``""``, nothing
         to place, as the managed chat places nothing for it. Raises
         PageIndexAPIError if the folder does not exist.
         """
@@ -3750,10 +3803,10 @@ class PageIndexClient:
         as ``document_context`` is: its name and description, how the tools
         list and search it, its folders, and its documents' metadata fields
         with their values, so that your agent need not call a tool to find
-        out. It changes as documents are added. It steers the agent: the tools
-        still reach your other documents, where ``chat(collection_id=...)``
-        holds them to the collection. Raises PageIndexAPIError if the
-        collection does not exist.
+        out. It changes as documents are added. Local: give the agent's tools
+        the same ``collection_id``, as ``chat(collection_id=...)`` does. Cloud:
+        it steers the agent, whose tools still reach your other documents.
+        Raises PageIndexAPIError if the collection does not exist.
         """
         from .agent_tools import collection_block
         if collection_id is None:

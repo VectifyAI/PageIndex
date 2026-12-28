@@ -44,7 +44,7 @@ def _mcp(arguments) -> int:
                 f"No documents at {arguments.storage_path}. Submit one first, as with "
                 "`pageindex add`, or pass --storage-path with the full path of the "
                 "client's storage_path.")
-    serve(library, arguments.manage, api_key)
+    serve(library, arguments.manage, api_key, arguments.collection)
     return 0
 
 
@@ -78,6 +78,9 @@ def main(argv: "list[str] | None" = None) -> int:
                             "(default: %(default)s)")
     where.add_argument("--library", metavar="DIR",
                        help="the folder of a PageDB database that another program keeps")
+    mcp.add_argument("--collection", metavar="NAME",
+                     help="the collection to serve (default: the documents that were "
+                          "submitted without one)")
     mcp.add_argument("--search", choices=("keyword", "relevance"),
                      help="keyword: Keyword Search, on this machine and free. relevance: "
                           "Relevance Search, with the PageIndex API: each search sends it "
