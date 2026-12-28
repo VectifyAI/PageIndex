@@ -854,8 +854,11 @@ def test_a_collection_takes_only_the_fields_declared_for_it(client, submit, tmp_
         "year": 2023, "by": "Li"}
     # Documents in no collection take any.
     assert client.get_document(outside)["metadata"] == {"yaer": 2023}
-    for ask in ({}, {"folder_id": "root"}, {"folder_id": "root", "collection_id": papers}):
-        with pytest.raises(PageIndexAPIError, match="Pass collection_id alone"):
+    assert client.get_metadata_schema() == {
+        "collection_id": None, "documents": 1, "schema": {"learned": True, "fields": {
+            "yaer": {"type": "number", "documents": 1, "min": 2023, "max": 2023}}}}
+    for ask in ({"folder_id": "root"}, {"folder_id": "root", "collection_id": papers}):
+        with pytest.raises(PageIndexAPIError, match="not folders"):
             client.get_metadata_schema(**ask)
 
 
@@ -1181,6 +1184,22 @@ def test_folder_context_takes_a_folder_as_chat_does(client, submit):
             client.folder_context(**wrong)
 
 
+def test_the_context_of_the_default_collection(client, submit):
+    assert client.get_metadata_schema() == {"collection_id": None, "documents": 0, "schema": None}
+    papers = client.create_collection("Papers")["collection"]["id"]
+    submit("theirs.pdf", collection_id=papers, path="Asia/", metadata={"topic": "rice"})
+    client.create_folder("2024")
+    submit("ours.pdf", path="2024/", metadata={"year": 2024})
+    assert client.collection_context() == """\
+The user has a library of documents.
+Discover its documents with list_documents() or search_documents(questions).
+It holds 1 document(s).
+Its folders, each with how many documents are in it and under it:
+- 2024 (1)
+The metadata of its documents, for `filter` and `order_by`:
+- "year" (number, in 1): 2024"""
+
+
 def test_collection_context(client, submit):
     papers = client.create_collection("Papers", "On rice")["collection"]["id"]
     said = f"""\
@@ -1373,6 +1392,13 @@ def test_a_chat_about_documents_of_a_collection(client, submit):
             targeting_block(client, mixed, None)
         with pytest.raises(PageIndexAPIError, match="different collections"):
             client.document_context(mixed)
+    # The agent's tools, given apart, would read another document at this path.
+    assert client.document_context(inside, collection_id=papers) == text
+    for scope, said in (((inside, None), f"pass collection_id='{papers}'"),
+                        ((inside, notes), f"pass collection_id='{papers}'"),
+                        ((outside, papers), "leave collection_id out")):
+        with pytest.raises(PageIndexAPIError, match=said):
+            client.document_context(scope[0], collection_id=scope[1])
     with pytest.raises(PageIndexAPIError, match="a folder outside"):
         targeting_block(client, inside, folder)
 

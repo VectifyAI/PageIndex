@@ -10,7 +10,7 @@ import pytest
 from conftest import build_pdf
 from pageindex import PageIndexAPIError, PageIndexClient, cli
 from pageindex.agent_tools import AGENT_INSTRUCTIONS, call_tool, tool_names
-from pageindex.library_mcp import _Reader
+from pageindex.library_mcp import _Reader, server
 from pageindex.local_api import LocalAPI, library_in
 
 TREE = [{"title": "Fruit", "node_id": "0000", "start_index": 1, "end_index": 2,
@@ -134,6 +134,17 @@ def test_a_document_and_its_outline_are_waited_for_3_minutes_in_all(collection, 
     answer = call("get_outline", path="queued.pdf", wait_for_completion=True)
     assert answer["outline_status"] == "building"
     assert waited[0] == 180
+
+
+def test_a_library_without_a_default_collection(tmp_path):
+    """Another program's, which has no collection of its folder's name."""
+    import pagedb
+    library = pagedb.PageDB(tmp_path / "lib")
+    for name in ("Reports", "Notes"):
+        library.create_collection(name)
+    with pytest.raises(PageIndexAPIError, match="one of its collections: Notes, Reports"):
+        server(tmp_path / "lib")
+    assert server(tmp_path / "lib", collection="Notes")
 
 
 def test_a_library_that_is_not_there_is_not_made(tmp_path, capsys):

@@ -741,8 +741,7 @@ class LocalAPI:
                     meta for meta in self._documents_in(collection_id, prefix)
                     if meta["path"] == place]
         else:
-            own = {key: place for key, place in self._places().items() if key is None}
-            metas = self._listed(own, folder, recursive or folder_id is None)
+            metas = self._documents_in(None, prefix, folder, recursive or folder_id is None)
         if name is not None:
             metas = [m for m in metas if m["name"] == name]
         if meets is not None:
@@ -928,10 +927,12 @@ class LocalAPI:
                     f"{wanted or 'string, number or boolean'}, got "
                     f"{type(value).__name__}", status_code=400)
 
-    def _documents_in(self, collection_id: str, error_prefix: str, folder: str = "",
+    def _documents_in(self, collection_id: str | None, error_prefix: str, folder: str = "",
                       recursive: bool = True) -> list[dict]:
-        return self._listed({collection_id: self._collection(collection_id, error_prefix)},
-                            folder, recursive)
+        """Those of the default collection for None, which may be yet to be made."""
+        place = (self._places().get(None) if collection_id is None
+                 else self._collection(collection_id, error_prefix))
+        return self._listed({} if place is None else {collection_id: place}, folder, recursive)
 
     def create_collection(self, name: str, description: str | None = None,
                           fields: dict | None = None) -> dict[str, Any]:
@@ -1009,13 +1010,14 @@ class LocalAPI:
 
     def get_metadata_schema(self, folder_id: str | None = None,
                             collection_id: str | None = None) -> dict[str, Any]:
-        if collection_id is None or folder_id is not None:
+        if folder_id is not None:
             raise PageIndexAPIError(
-                "Locally only collections have metadata fields; documents in folders take "
-                "any metadata. Pass collection_id alone.")
+                "Locally collections have metadata fields, not folders: pass collection_id "
+                "alone, or nothing for the default collection.")
         prefix = "Failed to get metadata schema"
         documents = self._documents_in(collection_id, prefix)
-        declared = self._collection(collection_id, prefix).metadata.get("fields")
+        declared = None if collection_id is None else self._collection(
+            collection_id, prefix).metadata.get("fields")
         fields = _fields(documents)
         nothing = {"number": {"min": None, "max": None}, "string": {"values": []}}
         return {"collection_id": collection_id, "documents": len(documents), "schema": (

@@ -2543,10 +2543,12 @@ def collection_targeting_block(client, collection_id, path=None,
 
 def collection_block(client, collection_id) -> str:
     """The collection_id targeting text, and what get_folder_structure() and
-    get_metadata_schema() tell of the collection."""
-    block, _ = collection_targeting_block(client, collection_id)
+    get_metadata_schema() tell of the collection, None locally the default one."""
+    block = collection_targeting_block(client, collection_id)[0] or (
+        "The user has a library of documents.\n"
+        "Discover its documents with list_documents() or search_documents(questions).")
     held = client.get_metadata_schema(collection_id=collection_id)
-    lines = [str(block), f"It holds {held['documents']} document(s)."]
+    lines = [block, f"It holds {held['documents']} document(s)."]
 
     def section(title: str, rows: list[str]) -> None:
         if rows:

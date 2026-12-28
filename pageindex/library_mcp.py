@@ -9,6 +9,7 @@ from typing import Any
 from ._version import sdk_version
 from .agent_tools import AGENT_INSTRUCTIONS, _tool_specs
 from .client import PageIndexLocalClient
+from .errors import PageIndexAPIError
 
 
 class _Reader(PageIndexLocalClient):
@@ -47,6 +48,10 @@ def server(library, include_management: bool = False, api_key: "str | None" = No
 
     reader = _Reader(library, api_key)
     collection_id = None if collection is None else reader.get_collection_id(collection)
+    names = [row["name"] for row in reader.list_collections()["collections"]]
+    if collection is None and names and None not in reader._api._places():
+        raise PageIndexAPIError("This library has no default collection. Name with "
+                                f"--collection one of its collections: {', '.join(names)}")
     invoke = {name: call for name, _, _, call in _tool_specs(
         reader, include_management, collection=collection_id)}
     tools = types.ListToolsResult.model_validate(

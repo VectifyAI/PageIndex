@@ -3571,7 +3571,8 @@ class PageIndexClient:
         from .agent_tools import _base_instructions
         return _base_instructions(self, include_management)
 
-    def document_context(self, doc_id: Union[str, list[str]]) -> str:
+    def document_context(self, doc_id: Union[str, list[str]],
+                         collection_id: Optional[str] = None) -> str:
         """
         Document targeting text for the first user message: the target
         documents' names and metadata, and the directive to work within
@@ -3588,15 +3589,30 @@ class PageIndexClient:
         request, so keeping it out of the system prompt leaves the cached
         prefix stable.
 
-        ``doc_id``: a document ID or list of IDs, as in ``chat``: local ones
-        of one collection, whose ``collection_id`` the agent's tools take.
-        Raises PageIndexAPIError if a document does not exist.
+        ``doc_id``: a document ID or list of IDs, as in ``chat``. Raises
+        PageIndexAPIError if a document does not exist. ``collection_id``,
+        local only: the collection the documents are in, the same as the
+        agent's tools are given. It must be given for documents of a
+        collection: the tools find them by their path there, and in another
+        collection that path may be another document's.
         """
         from .agent_tools import doc_targeting_block
         if doc_id is None:
             raise PageIndexAPIError("doc_id must be a string or a list of "
                                     "strings.")
-        return cast(str, doc_targeting_block(self, doc_id))
+        given = self._tools_collection(collection_id)
+        block = cast(str, doc_targeting_block(self, doc_id))
+        if not getattr(self, "api_key", None):
+            place = self.get_document(
+                doc_id if isinstance(doc_id, str) else doc_id[0])["collectionId"]
+            if place != given:
+                raise PageIndexAPIError(
+                    "The documents were submitted without a collection: leave "
+                    "collection_id out, here and for the agent's tools." if place is None
+                    else f"The documents are in a collection: pass collection_id={place!r}, "
+                    "here and for the agent's tools, which read one collection.",
+                    status_code=400)
+        return block
 
     def citation_prompt(self, format: str = "page") -> str:
         """
@@ -3807,19 +3823,20 @@ class PageIndexClient:
             raise PageIndexAPIError("Pass the folder's path or folder_id.")
         return folder_targeting_block(self, folder_id) or ""
 
-    def collection_context(self, collection_id: str) -> str:
+    def collection_context(self, collection_id: Optional[str] = None) -> str:
         """
         What a collection holds, as text for the first user message, placed
         as ``document_context`` is: its name and description, how the tools
         list and search it, its folders, and its documents' metadata fields
         with their values, so that your agent need not call a tool to find
-        out. It changes as documents are added. Local: give the agent's tools
+        out. It changes as documents are added. Local: without
+        ``collection_id``, the default collection; give the agent's tools
         the same ``collection_id``, as ``chat(collection_id=...)`` does. Cloud:
         it steers the agent, whose tools still reach your other documents.
         Raises PageIndexAPIError if the collection does not exist.
         """
         from .agent_tools import collection_block
-        if collection_id is None:
+        if collection_id is None and getattr(self, "api_key", None):
             raise PageIndexAPIError("collection_id must be a non-empty string.")
         return collection_block(self, collection_id)
 
@@ -4177,8 +4194,8 @@ class PageIndexClient:
         top-level folder's schema, else the account's (``"root"``) schema.
         ``schema`` is None when neither has one; ``inherited`` is True when
         the fields come from a parent folder or the account. Folders are
-        cloud-only here: locally only collections have fields. With
-        ``collection_id=``: the collection's own fields, declared or learned
+        cloud-only here. With ``collection_id=``, or locally with nothing for
+        the default collection: the collection's own fields, declared or learned
         (``schema['learned']`` is True), None when it has neither, counted
         from its documents that have not failed: ``documents`` is how many
         there are, and each field gives how many carry it (``documents``), a
