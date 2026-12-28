@@ -9,7 +9,10 @@ waiting to be processed, or have an outline still being built."""
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import sys
+import uuid
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -245,6 +248,37 @@ def open_library(path) -> PageDBStore:
     except (pagedb.PageDBError, ValueError) as e:
         raise PageIndexAPIError(f"Cannot open the library at {store._folder}: {e}") from e
     return store
+
+
+def convert(library, pdfs: "dict[str, Path]") -> PageDBStore:
+    """The JSON ``library`` in PageDB, given each document's PDF by its id. It is made
+    beside the JSON files, which stay as they are, and renamed to where ``open_store``
+    looks: until then the library is the JSON one."""
+    folder = library_path(library._root)
+    made = PageDBStore(library._root / f"pagedb-{uuid.uuid4().hex}" / folder.name)
+    try:
+        made.save_folder_details(library.folder_details())
+        _write_json_atomic(made._collections, library.collections())
+        for path in library.folders():
+            made.create_folder(path)
+        for meta in sorted(library.list_metas(), key=lambda meta: meta["createdAt"]):
+            try:
+                pages = made.add_pdf(meta["id"], str(pdfs[meta["id"]]))
+                if len(pages) != meta["pageNum"]:
+                    raise ValueError(f"PageDB reads {len(pages)} pages in the PDF, which "
+                                     f"has {meta['pageNum']} in the library")
+                tree = library.get_tree(meta["id"])
+                if tree is None:
+                    raise ValueError("its outline in the library cannot be read")
+                made.save_document(meta["id"], meta, tree, [])
+            except Exception as e:
+                raise PageIndexAPIError(
+                    f"Failed to convert the library: {_path(meta)}: {e}") from e
+        os.rename(made._folder.parent, folder.parent)
+    except BaseException:
+        shutil.rmtree(made._folder.parent, ignore_errors=True)
+        raise
+    return PageDBStore(folder)
 
 
 def _path(meta: dict) -> str:
