@@ -3531,15 +3531,19 @@ def test_page_image_gives_the_picture(served):
     client, calls, answers = served
     link = "https://files.example/p12.jpg?sig=1"
     answers.to = lambda method, path, kw: (
-        {"images": [{"page": 12, "url": link}]} if path.startswith("/doc/")
+        {"images": [{"page": 12, "url": link}]} if path == "/doc/pi%2F1/images"
         else FakeResponse(content=b"PAGE"))
     assert client.page_image("pi/1", 12) == b"PAGE"
+    assert calls[0] == {"method": "GET", "path": "/doc/pi%2F1/images",
+                        "headers": {"api_key": "secret"},
+                        "params": {"start": 12, "end": 12}, "timeout": 30}
+    assert len(calls) == 2
     assert calls[-1]["path"] == link
     assert "headers" not in calls[-1]  # the API key stays off the storage link
 
     answers.to = lambda method, path, kw: FakeResponse(content=b"PART")
     assert client.page_image("pi/1", 12, box=(0.1, 0.4, 0.9, 0.7)) == b"PART"
-    assert (calls[-1]["method"], calls[-1]["path"]) == ("GET", "/doc/s3/pi%2F1/images/region")
+    assert (calls[-1]["method"], calls[-1]["path"]) == ("GET", "/doc/pi%2F1/images/region")
     assert calls[-1]["params"] == {"page": 12, "box": "0.1,0.4,0.9,0.7"}
     assert calls[-1]["headers"] == {"api_key": "secret"}
 
@@ -3547,6 +3551,44 @@ def test_page_image_gives_the_picture(served):
     with pytest.raises(PageIndexAPIError, match="box fractions") as raised:
         client.page_image("pi/1", 12, box=(0.9, 0.4, 0.1, 0.7))
     assert raised.value.status_code == 422
+
+
+@pytest.mark.parametrize("detail", ["Not Found", "Document not found."])
+@pytest.mark.parametrize("region", [False, True])
+def test_page_image_not_found_does_not_try_legacy_route(served, detail, region):
+    client, calls, answers = served
+    answers.to = lambda *_: (404, {"detail": detail})
+    with pytest.raises(PageIndexAPIError, match=detail) as raised:
+        if region:
+            client.page_image("missing", 3, box=(0, 0, 1, 1))
+        else:
+            client.page_image_url("missing", 3)
+    assert raised.value.status_code == 404
+    suffix = "/region" if region else ""
+    assert [(call["method"], call["path"]) for call in calls] == [
+        ("GET", f"/doc/missing/images{suffix}")]
+
+
+def test_page_images_on_custom_base_url(monkeypatch):
+    client = PageIndexClient(api_key="secret", base_url="https://private.example/api/")
+    calls = []
+    link = "https://files.example/page.jpg"
+    def handler(method, url, kw):
+        calls.append((method, url, kw))
+        if url == "https://private.example/api/doc/pi%2F1/images":
+            return FakeResponse({"images": [{"page": 3, "url": link}]})
+        if url == "https://private.example/api/doc/pi%2F1/images/region":
+            return FakeResponse(content=b"PART")
+        raise AssertionError(f"Unexpected request: {url}")
+    _patch_requests(monkeypatch, handler)
+    assert client.page_image_url("pi/1", 3) == link
+    assert client.page_image("pi/1", 3, box=(0, 0, 1, 1)) == b"PART"
+    assert calls == [
+        ("GET", "https://private.example/api/doc/pi%2F1/images",
+         {"headers": {"api_key": "secret"}, "params": {"start": 3, "end": 3}, "timeout": 30}),
+        ("GET", "https://private.example/api/doc/pi%2F1/images/region",
+         {"headers": {"api_key": "secret"}, "params": {"page": 3, "box": "0,0,1,1"}, "timeout": 60}),
+    ]
 
 
 def test_update_document_changes_only_the_keys_named(served):
@@ -4128,7 +4170,7 @@ def test_image_url_request_wiring(cloud):
         {"page": 3, "mime_type": "image/jpeg", "object_key": "k3",
          "url": "https://signed/page-3.jpg", "expires_in": 3600}]}
     assert client.page_image_url("pi/1", 3) == "https://signed/page-3.jpg"
-    assert calls[-1]["url"] == "https://api.pageindex.ai/doc/s3/pi%2F1/images"
+    assert calls[-1]["url"] == "https://api.pageindex.ai/doc/pi%2F1/images"
     assert calls[-1]["params"] == {"start": 3, "end": 3}
     assert calls[-1]["headers"] == {"api_key": "secret"}
     with pytest.warns(DeprecationWarning, match=r"now page_image_url\(\)") as record:

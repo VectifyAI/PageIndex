@@ -216,7 +216,7 @@ class CloudAPI:
             str: A presigned URL to the page image (JPEG).
         """
         response = self._http.get(
-            f"{self.BASE_URL}/doc/s3/{_enc(doc_id)}/images",
+            f"{self.BASE_URL}/doc/{_enc(doc_id)}/images",
             headers=self._headers(),
             params={"start": page, "end": page},
             timeout=30
@@ -247,7 +247,7 @@ class CloudAPI:
             response = self._http.get(self.page_image_url(doc_id, page), timeout=60)
         else:
             response = self._http.get(
-                f"{self.BASE_URL}/doc/s3/{_enc(doc_id)}/images/region",
+                f"{self.BASE_URL}/doc/{_enc(doc_id)}/images/region",
                 headers=self._headers(),
                 params={"page": page, "box": ",".join(str(v) for v in box)},
                 timeout=60
