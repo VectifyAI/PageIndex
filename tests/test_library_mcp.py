@@ -48,7 +48,7 @@ def call(collection, tmp_path):
     reader = _Reader(library_in(tmp_path / "lib" / "library"))
 
     def _call(name, **arguments):
-        text, is_error = call_tool(reader, None, name, arguments)
+        text, is_error = call_tool(reader, collection.id, name, arguments)
         assert is_error == ("errorCode" in json.loads(text))
         return json.loads(text)
     return _call
@@ -60,7 +60,7 @@ def _paths(answer):
 
 def test_another_programs_library(call):
     top = call("list_documents")
-    assert [folder["path"] for folder in top["folders"]] == ["Empty", "Research"]
+    assert [folder["path"] for folder in top["folders"]] == ["Research"]  # those with documents
     assert [(d["path"], d["status"]) for d in top["documents"]] == [
         ("queued.pdf", "queued"), ("failed.pdf", "failed")]  # newest first
     assert not any("preview" in document for document in top["documents"])
@@ -137,12 +137,12 @@ def test_a_document_and_its_outline_are_waited_for_3_minutes_in_all(collection, 
 
 
 def test_a_library_without_a_default_collection(tmp_path):
-    """Another program's, which has no collection of its folder's name."""
+    """Another program's: none is taken for it, not even one of the folder's name."""
     import pagedb
     library = pagedb.PageDB(tmp_path / "lib")
-    for name in ("Reports", "Notes"):
+    for name in ("lib", "Notes"):
         library.create_collection(name)
-    with pytest.raises(PageIndexAPIError, match="one of its collections: Notes, Reports"):
+    with pytest.raises(PageIndexAPIError, match="one of its collections: Notes, lib"):
         server(tmp_path / "lib")
     assert server(tmp_path / "lib", collection="Notes")
 
@@ -291,7 +291,8 @@ def test_pageindex_mcp_of_another_programs_library(collection, tmp_path):
     import anyio
     for path in ("queued.pdf", "failed.pdf"):
         collection.delete_document(collection.get_document_at(path).id)
-    _, _, seen, _ = anyio.run(_talk, "--library", str(tmp_path / "lib" / "library"))
+    _, _, seen, _ = anyio.run(_talk, "--library", str(tmp_path / "lib" / "library"),
+                               "--collection", "library")
     assert [block["type"] for block in seen["content"]] == ["text", "text", "image"]
 
 

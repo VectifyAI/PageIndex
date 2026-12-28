@@ -167,14 +167,9 @@ class LocalAPI:
         return pagedb.PageDB(self._library)
 
     def _places(self) -> dict:
-        """PageDB's collections by ID, oldest first, and by None the default one. In a
-        library that was not made here, that is the one with the folder's name."""
-        places = {place.id: place for place in (
+        """PageDB's collections by ID, oldest first, and by None the default one."""
+        return {None if place.id == _DEFAULT else place.id: place for place in (
             self._db().list_collections() if is_library(self._library) else [])}
-        own = _DEFAULT if _DEFAULT in places else next(
-            (key for key, place in places.items()
-             if self._library.name in (key, place.name)), None)
-        return {None if key == own else key: place for key, place in places.items()}
 
     def _own(self):
         """The default collection, made if need be."""
@@ -939,7 +934,7 @@ class LocalAPI:
         prefix = "Failed to create collection"
         _check_declaration(fields or {}, prefix)
         with self._lock():
-            self._own()  # first, or one of the folder's name would be taken for it
+            self._own()  # first, so that its name is taken
             collection_id = "col-" + uuid.uuid4().hex
             name = self._collection_name(name, collection_id, prefix)
             self._db().create_collection(name, id=collection_id, metadata=_encodable({

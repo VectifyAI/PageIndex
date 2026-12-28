@@ -369,7 +369,7 @@ def test_what_pagedb_has_no_room_for_is_an_error_of_this_package(client, submit)
 def test_the_folders_another_program_made_have_ids(tmp_path):
     import pagedb
     theirs = pagedb.PageDB(tmp_path / "store" / "pagedb" / "documents").create_collection(
-        "documents")
+        "default", id="default")
     theirs.create_folder("Research/2024")
     client = PageIndexClient(storage_path=str(tmp_path / "store"))
     research, year = map(_folder_ids(client).get, ("Research", "Research/2024"))
@@ -905,7 +905,7 @@ def test_the_metadata_of_a_document_another_program_added(tmp_path):
     path = tmp_path / "theirs.pdf"
     path.write_bytes(build_pdf([TEXT]))
     library = pagedb.PageDB(tmp_path / "store" / "pagedb" / "documents")
-    library.create_collection("documents").add_document(
+    library.create_collection("default", id="default").add_document(
         path, metadata={"team": "x", "size": 3}).set_outline(
             [{"title": "Fruit", "level": 1, "page": 1}, {"title": "Pears", "level": 2, "page": 1}])
     client = PageIndexClient(storage_path=str(tmp_path / "store"))

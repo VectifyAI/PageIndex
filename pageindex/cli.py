@@ -80,7 +80,7 @@ def main(argv: "list[str] | None" = None) -> int:
                        help="the folder of a PageDB database that another program keeps")
     mcp.add_argument("--collection", metavar="NAME",
                      help="the collection to serve (default: the documents that were "
-                          "submitted without one)")
+                          "submitted without one; of another program's library, name one)")
     mcp.add_argument("--search", choices=("keyword", "relevance"),
                      help="keyword: Keyword Search, on this machine and free. relevance: "
                           "Relevance Search, with the PageIndex API: each search sends it "
