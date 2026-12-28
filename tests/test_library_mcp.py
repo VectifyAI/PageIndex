@@ -25,7 +25,7 @@ LINES = [(40, 740 - 14 * line, 10, f"Line {line}: the harvest costs of apples.")
 def collection(tmp_path):
     """A library that another program keeps, with a document in each state."""
     pagedb = pytest.importorskip("pagedb")
-    library = pagedb.PageDB(tmp_path / "lib" / "library")
+    library = pagedb.PageDB(tmp_path / "lib" / "library").create_collection("library")
 
     def add(path, **options):
         # A comment makes each a file of its own.
@@ -44,8 +44,8 @@ def collection(tmp_path):
 
 
 @pytest.fixture
-def call(collection):
-    reader = _Reader(pagedb_store.open_library(collection.path))
+def call(collection, tmp_path):
+    reader = _Reader(pagedb_store.open_library(tmp_path / "lib" / "library"))
 
     def _call(name, **arguments):
         text, is_error = call_tool(reader, name, arguments)
@@ -98,12 +98,12 @@ def test_an_outline_may_leave_out_where_a_section_starts(collection, call):
         "One  (p.1)\n\tPart  (p.2)\n\tUnplaced\nTwo  (p.5)")
 
 
-def test_an_outline_page_that_the_document_does_not_have_is_no_page(collection):
+def test_an_outline_page_that_the_document_does_not_have_is_no_page(collection, tmp_path):
     """As when another program's outline gives the numbers printed on the pages."""
     document = collection.add_document(build_pdf([LINES] * 3), path="book.pdf", outline=[
         {"title": "Cover", "page": 0}, {"title": "One", "page": 1},
         {"title": "Index", "page": 12}])
-    tree = LocalAPI("", store=pagedb_store.open_library(collection.path)).get_tree(
+    tree = LocalAPI("", store=pagedb_store.open_library(tmp_path / "lib" / "library")).get_tree(
         document.id)["result"]
     assert [(node["title"], node.get("start_index"), node.get("end_index"))
             for node in tree] == [("Cover", None, None), ("One", 1, 3), ("Index", None, None)]
@@ -243,9 +243,9 @@ def test_an_mcp_client_deletes_documents_only_with_manage(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("library", [None, ""])  # "" as from a variable that is not set
-def test_manage_is_not_for_another_programs_library(library, collection, capsys):
+def test_manage_is_not_for_another_programs_library(library, collection, tmp_path, capsys):
     if library is None:
-        library = str(collection.path)
+        library = str(tmp_path / "lib" / "library")
     assert cli.main(["mcp", "--manage", "--library", library]) == 1
     assert "deleted by the program that keeps it" in capsys.readouterr().err
 
@@ -268,11 +268,11 @@ def test_pageindex_add(tmp_path, monkeypatch, capsys):
     assert sorted(names) == ["report.pdf", "report_1.pdf"]
 
 
-def test_pageindex_mcp_of_another_programs_library(collection):
+def test_pageindex_mcp_of_another_programs_library(collection, tmp_path):
     import anyio
     for path in ("queued.pdf", "failed.pdf"):
         collection.delete_document(collection.get_document_at(path).id)
-    _, _, seen, _ = anyio.run(_talk, "--library", str(collection.path))
+    _, _, seen, _ = anyio.run(_talk, "--library", str(tmp_path / "lib" / "library"))
     assert [block["type"] for block in seen["content"]] == ["text", "text", "image"]
 
 

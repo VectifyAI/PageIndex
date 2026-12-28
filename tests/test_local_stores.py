@@ -469,7 +469,8 @@ def test_the_folders_another_program_made_have_ids(kind, tmp_path):
     if kind == "json":
         pytest.skip("only PageDB libraries are shared")
     import pagedb
-    theirs = pagedb.PageDB(tmp_path / "store" / "pagedb" / "documents")
+    theirs = pagedb.PageDB(tmp_path / "store" / "pagedb" / "documents").create_collection(
+        "documents")
     theirs.create_folder("Research/2024")
     client = PageIndexClient(storage_path=str(tmp_path / "store"))
     research, year = (client.get_folder_id(path) for path in ("Research", "Research/2024"))
@@ -497,7 +498,35 @@ def test_the_collections_another_program_made(kind, tmp_path):
     client.update_document(inside, collection_id=listed["id"], path="2025/")
     theirs, = library.list_collections()
     assert theirs.list_documents()[0].path == "2025/report.pdf"
-    assert theirs.metadata["owner"] == "Li" and theirs.description == "What we read"
+    assert theirs.metadata["owner"] == "Li" and theirs.metadata["description"] == "What we read"
+
+
+def test_a_collection_named_as_the_librarys_folder_is_not_the_library(client, submit):
+    """PageDB has the library's own documents in a collection too, known by that folder."""
+    named = client.create_collection("documents")["collection"]["id"]
+    ours, theirs = submit("a.pdf"), submit("b.pdf", collection_id=named)
+    client.create_folder("2024")
+    listed, = client.list_collections()["collections"]
+    assert (listed["id"], listed["name"], listed["document_count"]) == (named, "documents", 1)
+    assert [row["id"] for row in client.list_documents(folder_id="root")["documents"]] == [ours]
+    assert [row["id"] for row in client.list_documents(collection_id=named)["documents"]] == [
+        theirs]
+    client.delete_collection(named)
+    assert [row["id"] for row in client.list_documents()["documents"]] == [ours]
+    assert client.get_folder_id("2024")
+
+
+def test_a_search_ranks_the_pages_of_all_collections_together(client, submit):
+    papers, notes = (client.create_collection(name)["collection"]["id"]
+                     for name in ("Papers", "Notes"))
+    ids = [submit("a.pdf", ["pears and apples and plums", "The end"]),
+           submit("b.pdf", ["pears pears pears", "The end"], collection_id=papers),
+           submit("c.pdf", ["pears once, then much about something else entirely", "The end"],
+                  collection_id=notes)]
+    first, = client._api.search(["pears"], ids)
+    assert [hit[0] for hit in first] == [ids[1], ids[0], ids[2]]
+    assert client._api.search(["pears"], ids) == [first]  # as it was before all were indexed
+    assert [hit[0] for hit in client._api.search(["pears"], ids[2:])[0]] == ids[2:]
 
 
 def test_a_folder_is_found_by_the_name_it_was_created_with(client, submit):
@@ -981,7 +1010,8 @@ def test_the_metadata_of_a_document_another_program_added(kind, tmp_path):
     import pagedb
     path = tmp_path / "theirs.pdf"
     path.write_bytes(build_pdf([TEXT]))
-    pagedb.PageDB(tmp_path / "store" / "pagedb" / "documents").add_document(
+    library = pagedb.PageDB(tmp_path / "store" / "pagedb" / "documents")
+    library.create_collection("documents").add_document(
         path, metadata={"team": "x", "size": 3}).set_outline(
             [{"title": "Fruit", "level": 1, "page": 1}, {"title": "Pears", "level": 2, "page": 1}])
     client = PageIndexClient(storage_path=str(tmp_path / "store"))

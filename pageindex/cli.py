@@ -78,7 +78,7 @@ def main(argv: "list[str] | None" = None) -> int:
                        help="the storage_path documents were submitted with "
                             "(default: %(default)s)")
     where.add_argument("--library", metavar="DIR",
-                       help="the folder of a PageDB collection that another program keeps")
+                       help="the folder of a PageDB database that another program keeps")
     mcp.add_argument("--search", choices=("keyword", "relevance"),
                      help="keyword: Keyword Search, on this machine and free. relevance: "
                           "Relevance Search, with the PageIndex API: each search sends it "

@@ -44,7 +44,7 @@ python-dotenv = ">=1.0.0"
 pyyaml = ">=6.0"
 Pillow = ">=9.0"
 # Has no wheel for other machines, such as Windows on ARM: JSON files there.
-pagedb = { version = ">=0.1.0a6", markers = "platform_machine in 'x86_64 AMD64 aarch64 arm64'" }
+pagedb = { version = ">=0.1.0a7", markers = "platform_machine in 'x86_64 AMD64 aarch64 arm64'" }
 # as_claude_mcp()'s cloud relay needs in-process servers served over mcp's
 # own transport (0.2.140); 0.2.160 stops closing stdin on them too early;
 # 0.2.166 bundles a CLI that passes 4,096 chars of server instructions, not 2,048.
