@@ -401,13 +401,17 @@ def test_the_metadata_of_a_document_another_program_added(kind, tmp_path):
     path = tmp_path / "theirs.pdf"
     path.write_bytes(build_pdf([TEXT]))
     pagedb.PageDB(tmp_path / "store" / "pagedb").create_collection(
-        "documents").add_document(path, metadata={"team": "x", "size": 3})
+        "documents").add_document(path, metadata={"team": "x", "size": 3}).set_outline(
+            [{"title": "Fruit", "level": 1, "page": 1}, {"title": "Pears", "level": 2, "page": 1}])
     client = PageIndexClient(storage_path=str(tmp_path / "store"))
     theirs = client.get_document_id("theirs.pdf")
+    outline = client.get_tree(theirs)["result"]
+    assert [node["title"] for node in outline[0]["nodes"]] == ["Pears"]
     assert client.update_document(theirs, metadata={"size": None, "year": 2024})[
         "metadata"] == {"team": "x", "year": 2024}
     client.create_metadata_schema("root", YEAR)
     assert client.get_document(theirs)["metadata"] == {"year": 2024}
+    assert client.get_tree(theirs)["result"] == outline
 
 
 def test_the_model_is_told_what_fields_and_folders_hold(client, submit):
