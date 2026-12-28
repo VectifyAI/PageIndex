@@ -227,7 +227,7 @@ Indexed documents are kept in `./.pageindex`. To keep them elsewhere, name a fol
 doc_id = client.submit_document("report.pdf")["doc_id"]
 ```
 
-`submit_document` builds the tree on your machine: the structure comes from the PDF's own layout, without an LLM. If you named an index model, it then writes node summaries and refines the tree.
+`submit_document` builds the tree on your machine: its headings come from the PDF's own layout, all at one level, without an LLM. If you named an index model, it then writes node summaries and refines the tree.
 
 Local mode works with text-based PDFs. For scanned files, use [PageIndex Cloud](#pageindex-cloud).
 
@@ -318,6 +318,25 @@ For an MCP client, set the key in the server's environment, and choose with `pag
 ```bash
 claude mcp add pageindex-local -e PAGEINDEX_API_KEY=YOUR_API_KEY -- pageindex mcp --storage-path "$PWD/.pageindex"
 ```
+
+<a id="local-outline"></a>
+**Choose where outlines are made.** A local library's outlines are made on your machine. `outline="cloud"` has [PageIndex Cloud](https://pageindex.ai/docs/outline/quick-start) make one instead, and still keeps the document on your machine:
+
+```python
+client = PageIndexClient(storage="local", api_key="YOUR_API_KEY")
+client.submit_document("notes.pdf")                                  # on your machine
+client.submit_document("report.pdf", outline="cloud")                # in the cloud
+client.submit_document("contract.pdf", outline="cloud", tier="pro")  # by our most accurate model
+client.submit_document("manual.pdf", outline="cloud", outline_structure="hierarchical")  # with levels
+
+client.build_outline(doc_id, "hierarchical")                         # for a document you have already
+
+client = PageIndexClient(storage="local", api_key="YOUR_API_KEY", outline="cloud")  # every document's
+```
+
+On the command line it is `pageindex add report.pdf --outline cloud`, with the key in `PAGEINDEX_API_KEY`.
+
+The PDF is sent to the PageIndex API, and deleted there once the document is kept on your machine. It costs from $0.50 to $5 per 1,000 pages by `tier=` and `outline_structure=`, $1 by default.
 
 A PageIndex tree looks like a table of contents optimized for LLMs and agents. With an index model, each node has a summary too:
 

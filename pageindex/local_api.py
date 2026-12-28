@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import base64
 import json
-import logging
 import multiprocessing
 import operator
 import os
@@ -22,7 +21,6 @@ from .local_search import passages
 from .local_store import open_store
 from .naming import sanitize_filename, truncate_filename, validate_folder_name
 
-logger = logging.getLogger(__name__)
 
 _SURROGATES = re.compile("[\ud800-\udfff]")
 
@@ -68,8 +66,7 @@ class LocalAPI:
     ``storage_path`` has. ``search_api``, a CloudAPI, is for Relevance Search; without one
     it is Keyword Search."""
 
-    def __init__(self, storage_path: str, model: str | None = None,
-                 summary_model: str | None = None,
+    def __init__(self, storage_path: str, summary_model: str | None = None,
                  index_backend: dict | None = None,
                  summary_max_words: int | None = None,
                  summary_concurrency: int | None = None,
@@ -79,7 +76,6 @@ class LocalAPI:
                  store=None, search_api=None):
         self._store = store or open_store(storage_path)
         self._search_api = search_api
-        self._model = model
         self._summary_model = summary_model
         self._index_backend = index_backend
         self._summary_max_words = summary_max_words
@@ -126,7 +122,9 @@ class LocalAPI:
         outline_structure: str | None = None,
         tier: str | None = None,
         path: str | None = None,
+        cloud_outline: Callable[[str], dict] | None = None,
     ) -> dict[str, Any]:
+        """``cloud_outline`` makes the outline in the cloud, given the PDF's path."""
         if getattr(multiprocessing.current_process(), "_inheriting", False):
             raise PageIndexAPIError(
                 "Failed to submit document: called again while a spawned worker "
@@ -147,24 +145,26 @@ class LocalAPI:
         for name, value in (("outline_structure", outline_structure), ("tier", tier)):
             if value is not None:
                 raise PageIndexAPIError(
-                    f"Failed to submit document: {name} is not supported in local mode."
+                    f"Failed to submit document: {name} is for an outline made in the "
+                    'cloud: pass outline="cloud" too.'
                 )
         if metadata is not None:
             _check_metadata(metadata, "Failed to submit document")
-        if mode not in (None, "standard", "flash"):
+        if mode not in (None, "flash"):
             raise PageIndexAPIError(
-                f"Failed to submit document: unknown local processing mode {mode!r}. "
-                "Supported: 'flash' (default) or 'standard'."
+                f"Failed to submit document: a local document has no mode {mode!r}. "
+                "Leave mode out for Flash, or pass outline=\"cloud\" to have the "
+                "PageIndex API make the outline."
             )
+        if cloud_outline is not None:
+            if mode is not None:
+                raise PageIndexAPIError(
+                    f"Failed to submit document: mode={mode!r} makes the outline on this "
+                    'machine, and outline="cloud" in the cloud. Drop mode, or pass '
+                    'outline="local".')
+            mode = "cloud"
         if mode is None:
             mode = "flash"
-        if mode == "standard" and (self._summary_max_words is not None
-                                   or self._summary_concurrency is not None
-                                   or self._summary_reasoning_effort is not None):
-            raise PageIndexAPIError(
-                "Failed to submit document: summary_max_words, "
-                "summary_concurrency and summary_reasoning_effort are "
-                "flash-only; mode='standard' does not support them.")
         file_path = os.path.abspath(os.path.expanduser(str(file_path)))
         if not os.path.isfile(file_path):
             raise FileNotFoundError(f"No such file: {file_path}")
@@ -196,7 +196,7 @@ class LocalAPI:
         doc_id = "pi-" + uuid.uuid4().hex
         try:
             return self._index(doc_id, file_path, doc_name, page_texts, mode,
-                               folder, metadata, collection_id, path)
+                               folder, metadata, collection_id, path, cloud_outline)
         except BaseException:
             self._store.delete_document(doc_id)
             raise
@@ -204,8 +204,9 @@ class LocalAPI:
     def _index(self, doc_id: str, file_path: str, doc_name: str,
                page_texts: list[str], mode: str, folder: str,
                metadata: dict | None, collection_id: str | None,
-               path: str | None) -> dict[str, Any]:
-        from .utils import LLMRetriesExhausted, remove_fields, run_off_loop
+               path: str | None,
+               cloud_outline: Callable[[str], dict] | None) -> dict[str, Any]:
+        from .utils import remove_fields
         try:
             # Before the model calls: a PDF the store cannot keep costs none.
             stored_texts = self._store.add_pdf(doc_id, file_path)
@@ -218,26 +219,9 @@ class LocalAPI:
                 f"pages in the PDF where PyPDF2 reads {len(page_texts)}.")
 
         usage = _usage()
-        try:
-            if mode == "flash":
-                structure, description = run_off_loop(
-                    self._with_backend, usage, (self._summary_model,),
-                    self._index_flash, file_path
-                )
-            else:
-                structure, description = run_off_loop(
-                    self._with_backend, usage, (self._model, self._summary_model),
-                    self._index_standard, file_path, page_texts
-                )
-        except PageIndexAPIError:
-            raise
-        except LLMRetriesExhausted as e:
-            # with a status its message names the cause; the chain stays on __context__
-            raise PageIndexAPIError(f"Failed to submit document: {e}") from (
-                None if e.status_code else e)
-        except Exception as e:
-            raise PageIndexAPIError(f"Failed to submit document: {e}") from e
-        self._check_page_bounds(structure, len(page_texts))
+        structure, description, job = self._outlined(
+            "Failed to submit document", file_path, stored_texts or page_texts, usage,
+            cloud_outline)
 
         pages = [{"page_index": i + 1, "markdown": text}
                  for i, text in enumerate(stored_texts or page_texts)]
@@ -265,11 +249,64 @@ class LocalAPI:
                 "collectionId": collection_id,
                 "metadata": metadata,
                 "mode": mode,
+                **{key: job[key] for key in ("tier", "outline_structure") if job},
                 **placed,
             }
             self._store.save_document(
                 doc_id, meta, remove_fields(structure, fields=["text"]), pages)
         return {"doc_id": doc_id, "name": meta["name"], "usage": usage}
+
+    def _outlined(self, prefix: str, file_path: str, page_texts: list[str], usage: dict,
+                  cloud_outline: Callable[[str], dict] | None,
+                  ) -> tuple[list, str | None, dict[str, Any]]:
+        """The PDF's tree, its description, and the cloud's job when it made them, or
+        {}."""
+        from .flash.embedded_toc import bookmarks_to_structure
+        from .utils import LLMRetriesExhausted, run_off_loop
+        outline, job = [], {}
+        try:
+            if cloud_outline is not None:
+                job = cloud_outline(file_path)
+                outline = [{"page_texts": page_texts, "structure": bookmarks_to_structure(
+                    [{"level": 1, **heading} for heading in job["result"]["outline"]],
+                    len(page_texts))}]
+            structure, description = run_off_loop(
+                self._with_backend, usage, (self._summary_model,),
+                self._index_flash, file_path, *outline)
+        except PageIndexAPIError:
+            raise
+        except LLMRetriesExhausted as e:
+            # with a status its message names the cause; the chain stays on __context__
+            raise PageIndexAPIError(f"{prefix}: {e}") from (
+                None if e.status_code else e)
+        except Exception as e:
+            raise PageIndexAPIError(f"{prefix}: {e}") from e
+        self._check_page_bounds(structure, len(page_texts), prefix)
+        return structure, description, job
+
+    def build_outline(self, doc_id: str,
+                      cloud_outline: Callable[[str], dict]) -> dict[str, Any]:
+        """Replaces the document's outline with the one ``cloud_outline`` makes, whose
+        job is returned."""
+        from .utils import remove_fields
+        prefix = "Failed to build outline"
+        meta = self._require_doc(doc_id, prefix)
+        if meta["status"] != "completed":
+            raise PageIndexAPIError(
+                f"{prefix}: the document is {meta['status']}.", status_code=409)
+        pages = self._require_pages(doc_id, prefix)
+        structure, description, job = self._outlined(
+            prefix, str(self._store.pdf(doc_id)), [page["markdown"] for page in pages],
+            _usage(), cloud_outline)
+        with self._store.lock():
+            # As it is now: it may have been moved, or deleted, meanwhile.
+            meta = self._require_doc(doc_id, prefix)
+            self._store.save_document(doc_id, {
+                **meta, "description": description or meta.get("description"),
+                "mode": "cloud", "tier": job["tier"],
+                "outline_structure": job["outline_structure"],
+            }, remove_fields(structure, fields=["text"]), pages)
+        return job
 
     def _place(self, collection_id: str, path: str | None, name: str,
                prefix: str = "Failed to submit document", moved: str | None = None) -> str:
@@ -325,7 +362,7 @@ class LocalAPI:
         )
 
     @staticmethod
-    def _check_page_bounds(structure: list, page_count: int) -> None:
+    def _check_page_bounds(structure: list, page_count: int, prefix: str) -> None:
         """The tree (pdfium) and stored pages (PyPDF2) come from different
         parsers; a span outside 1..page_count IndexErrors every later read."""
         stack = list(structure)
@@ -335,7 +372,7 @@ class LocalAPI:
             if (start is not None and end is not None
                     and not (1 <= start and end <= page_count)):
                 raise PageIndexAPIError(
-                    f"Failed to submit document: the extracted structure "
+                    f"{prefix}: the extracted structure "
                     f"references pages {start}-{end} outside the PDF's "
                     f"{page_count} readable pages."
                 )
@@ -357,45 +394,30 @@ class LocalAPI:
             return [_scrub_surrogates(page.extract_text() or "")
                     for page in reader.pages]
 
-    def _index_standard(self, file_path: str, page_texts: list[str]) -> tuple[list, str | None]:
-        from .page_index_classic import page_index_main
-        from .utils import ConfigLoader, count_tokens
-        page_list = [(text, count_tokens(text, model=self._model)) for text in page_texts]
-        opt = ConfigLoader().load({
-            "model": self._model,
-            "summary_model": self._summary_model,
-            "if_add_node_id": "yes",
-            "if_add_node_summary": "yes",
-            "if_add_node_text": "no",
-            "if_add_doc_description": "yes",
-        })
-        result = page_index_main(file_path, opt, logger=logger, page_list=page_list)
-        structure = result.get("structure") or []
-        if not structure:
-            raise PageIndexAPIError(
-                "Failed to submit document: standard indexing produced no structure."
-            )
-        return structure, result.get("doc_description")
-
-    def _index_flash(self, file_path: str) -> tuple[list, str | None]:
+    def _index_flash(self, file_path: str,
+                     outline: dict | None = None) -> tuple[list, str | None]:
+        """Flash's headings at one level, or the ``outline`` given as it is, with
+        its summaries."""
         from .flash import page_index_flash
         from .flash.api import flash_rejection_reason
         from .utils import (create_clean_structure_for_description,
                             generate_doc_description, write_node_id)
         result = page_index_flash(file_path, summary=self._summary_model is not None,
                                   summary_model=self._summary_model,
-                                  optimize=False if self._optimize == "off" else self._optimize,
+                                  optimize=False if outline or self._optimize == "off"
+                                  else self._optimize,
                                   optimize_model=self._summary_model,
                                   summary_concurrency=self._summary_concurrency,
                                   summary_max_words=self._summary_max_words,
                                   summary_reasoning_effort=self._summary_reasoning_effort,
-                                  use_embedded_toc=self._use_embedded_toc)
+                                  use_embedded_toc=self._use_embedded_toc,
+                                  outline=outline, flat=outline is None)
         structure = result.get("structure", [])
-        reason = flash_rejection_reason(result)
+        reason = flash_rejection_reason(result) if outline is None else None
         if reason:
             raise PageIndexAPIError(f"Failed to submit document: {reason}")
         write_node_id(structure)
-        if self._summary_model is None:
+        if self._summary_model is None or not structure:
             return structure, None
         description = generate_doc_description(
             create_clean_structure_for_description(structure, top_level_only=True),
@@ -427,20 +449,26 @@ class LocalAPI:
         return self._completed_envelope(doc_id, result, meta)
 
     def get_outline(self, doc_id: str, format: str = "json") -> dict[str, Any]:
-        """The document's tree as a hierarchical outline, in the cloud's shape."""
+        """The document's tree as an outline, in the cloud's shape: as the cloud made
+        it, or flat unless a heading has one below it."""
         from .utils import outline_headings, outline_text
         meta = self._require_doc(doc_id, "Failed to get outline")
         outline = list(outline_headings(self._require_data(
             self._store.get_tree(doc_id), "Failed to get outline")))
+        structure = meta.get("outline_structure") or (
+            "hierarchical" if any(h["level"] > 1 for h in outline) else "flat")
+        flat = structure == "flat"
+        if flat:
+            outline = [{"title": h["title"], "page": h["page"]} for h in outline]
         return {
             "doc_id": doc_id,
             "status": "completed",
             "index_status": "completed",
-            "outline_structure": "hierarchical",
-            "tier": None,
+            "outline_structure": structure,
+            "tier": meta.get("tier"),
             "result": {
                 "pages": meta.get("pageNum"),
-                "outline": (outline_text(outline, flat=False)
+                "outline": (outline_text(outline, flat)
                             if format == "text" else outline),
             },
         }

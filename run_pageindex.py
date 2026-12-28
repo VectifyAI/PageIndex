@@ -2,6 +2,7 @@ import argparse
 import os
 import json
 from pageindex import *
+from pageindex.client import _uses_index_model
 from pageindex.page_index_md import md_to_tree
 from pageindex.utils import (ConfigLoader, SUMMARY_CONCURRENCY, SUMMARY_MAX_WORDS,
                              SUMMARY_EFFORT_LADDER)
@@ -12,18 +13,19 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='Process PDF or Markdown document and generate structure')
     parser.add_argument('--pdf_path', type=str, help='Path to the PDF file')
     parser.add_argument('--md_path', type=str, help='Path to the Markdown file')
-    parser.add_argument('--mode', choices=['flash', 'standard'], default='flash',
-                      help='Processing mode (default: flash)')
+    # Flash is the only mode: these two are still taken, and change nothing.
+    parser.add_argument('--mode', choices=['flash'], help=argparse.SUPPRESS)
     parser.add_argument('--flash', action='store_true', default=False,
                       help=argparse.SUPPRESS)
     parser.add_argument('--embedded-toc', action=argparse.BooleanOptionalAction, default=None,
-                      help='Use the PDF\'s embedded bookmarks when trustworthy (default: on in flash mode)')
+                      help='Use the PDF\'s embedded bookmarks when trustworthy (default: on)')
     parser.add_argument('--summary', action=argparse.BooleanOptionalAction, default=None,
-                      help='Generate node summaries with an LLM (default: on in flash mode)')
+                      help='Generate node summaries with an LLM (default: only when a model, or a setting of one, is given)')
     parser.add_argument('--optimize', nargs='?', const='full', choices=['full', 'merge', 'off'],
                       default=None,
-                      help='Refine the tree for search cost (default: full in flash mode). '
-                           '`merge` for deterministic merge only; `off` to disable')
+                      help='Refine the tree for search cost: `full`, the default with a model, asks it to '
+                           'split long sections; `merge` only merges, without one; `off`, the default '
+                           'without a model, leaves the tree as it is')
 
     parser.add_argument('--index-model', type=str, default=None,
                       help='Model used to index the document (overrides config.yaml)')
@@ -32,18 +34,11 @@ if __name__ == "__main__":
     parser.add_argument('--summary-model', type=str, default=None,
                       help='Model for node summaries (falls back to config.yaml summary_model, then --index-model, then --model)')
     parser.add_argument('--summary-max-words', type=int, default=None,
-                      help=f'Word cap for each model-written node summary; a leaf node shorter than that keeps its own text (flash mode; default {SUMMARY_MAX_WORDS})')
+                      help=f'Word cap for each model-written node summary; a leaf node shorter than that keeps its own text (PDF only; default {SUMMARY_MAX_WORDS})')
     parser.add_argument('--summary-concurrency', type=int, default=None,
-                      help=f'Cap on simultaneous indexing model calls per lane (flash mode; default {SUMMARY_CONCURRENCY}, expand tops out at {EXPAND_CONCURRENCY})')
+                      help=f'Cap on simultaneous indexing model calls per lane (PDF only; default {SUMMARY_CONCURRENCY}, expand tops out at {EXPAND_CONCURRENCY})')
     parser.add_argument('--summary-reasoning-effort', type=str, default=None,
-                      help=f'Reasoning effort sent with each node-summary call; a level LiteLLM\'s model map says the model doesn\'t take raises before any model call (flash mode; default the least thinking the model takes, trying {", ".join(SUMMARY_EFFORT_LADDER)} in turn, past a level the server refuses)')
-
-    parser.add_argument('--toc-check-pages', type=int, default=None,
-                      help='Number of pages to check for table of contents (PDF only)')
-    parser.add_argument('--max-pages-per-node', type=int, default=None,
-                      help='Maximum number of pages per node (PDF only)')
-    parser.add_argument('--max-tokens-per-node', type=int, default=None,
-                      help='Maximum number of tokens per node (PDF only)')
+                      help=f'Reasoning effort sent with each node-summary call; a level LiteLLM\'s model map says the model doesn\'t take raises before any model call (PDF only; default the least thinking the model takes, trying {", ".join(SUMMARY_EFFORT_LADDER)} in turn, past a level the server refuses)')
 
     parser.add_argument('--if-add-node-id', type=str, default=None,
                       help='Whether to add node id to the node')
@@ -62,8 +57,6 @@ if __name__ == "__main__":
     parser.add_argument('--summary-token-threshold', type=int, default=200,
                       help='Token threshold for generating summaries (markdown only)')
     args = parser.parse_args()
-    if args.flash:
-        args.mode = 'flash'
 
     # Validate that exactly one file type is specified
     if not args.pdf_path and not args.md_path:
@@ -76,20 +69,15 @@ if __name__ == "__main__":
                         ('--summary-max-words', args.summary_max_words),
                         ('--summary-concurrency', args.summary_concurrency),
                         ('--summary-reasoning-effort', args.summary_reasoning_effort)):
-        if value is not None and not (args.pdf_path and args.mode == 'flash'):
-            raise ValueError(f"{flag} requires Flash mode with --pdf_path")
-    if args.optimize is None:
-        args.optimize = 'full' if args.mode == 'flash' else 'off'
-    if args.pdf_path and args.mode == 'flash':
-        for flag, value in (('--toc-check-pages', args.toc_check_pages),
-                            ('--max-pages-per-node', args.max_pages_per_node),
-                            ('--max-tokens-per-node', args.max_tokens_per_node),
-                            ('--if-add-node-id', args.if_add_node_id),
+        if value is not None and not args.pdf_path:
+            raise ValueError(f"{flag} requires --pdf_path")
+    if args.pdf_path:
+        for flag, value in (('--if-add-node-id', args.if_add_node_id),
                             ('--if-add-node-summary', args.if_add_node_summary),
                             ('--if-add-doc-description', args.if_add_doc_description),
                             ('--if-add-node-text', args.if_add_node_text)):
             if value is not None:
-                raise ValueError(f"{flag} is not supported in flash mode; use --mode standard")
+                raise ValueError(f"{flag} requires --md_path")
 
     if args.pdf_path:
         # Validate PDF file
@@ -98,52 +86,45 @@ if __name__ == "__main__":
         if not os.path.isfile(args.pdf_path):
             raise ValueError(f"PDF file not found: {args.pdf_path}")
             
-        if args.mode == 'flash':
-            from pageindex.flash import page_index_flash
-            from pageindex.flash.api import flash_rejection_reason
-            summary_model = ConfigLoader().load({k: v for k, v in {
-                'summary_model': args.summary_model,
-                'index_model': args.index_model,
-                'model': args.model,
-            }.items() if v is not None}).summary_model
-            will_summarize = args.summary if args.summary is not None else True
-            toc_with_page_number = page_index_flash(
-                args.pdf_path,
-                optimize=args.optimize if args.optimize != 'off' else False,
-                optimize_model=summary_model,
-                summary_model=summary_model,
-                use_embedded_toc=args.embedded_toc if args.embedded_toc is not None else True,
-                summary=will_summarize,
-                summary_max_words=args.summary_max_words,
-                summary_concurrency=args.summary_concurrency,
-                summary_reasoning_effort=args.summary_reasoning_effort,
-            )
-            reason = flash_rejection_reason(toc_with_page_number,
-                                            standard_hint="--mode standard")
-            if reason:
-                raise ValueError(reason)
-            if 'optimize' in toc_with_page_number:
-                o = toc_with_page_number['optimize']
-                print(f"Optimize: merges={o['merges']} expands={o['expands']}, "
-                      f"worst-case search cost "
-                      f"{o['before'].get('worst_case_search_complexity')} -> "
-                      f"{o['after'].get('worst_case_search_complexity')} pages")
-        else:
-            # Process PDF file
-            user_opt = {
-                'index_model': args.index_model,
-                'model': args.model,
-                'summary_model': args.summary_model,
-                'toc_check_page_num': args.toc_check_pages,
-                'max_page_num_each_node': args.max_pages_per_node,
-                'max_token_num_each_node': args.max_tokens_per_node,
-                'if_add_node_id': args.if_add_node_id,
-                'if_add_node_summary': args.if_add_node_summary,
-                'if_add_doc_description': args.if_add_doc_description,
-                'if_add_node_text': args.if_add_node_text,
-            }
-            opt = ConfigLoader().load({k: v for k, v in user_opt.items() if v is not None})
-            toc_with_page_number = page_index_main(args.pdf_path, opt)
+        from pageindex.flash import page_index_flash
+        from pageindex.flash.api import flash_rejection_reason
+        loader = ConfigLoader()
+        models = {k: v for k, v in {
+            'summary_model': args.summary_model,
+            'index_model': args.index_model,
+            'model': args.model,
+        }.items() if v is not None}
+        summary_model = loader.load(models).summary_model
+        # As in the client: a model is used only when it, or a setting of one, is given.
+        uses_model = args.summary or _uses_index_model(loader, {k: v for k, v in {
+            'optimize': args.optimize,
+            'summary_max_words': args.summary_max_words,
+            'summary_concurrency': args.summary_concurrency,
+            'summary_reasoning_effort': args.summary_reasoning_effort,
+        }.items() if v is not None}, models)
+        will_summarize = args.summary if args.summary is not None else uses_model
+        optimize = args.optimize or ('full' if uses_model else 'off')
+        toc_with_page_number = page_index_flash(
+            args.pdf_path,
+            optimize=optimize if optimize != 'off' else False,
+            optimize_model=summary_model,
+            summary_model=summary_model,
+            use_embedded_toc=args.embedded_toc if args.embedded_toc is not None else True,
+            summary=will_summarize,
+            summary_max_words=args.summary_max_words,
+            summary_concurrency=args.summary_concurrency,
+            summary_reasoning_effort=args.summary_reasoning_effort,
+            flat=True,
+        )
+        reason = flash_rejection_reason(toc_with_page_number)
+        if reason:
+            raise ValueError(reason)
+        if 'optimize' in toc_with_page_number:
+            o = toc_with_page_number['optimize']
+            print(f"Optimize: merges={o['merges']} expands={o['expands']}, "
+                  f"worst-case search cost "
+                  f"{o['before'].get('worst_case_search_complexity')} -> "
+                  f"{o['after'].get('worst_case_search_complexity')} pages")
 
         print('Parsing done, saving to file...')
 

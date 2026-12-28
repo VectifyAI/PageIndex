@@ -343,10 +343,14 @@ class DocStore:
         kept = self._docs / doc_id / "pictures" / f"{page}.jpeg"
         if box is None and dpi is None and kept.is_file():
             return kept.read_bytes(), "image/jpeg"  # drawn when the document was added
+        return draw(self.pdf(doc_id), page, max_side, box, dpi), "image/jpeg"
+
+    def pdf(self, doc_id: str) -> Path:
+        """Where the document's PDF is."""
         pdf = self._docs / doc_id / "document.pdf"
         if not pdf.is_file():
             raise PageIndexAPIError(
-                "this document has no page pictures, as it was submitted before its "
-                "PDF was kept with it. Only the user can change that, by deleting it and "
+                "the library does not have this document's PDF, as it was submitted "
+                "before PDFs were kept. Only the user can change that, by deleting it and "
                 "then submitting its PDF again.")
-        return draw(pdf, page, max_side, box, dpi), "image/jpeg"
+        return pdf

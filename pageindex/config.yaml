@@ -1,7 +1,8 @@
 # Models — index_model indexes documents (structure and summaries),
 # chat_model answers questions on the chat surfaces; set model to use one
-# for both. Unset keys use the SDK defaults shown below. Legacy keys
-# (model, summary_model, retrieve_model) keep working.
+# for both. With index_model unset, indexing uses no model and writes no
+# summaries; the other keys, unset, use the SDK defaults shown below. Legacy
+# keys (model, summary_model, retrieve_model) keep working.
 # Model names are LiteLLM's: bare names are OpenAI models; for other
 # providers, use "provider/model" (e.g. "anthropic/claude-sonnet-5-5").
 # index_model: "gpt-6-luna"

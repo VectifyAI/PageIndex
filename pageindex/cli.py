@@ -11,7 +11,8 @@ from .errors import PageIndexAPIError
 def _add(arguments) -> int:
     from .client import PageIndexLocalClient
     client = PageIndexLocalClient(storage_path=arguments.storage_path,
-                                  index_model=arguments.index_model)
+                                  index_model=arguments.index_model,
+                                  outline=arguments.outline)
     failed = 0
     for path in arguments.files:
         try:
@@ -55,13 +56,18 @@ def main(argv: "list[str] | None" = None) -> int:
     add = commands.add_parser(
         "add", help="index PDFs on this machine",
         description="Indexes PDFs and prints the name each is kept under. Only "
-                    "--index-model needs an API key: its provider's, in the environment.")
+                    "--index-model and --outline cloud need an API key, in the "
+                    "environment: the model provider's, and PAGEINDEX_API_KEY.")
     add.add_argument("files", nargs="+", metavar="FILE")
     add.add_argument("--storage-path", default=".pageindex", metavar="DIR",
                      help="where to keep the documents (default: %(default)s)")
     add.add_argument("--index-model", metavar="MODEL",
-                     help="also summarize and refine each outline with this model, "
-                          "by its LiteLLM name")
+                     help="only if you want summaries: write them, and refine each "
+                          "outline, with this model, by its LiteLLM name")
+    add.add_argument("--outline", choices=("local", "cloud"), default="local",
+                     help="local: make outlines on this machine. cloud: send each PDF to "
+                          "the PageIndex API, which charges by the page, for its outline, "
+                          "and keep both on this machine only (default: %(default)s)")
     add.set_defaults(run=_add)
     mcp = commands.add_parser(
         "mcp", help="serve local documents to an MCP client over stdio",

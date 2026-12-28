@@ -4,6 +4,7 @@ import copy
 import math
 import random
 import re
+import warnings
 from .utils import *
 from .utils import _is_unrecoverable
 from .naming import sanitize_filename as sanitize_upload_filename
@@ -1253,7 +1254,12 @@ def page_index_main(doc, opt=None, logger=None, page_list=None):
         # it continues truncated replies through chat_history, which a
         # Claude Code run cannot take: refused before any run is spent
         raise ValueError("claude-code/ models index in flash mode only; "
-                         "standard mode needs an API model.")
+                         "page_index() and page_index_main() need an API model.")
+    warnings.warn(
+        "page_index() and page_index_main() are deprecated and will be removed in a "
+        "future release. Use PageIndexClient().submit_document(), or "
+        "page_index_flash() for the tree alone.",
+        FutureWarning, stacklevel=2)
     logger = logger or JsonLogger(doc)
 
     is_valid_pdf = (

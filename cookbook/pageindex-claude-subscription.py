@@ -17,8 +17,7 @@ url = "https://arxiv.org/pdf/2610.14224v1"  # the Harness² paper
 Path("harness2.pdf").write_bytes(requests.get(url).content)
 
 client = PageIndexClient(
-    index="claude-code/haiku",          # model to build the tree index
-    chat="claude-code/opus",            # model to retrieve from the tree and answer
+    chat="claude-code/opus",  # model to retrieve from the tree and answer
 )
 print("Indexing harness2.pdf...")
 doc_id = client.submit_document("harness2.pdf")["doc_id"]

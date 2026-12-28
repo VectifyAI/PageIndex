@@ -8,6 +8,8 @@ import threading
 import time
 import warnings
 from collections import Counter
+from contextlib import contextmanager, suppress
+from functools import partial
 from typing import (TYPE_CHECKING, Any, Callable, Iterator, Literal, Mapping,
                     Optional, Sequence, Union, cast, overload)
 
@@ -291,7 +293,7 @@ def _resolve_storage(storage) -> "tuple[str, Union[str, os.PathLike[str], None]]
 
 def _says_local(pin, storage, mode, index, storage_path) -> bool:
     """Whether the arguments say that documents are local: a key beside them is
-    then only for Relevance Search."""
+    then only for Relevance Search and outlines made in the cloud."""
     if pin is not None:
         return pin == "local"
     if storage is not None:
@@ -313,6 +315,25 @@ def _check_search(search, cloud: bool) -> None:
         raise PageIndexAPIError(
             "Keyword Search is for a local library. Cloud documents are searched with "
             'Relevance Search: drop search="keyword", or pass storage="local".')
+
+
+def _check_outline(outline, cloud: bool) -> None:
+    if outline not in (None, "local", "cloud"):
+        raise PageIndexAPIError(f'outline must be "local" or "cloud", got "{outline}".')
+    if cloud and outline == "local":
+        raise PageIndexAPIError(
+            "Cloud documents have their outlines made in the cloud: drop "
+            'outline="local", or pass storage="local".')
+
+
+def _serves(read: dict, tier: Optional[str], outline_structure: Optional[str]) -> bool:
+    """Whether the outline read is of the tier or a higher one, and of the structure or
+    hierarchical, where they are named."""
+    tiers = ("lite", "standard", "pro")
+    return (not outline_structure
+            or read["outline_structure"] in (outline_structure, "hierarchical")) and (
+        not tier or tier in tiers and read.get("tier") in tiers
+        and tiers.index(read["tier"]) >= tiers.index(tier))
 
 
 _CloudKey = Union[str, Callable[[], str], None]
@@ -370,7 +391,7 @@ def _resolve_index_slot(index) -> "tuple[_CloudKey, dict[str, Any]]":
                 raise PageIndexAPIError(
                     'index declares mode "local" but carries api_key, which '
                     "there means cloud documents. Drop one of them; the key "
-                    "for Relevance Search is api_key= beside index=.")
+                    "for Relevance Search and outline=\"cloud\" is api_key= beside index=.")
             if len(conf) > 1:
                 raise PageIndexAPIError(
                     "index mixes cloud and local keys — cloud documents "
@@ -445,14 +466,13 @@ class PageIndexClient:
     - **index** — where documents live. With ``storage="cloud"``, or an
       ``api_key`` and nothing that says local, they live in your PageIndex cloud
       account, indexed by the managed pipeline, exactly like the 0.2.x
-      SDK. Otherwise they are indexed on your machine by the open-source
-      pipeline (your own LLM provider key, e.g. ``OPENAI_API_KEY``) and
-      stored in the folder ``storage`` names.
-    - **chat** — who answers. With a chat model configured
-      (``chat_model=`` / ``chat=``), the document-QA agent runs in your
-      process against your own model and credentials — in both index
-      modes. On a cloud client with no chat model, the managed cloud
-      chat answers.
+      SDK. Otherwise they are indexed on your machine, without a model or
+      a key, and stored in the folder ``storage`` names.
+    - **chat** — who answers. With a chat model configured (``chat_model=``
+      / ``chat=``), the document-QA agent runs in your process against your
+      own model and credentials (your provider's key, e.g.
+      ``OPENAI_API_KEY``) — in both index modes. On a cloud client with no
+      chat model, the managed cloud chat answers.
 
     ``api_key`` moves your documents, never your model: ``chat_model``
     always means your own model on your own keys. The fourth combination
@@ -478,7 +498,9 @@ class PageIndexClient:
             (https://developer.pageindex.ai/api-keys). Alone it means cloud
             documents. Where the other arguments say local, as
             ``storage="local"`` or ``storage_path`` does, the documents
-            stay on this machine and the key is only for Relevance Search.
+            stay on this machine and the key is for Relevance Search and for
+            outlines made in the cloud: ``outline="cloud"`` and
+            ``build_outline()``.
         base_url (str, optional): The PageIndex API's address, with
             ``api_key`` or the key in the environment. Defaults to
             https://api.pageindex.ai.
@@ -491,7 +513,9 @@ class PageIndexClient:
             ``"./cloud"`` or ``"./local"``. A new folder is kept in PageDB,
             or as JSON files on a machine pagedb has no package for; one that
             has JSON documents goes on as JSON.
-        index (str | dict, optional): The index side, grouped —
+        index (str | dict, optional): Usually left out: a local document's
+            outline is then made without a model, and has no summaries.
+            Name a model only to have node summaries. The index side, grouped —
             ``"cloud"`` / ``"pageindex-cloud"`` (cloud, key from the
             environment), ``"local"``, a local index model name, or a
             dict: ``{"api_key": ...}`` for cloud, ``{"model",
@@ -516,14 +540,13 @@ class PageIndexClient:
             against the other arguments. ``mode="cloud"`` alone
             reads the key from the ``PAGEINDEX_API_KEY`` environment variable. Always
             optional: the arguments themselves already carry the mode.
-        index_model (str, optional): Local mode only — LLM used to index
-            documents: it writes node summaries and a description, and
-            splits large nodes. With none named, flash indexing calls no
-            model. A setting only an index model has (``index_backend``,
+        index_model (str, optional): Local mode only — usually left out:
+            with none named, flash indexing calls no model. The LLM named
+            here writes node summaries and a description, and splits
+            large nodes. A setting only an index model has (``index_backend``,
             ``summary_max_words``, ``summary_concurrency``,
-            ``summary_reasoning_effort``, ``optimize="full"``) and
-            ``mode="standard"`` then use the SDK default (fast and
-            cheap). ``claude-code/<model>`` (e.g.
+            ``summary_reasoning_effort``, ``optimize="full"``) then uses
+            the SDK default (fast and cheap). ``claude-code/<model>`` (e.g.
             ``claude-code/haiku``) indexes on your own Claude subscription
             through Claude Code, flash mode only, with backend settings
             not applying (``pip install 'pageindex[claude]'``; for your
@@ -607,8 +630,7 @@ class PageIndexClient:
             turned off (Claude Opus 5.5 and Fable under those routes) and
             on any ``claude-code/`` model; the default runs them at
             ``"low"``.
-            Expand keeps the model's own default. A
-            ``mode="standard"`` submit refuses any of the summary knobs.
+            Expand keeps the model's own default.
         use_embedded_toc (bool, optional): Local mode only — whether flash
             indexing consumes the PDF's embedded bookmarks when they look
             trustworthy. Defaults to True.
@@ -676,6 +698,20 @@ class PageIndexClient:
             search does: by the page in search_pages, by the document in
             search_documents. ``chat(search=...)`` changes it for one call.
             Cloud documents are always searched with Relevance Search.
+        outline (str, optional): Where the outlines of a local library's
+            documents are made. ``"local"``, the default with or without a
+            key, is on this machine, by Flash, and free: the headings at one
+            level, as the cloud's "lite" tier finds them. ``"cloud"`` sends each PDF to
+            the PageIndex API, which charges for its outline by the page, as
+            ``submit_document()`` says under ``tier``. It needs a key, from
+            ``api_key`` or the ``PAGEINDEX_API_KEY`` environment variable (or
+            ``.env``). The document and its outline are kept in ``storage``
+            only: the cloud's copies are deleted once they are. The headings
+            stay as the cloud gives them, so ``use_embedded_toc`` and
+            ``optimize`` do nothing to them, and the index model, when there
+            is one, writes their summaries.
+            ``submit_document(outline=...)`` changes it for one document.
+            Cloud documents always have theirs made in the cloud.
 
     PageIndexCloudClient / PageIndexLocalClient pin the index side at
     construction instead of inferring it from api_key.
@@ -715,6 +751,7 @@ class PageIndexClient:
         chat_backend: Optional[dict[str, Any]] = None,
         instructions: Optional[str] = None,
         search: Optional[str] = None,
+        outline: Optional[Literal["local", "cloud"]] = None,
     ):
         if api_key == "":
             raise PageIndexAPIError(
@@ -728,12 +765,13 @@ class PageIndexClient:
                 "chat(protocol=\"messages\", model=..., instructions=[...]) on "
                 "a client with chat_model=... set.")
         self.instructions = (instructions or "").strip() or None
-        # Where documents are said to be local, a key is only for searching them.
-        self._search_key = None
+        # Where documents are said to be local, a key is only for searching them
+        # and for outlines made in the cloud.
+        self._local_key = None
         if api_key is not None and _says_local(self._pin, storage, mode, index,
                                                storage_path):
             from .cloud_api import clean_key
-            self._search_key, api_key = clean_key(api_key), None
+            self._local_key, api_key = clean_key(api_key), None
         # Each side picks one spelling — its slot, or the flat arguments.
         # ``model`` sets every role, so it claims both sides.
         index_flat: dict[str, Any] = {
@@ -853,8 +891,10 @@ class PageIndexClient:
                         f"{shown} must be a positive int, got {value!r}.")
 
         _check_search(search, cloud=cloud_key is not None)
+        _check_outline(outline, cloud=cloud_key is not None)
+        self._outline = outline
         if base_url is not None:
-            if not (cloud_key or self._search_key or _env_search_key()):
+            if not (cloud_key or self._local_key or _env_search_key()):
                 raise PageIndexAPIError(
                     "base_url is the PageIndex API's address, and this "
                     "client has no key for it: pass api_key=..., set "
@@ -919,11 +959,9 @@ class PageIndexClient:
                          and value}
             loader = ConfigLoader()
             opt = loader.load(overrides or None)
-            self.model = opt.model
-            self.index_model = opt.index_model
-            self.summary_model = (
-                opt.summary_model
-                if _uses_index_model(loader, index_conf, overrides) else None)
+            uses_model = _uses_index_model(loader, index_conf, overrides)
+            self.model = self.index_model = opt.index_model if uses_model else None
+            self.summary_model = opt.summary_model if uses_model else None
             self._chat_model = opt.chat_model
             self._chat_model_stock = (not (overrides.get("chat_model")
                                            or overrides.get("retrieve_model")
@@ -934,7 +972,6 @@ class PageIndexClient:
             from .local_api import LocalAPI
             self._api = LocalAPI(
                 storage_path=self.storage_path,
-                model=self.model,
                 summary_model=self.summary_model,
                 index_backend=index_conf.get("index_backend"),
                 summary_max_words=index_conf.get("summary_max_words"),
@@ -945,6 +982,8 @@ class PageIndexClient:
                 summary_reasoning_effort=index_conf.get("summary_reasoning_effort"),
                 search_api=self._relevance_search(search),
             )
+            if outline == "cloud":
+                self._outliner()  # without a key, an error here rather than at a submit
             # LiteLLM's multi-second import would otherwise land on the
             # first chat call; failures resurface there with real context.
             _preload_litellm()
@@ -963,16 +1002,45 @@ class PageIndexClient:
         """The API a local library is searched with, or None for Keyword Search."""
         if search == "keyword":
             return None
-        key = self._search_key or _env_search_key()
-        if key is None:
-            if search == "relevance":
-                raise PageIndexAPIError(
-                    'search="relevance" needs a PageIndex API key: pass api_key=..., or '
-                    "set PAGEINDEX_API_KEY. Get one at "
-                    "https://developer.pageindex.ai/api-keys.")
-            return None
+        key = self._library_key('search="relevance"' if search == "relevance" else None)
         from .local_api import search_api
         return search_api(key, self.BASE_URL)
+
+    def _library_key(self, needed_by: Optional[str] = None) -> Optional[str]:
+        """The key a local library asks the PageIndex API with; without one, None,
+        or an error for the argument that needs it."""
+        key = self._local_key or _env_search_key()
+        if key is None and needed_by:
+            raise PageIndexAPIError(
+                f"{needed_by} needs a PageIndex API key: pass api_key=..., or "
+                "set PAGEINDEX_API_KEY. Get one at "
+                "https://developer.pageindex.ai/api-keys.")
+        return key
+
+    def _outliner(self, needed_by: str = 'outline="cloud"'):
+        """What makes a local document's outline in the cloud."""
+        from .page_outline import PageOutlineClient
+        return PageOutlineClient(self._library_key(needed_by), base_url=self.BASE_URL)
+
+    @contextmanager
+    def _cloud_outline(self, tier: Optional[str], outline_structure: Optional[str],
+                       timeout: float, needed_by: str = 'outline="cloud"'):
+        """What makes a PDF's outline in the cloud, given its path, for a local document.
+        On leaving, that is once the outline is kept here, the cloud's copy is deleted.
+        After an error it stays, where the same PDF sent again gets it free."""
+        import requests
+        outliner, jobs = self._outliner(needed_by), []
+
+        def make(pdf: str) -> dict:
+            jobs.append(outliner.outline(
+                pdf, tier=cast(Any, tier), outline_structure=cast(Any, outline_structure),
+                format="json", timeout=timeout))
+            return jobs[-1]
+
+        yield make
+        for job in jobs:
+            with suppress(PageIndexAPIError, requests.RequestException):
+                outliner.delete_outline(job["id"])  # else the cloud does in 7 days
 
     def _searching_with(self, search: str) -> "PageIndexClient":
         """This client with another ``search``, over the same documents."""
@@ -1053,6 +1121,7 @@ class PageIndexClient:
         timeout: float = 1800.0,
         tier: Optional[Literal["lite", "standard", "pro"]] = None,
         path: Optional[str] = None,
+        outline: Optional[Literal["local", "cloud"]] = None,
     ) -> dict[str, Any]:
         """
         Submit a PDF document for processing. Returns {'doc_id': ..., 'name': ...}.
@@ -1065,15 +1134,15 @@ class PageIndexClient:
         ``storage_path``. Defaults to Flash indexing: layout-based extraction,
         with no model. With an index model on the client, the tree is also
         refined for retrieval (a deterministic merge, then an LLM expansion
-        pass) and gets node summaries and a document description. Pass
-        ``mode="standard"`` for a full LLM-built tree (slower).
+        pass) and gets node summaries and a document description.
         ``beta_headers`` is cloud-only.
 
         Args:
             file_path (str): Path to the PDF file.
-            mode (str, optional): Local: "flash" (default) or "standard", a
-                full LLM-built tree. Cloud: None (default), the default
-                cloud pipeline, or "flash".
+            mode (str, optional): Local: "flash", the default and only one,
+                which does not go with ``outline="cloud"``.
+                Cloud: None (default), the default cloud pipeline, or
+                "flash".
             beta_headers (list[str], optional): Cloud-only beta feature headers.
             folder_id (str, optional): The ID of the folder (workspace) to
                 put the document in, as ``path`` does by its path.
@@ -1099,18 +1168,19 @@ class PageIndexClient:
             collection_id (str, optional): The ID of the collection to store
                 the document in, in place of a folder: passing ``folder_id``
                 too raises PageIndexAPIError (HTTP 400).
-            outline_structure (str, optional): Cloud-only, with the default
-                pipeline: the outline the upload builds. "flat" (the default)
+            outline_structure (str, optional): For an outline made in the
+                cloud, with the default pipeline there: "flat" (the default)
                 lists the headings at one level; "hierarchical" nests them,
-                each with its level. With it, or ``tier``, ``wait=True`` also
-                waits for the outline, and raises PageIndexAPIError if it
-                could not be built. A file that is stored already gets the
-                outline named, which replaces the tree of one uploaded with
-                ``mode="flash"``.
+                each with its level. For a cloud document, with it, or
+                ``tier``, ``wait=True`` also waits for the outline, and
+                raises PageIndexAPIError if it could not be built. A file
+                that is stored already gets the outline named, which
+                replaces the tree of one uploaded with ``mode="flash"``.
             timeout (float): Cloud: the seconds ``wait=True`` waits, the
-                outline included. Defaults to 30 minutes.
-            tier (str, optional): Cloud-only, with the default pipeline: what
-                finds the headings. "lite", flat only, reads the PDF's text
+                outline included. Local: those ``outline="cloud"`` waits for
+                the outline. Defaults to 30 minutes.
+            tier (str, optional): For an outline made in the cloud, with the
+                default pipeline there: what finds the headings. "lite", flat only, reads the PDF's text
                 layer with Flash and no model, at $0.50 per 1,000 pages;
                 "standard" (the default), a model reading each page, at $1
                 flat and $2 hierarchical; "pro", our most accurate model, at
@@ -1129,6 +1199,13 @@ class PageIndexClient:
                 name written in ``path`` is not: a path another document has,
                 or one that is a folder where a document is or a document
                 where a folder is, raises PageIndexAPIError (HTTP 409).
+            outline (str, optional): Local: where this document's outline is
+                made, "local" or "cloud", in place of the client's
+                ``outline``. When it was made in the cloud and the document
+                could then not be kept, submitting the same PDF again within
+                7 days is not charged again. One not made within ``timeout``
+                is still being made in the cloud: submitted again before it is
+                done, the PDF is charged twice.
 
         Local mode stores each file it is sent, the same file again too. On
         the cloud a file that is there already is not stored or charged again:
@@ -1146,11 +1223,17 @@ class PageIndexClient:
                 indexing model's tokens summed over every call, in the Chat
                 Completions usage shape LiteLLM returns.
         """
+        cloud = bool(getattr(self, "api_key", None))
+        _check_outline(outline, cloud)
         placed: dict[str, Any] = {} if path is None else {"path": path}
-        return self._upload(
-            os.fspath(file_path), wait, timeout, mode=mode, beta_headers=beta_headers,
-            folder_id=folder_id, metadata=metadata, collection_id=collection_id,
-            outline_structure=outline_structure, tier=tier, **placed)
+        upload = partial(
+            self._upload, os.fspath(file_path), wait, timeout, mode=mode,
+            beta_headers=beta_headers, folder_id=folder_id, metadata=metadata,
+            collection_id=collection_id, **placed)
+        if cloud or (outline or self._outline) != "cloud":
+            return upload(outline_structure=outline_structure, tier=tier)
+        with self._cloud_outline(tier, outline_structure, timeout) as make:
+            return upload(cloud_outline=make)
 
     def _folder_at(self, path: str, folder_id: Optional[str]) -> Optional[str]:
         """The ID of the library's folder at path, None for the library itself."""
@@ -1445,8 +1528,8 @@ class PageIndexClient:
         format: Literal["json", "text"] = "text",
     ) -> dict[str, Any]:
         """
-        Build a cloud document's outline; ``get_outline()`` and ``get_tree()``
-        then return it. Without ``outline_structure`` and ``tier``, a
+        Build a document's outline in the cloud; ``get_outline()`` and
+        ``get_tree()`` then return it. Without ``outline_structure`` and ``tier``, a
         document that has none, as one uploaded for Page Search, Page
         Extract, Page Classify or Page Split, gets a flat standard one, and
         any other is left as it is. With either, the document's outline is
@@ -1459,7 +1542,14 @@ class PageIndexClient:
         when not, as pro flat over standard hierarchical ($3). A document
         uploaded with ``mode="flash"`` has no outline: the one named
         replaces its tree.
-        Cloud-only: local mode raises PageIndexAPIError.
+
+        A local document's PDF is sent to the PageIndex API, as
+        ``submit_document(outline="cloud")`` sends it, and the outline made
+        there replaces the document's own. It needs a key. The document keeps
+        its ID, and stays on this machine. An outline the cloud made for it
+        before is free here too, on the same terms; any other is charged in
+        full, and one made on this machine is always replaced. The summaries
+        go with the outline they were in: an index model writes new ones.
 
         Args:
             doc_id (str): Document ID. One still processing, and one whose
@@ -1471,7 +1561,8 @@ class PageIndexClient:
                 ``timeout`` seconds; raises PageIndexAPIError if it could not
                 be built or is not done in time (it goes on in the cloud).
                 False returns at once: ``wait_outline()`` waits later, given
-                the same ``outline_structure`` and ``tier``.
+                the same ``outline_structure`` and ``tier``. Local: built in
+                this call, so this changes nothing.
             timeout (float): Seconds to wait. Defaults to 30 minutes.
             tier (str, optional): What finds the headings. "lite", flat only,
                 reads the PDF's text layer with Flash and no model, at $0.50
@@ -1487,10 +1578,18 @@ class PageIndexClient:
             "queued", "processing" or "completed". Both carry 'usage', what
             the build costs, for a caller who pays in credits.
         """
-        api = self._require_cloud(
-            "build_outline is cloud-only — a local document is indexed when "
-            "it is submitted.")
         _known_format(format)
+        if not getattr(self, "api_key", None):
+            read = self.get_outline(doc_id, format)
+            if read["tier"] and _serves(
+                    read, tier or ("standard" if outline_structure else None),
+                    outline_structure):
+                return read
+            with self._cloud_outline(
+                    tier, outline_structure, timeout, "build_outline()") as make:
+                job = self._api.build_outline(doc_id, make)
+            return {**self.get_outline(doc_id, format), "usage": job["usage"]}
+        api = cast(Any, self._api)
         built = api.build_outline(doc_id, outline_structure, tier)
         if not wait:
             return built
@@ -1516,7 +1615,7 @@ class PageIndexClient:
     ) -> dict[str, Any]:
         """
         Get a document's outline: its headings, in reading order. A local
-        document's is its tree's headings, each at its depth.
+        document's is its tree's headings.
 
         Args:
             doc_id (str): Document ID.
@@ -1530,8 +1629,8 @@ class PageIndexClient:
                 of the document's own: "flat" lists the headings at one
                 level, a hierarchical outline serving as the flat one;
                 "hierarchical" nests them, each with its level, and raises
-                PageIndexAPIError for a cloud document whose outline is
-                flat: ``build_outline(doc_id, "hierarchical")`` builds it.
+                PageIndexAPIError for a document whose outline is flat:
+                ``build_outline(doc_id, "hierarchical")`` builds it.
 
         Returns:
             dict: {'doc_id', 'status', 'index_status', 'outline_structure',
@@ -1539,10 +1638,12 @@ class PageIndexClient:
             page count and the headings, one string, or with format="json"
             a list, each {'title', 'level', 'page'}, without 'level' when
             'outline_structure' is "flat". 'outline_structure' is "flat",
-            "hierarchical", or None for a cloud tree that is no outline;
-            a local document's is "hierarchical". 'tier' is "lite",
+            "hierarchical", or None for a cloud tree that is no outline.
+            A local document's is "flat" unless the cloud made it
+            hierarchical, the index model split a long section, or an
+            earlier release made it. 'tier' is "lite",
             "standard" or "pro", or None for a tree that is no outline and
-            for a local document.
+            for one made on this machine.
             While an outline is being built, 'index_status' is "queued" or
             "processing". A document that has no outline raises
             PageIndexAPIError: ``build_outline()`` builds it.
@@ -1643,18 +1744,12 @@ class PageIndexClient:
                 f"The outline could not be built (doc_id: {doc_id}, "
                 f"index_status: {index_status}).")
         read = read or api.get_outline(doc_id, format)
-        if outline_structure or tier:
-            tiers = ("lite", "standard", "pro")
-            built_tier = read.get("tier")
-            if (outline_structure and read["outline_structure"]
-                    not in (outline_structure, "hierarchical")) or (
-                    tier and (built_tier not in tiers
-                              or tiers.index(built_tier) < tiers.index(tier))):
-                named = " ".join(filter(None, (tier, outline_structure)))
-                raise PageIndexAPIError(
-                    f"The {named} outline could not be built "
-                    f"(doc_id: {doc_id}); the document keeps the outline it "
-                    "had.")
+        if not _serves(read, tier, outline_structure):
+            named = " ".join(filter(None, (tier, outline_structure)))
+            raise PageIndexAPIError(
+                f"The {named} outline could not be built "
+                f"(doc_id: {doc_id}); the document keeps the outline it "
+                "had.")
         return read
 
     def is_retrieval_ready(self, doc_id: str) -> bool:
@@ -4062,8 +4157,8 @@ class PageIndexCloudClient(PageIndexClient):
 
 
 class PageIndexLocalClient(PageIndexClient):
-    """Local mode — documents stay on this machine. ``api_key`` is only for
-    Relevance Search."""
+    """Local mode — documents stay on this machine. ``api_key`` is for Relevance
+    Search and for outlines made in the cloud."""
 
     _pin = "local"
 
@@ -4089,6 +4184,7 @@ class PageIndexLocalClient(PageIndexClient):
         chat_backend: Optional[dict[str, Any]] = None,
         instructions: Optional[str] = None,
         search: Optional[str] = None,
+        outline: Optional[Literal["local", "cloud"]] = None,
     ):
         super().__init__(api_key, storage=storage, index=index, chat=chat,
                          index_model=index_model, chat_model=chat_model,
@@ -4099,7 +4195,7 @@ class PageIndexLocalClient(PageIndexClient):
                          use_embedded_toc=use_embedded_toc, optimize=optimize,
                          retrieve_model=retrieve_model, storage_path=storage_path,
                          index_backend=index_backend, chat_backend=chat_backend,
-                         instructions=instructions, search=search)
+                         instructions=instructions, search=search, outline=outline)
 
 
 def _cloud_client(api_key: Optional[str], client: Optional[PageIndexClient],
