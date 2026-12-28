@@ -907,6 +907,7 @@ def test_claude_agent_config_is_sugar_over_the_explicit_form(
     assert created["bridge"].url == "https://api.pageindex.ai/mcp?tools=read"
     # Pre-approval only: the relayed endpoint is the gate.
     assert config["allowed_tools"] == ["mcp__pageindex"]
+    assert config["max_buffer_size"] == 16 * 2**20  # five page pictures pass the default 1 MiB
     renamed = cloud.claude_agent_config(server_name="docs",
                                         include_management=True)
     assert set(renamed["mcp_servers"]) == {"docs"}
@@ -3632,17 +3633,27 @@ def test_seen_pages_keep_only_boxes_on_pictured_pages():
                                         "page": 8}))
     seen.record("view_pages", _pictured({"doc_name": "e.pdf",
                                          "returned_pages": "3"}, image=False))
+    # The new names: as text, read_pages pictures only the pages it names.
+    seen.record("read_pages", _pictured({"doc_name": "g.pdf",
+                                         "returned_pages": "1-2"}))
+    seen.record("read_pages", _pictured({"doc_name": "h.pdf",
+                                         "returned_pages": "1-6",
+                                         "picture_pages": "4"}))
+    seen.record("zoom_in", _pictured({"doc_name": "i.pdf", "page": 7,
+                                      "box": [0, 0, 1, 0.3],
+                                      "returned_pages": "7"}))
 
     def cite(doc, page):
         return f'<cite doc="{doc}" page="{page}" box="0.1,0.2,0.3,0.4"/>'
 
     kept = [cite("Reports/a.pdf", 2), cite("a.pdf", 1), cite("b.pdf", 5),
             cite("d.pdf", 4), cite("Q&amp;A&apos;s.pdf", 7),
-            cite("Release&notes.pdf", 8), '<cite doc="x.pdf" page="1"/>']
+            cite("Release&notes.pdf", 8), cite("g.pdf", 2), cite("h.pdf", 4),
+            cite("i.pdf", 7), '<cite doc="x.pdf" page="1"/>']
     for tag in kept:
         assert seen.strip(tag) == tag
     for doc, page in (("a.pdf", 3), ("Other/a.pdf", 1), ("c.pdf", 9),
-                      ("e.pdf", 3), ("b.pdf", 6)):
+                      ("e.pdf", 3), ("b.pdf", 6), ("h.pdf", 5)):
         assert seen.strip(cite(doc, page)) == f'<cite doc="{doc}" page="{page}"/>'
     text = ("x < y " + cite("a.pdf", 1) + " then " + cite("a.pdf", 3)
             + "<cite doc='f.pdf' page='2' box = '0,0,1,1'>z</cite> <ci")

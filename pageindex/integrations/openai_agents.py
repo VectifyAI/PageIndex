@@ -37,8 +37,10 @@ def _tool_failure(ctx, error):
 
 def build_mcp_server(client, include_management: bool = False, doc_ids=None,
                      collection=None, seen=None, pictures: bool = True):
-    """The tool set as an in-process MCP server for the Agents SDK. Without
-    ``pictures``, for a model that takes none, a line stands for each."""
+    """The tool set as an in-process MCP server for the Agents SDK. ``pictures`` is
+    false for a model not known to take them. A line then stands for each picture of a
+    local document. On the cloud read_pages() gives text unless asked for pictures, and
+    those are passed on: many models that take pictures are not known to."""
     from agents.mcp import MCPServer
     from mcp import types as mcp_types
     from ..agent_tools import _tool_specs
@@ -68,9 +70,12 @@ def build_mcp_server(client, include_management: bool = False, doc_ids=None,
             return self.tools
 
         async def call_tool(self, tool_name: str, arguments, meta=None):
-            blocks, is_error = await asyncio.to_thread(
-                self._invoke[tool_name], arguments or {})
-            if not pictures:
+            arguments = arguments or {}
+            cloud = bool(getattr(client, "api_key", None))
+            if cloud and not pictures and tool_name == "read_pages":
+                arguments = {"mode": "text", **arguments}
+            blocks, is_error = await asyncio.to_thread(self._invoke[tool_name], arguments)
+            if not cloud and not pictures:
                 blocks = [_NO_PICTURE if block.get("type") == "image" else block
                           for block in blocks]
             return mcp_types.CallToolResult.model_validate(
