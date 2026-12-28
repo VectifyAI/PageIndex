@@ -96,11 +96,12 @@ def test_tool_surface_and_docstrings(client):
 
 def test_local_schema_structure_matches_contract():
     """The local surface is the contract minus the documented cloud-only
-    params; the surviving params' names, types, defaults and bounds stay
+    params, and with a metadata filter and order of its own; the surviving params' names, types, defaults and bounds stay
     byte-identical. Only descriptions change, and required: a search needs its
     questions, without the cloud's deprecated query in their place."""
     import copy
-    from pageindex.agent_tools import _LOCAL_HIDDEN_PARAMS, _local_schema
+    from pageindex.agent_tools import (_LOCAL_HIDDEN_PARAMS, _LOCAL_PARAMS,
+                                       _contract, _local_schema)
 
     def stripped(schema, drop=()):
         schema = copy.deepcopy(schema)
@@ -111,13 +112,15 @@ def test_local_schema_structure_matches_contract():
             spec.pop("description", None)
         return schema
 
-    for name, contract in TOOL_CONTRACT.items():
+    for name in tool_names(include_management=True):
+        contract = _contract(name)
         hidden = _LOCAL_HIDDEN_PARAMS.get(name, ())
         local = _local_schema(name)
         assert not (set(hidden) & set(contract["schema"].get("required", []))), name
         assert set(contract["schema"].get("required", [])) <= set(
             local.get("required", [])) <= set(local["properties"]), name
-        assert stripped(local) == stripped(contract["schema"], drop=hidden), name
+        assert stripped(local, drop=_LOCAL_PARAMS.get(name, ())) == stripped(
+            contract["schema"], drop=hidden), name
 
 
 def test_local_guidance_references_only_local_tools(client):
@@ -141,13 +144,13 @@ def test_local_guidance_leaves_cloud_only_capabilities_out(client):
             assert phrase not in tool.__doc__, (tool.__name__, phrase)
 
 
-# ── browse_documents ──
+# ── list_documents ──
 
-def test_browse_documents_shape(client, store_path):
+def test_list_documents_shape(client, store_path):
     seed_doc(store_path, "pi-a", "older.pdf", created_at="2026-08-01T10:00:00.123000")
     seed_doc(store_path, "pi-b", "newer.pdf", created_at="2026-08-02T10:00:00.456000",
              metadata={"team": "research", "year": 2026, "nested": {"x": 1}})
-    payload, is_error = run(client, "browse_documents")
+    payload, is_error = run(client, "list_documents")
     assert not is_error
     assert payload["success"] is True
     assert payload["folders"] == []
@@ -156,32 +159,32 @@ def test_browse_documents_shape(client, store_path):
     names = [doc["name"] for doc in payload["documents"]]
     assert names == ["newer.pdf", "older.pdf"]
     newer = payload["documents"][0]
-    assert newer["status"] == "completed"
+    assert "status" not in newer  # it is ready
     assert newer["created_at"] == "2026-08-02T10:00:00.456Z"
     assert newer["metadata"] == {"team": "research", "year": 2026}
     assert "folder_id" not in newer
     assert "next_steps" in payload
 
-    flat, _ = run(client, "browse_documents", recursive=True)
+    flat, _ = run(client, "list_documents", recursive=True)
     assert "folders" not in flat
 
 
-def test_browse_documents_pagination(client, store_path):
+def test_list_documents_pagination(client, store_path):
     for index in range(3):
         seed_doc(store_path, f"pi-{index}", f"doc{index}.pdf",
                  created_at=f"2026-08-0{index + 1}T10:00:00.000000")
-    first, _ = run(client, "browse_documents", limit=2)
+    first, _ = run(client, "list_documents", limit=2)
     assert [d["name"] for d in first["documents"]] == ["doc2.pdf", "doc1.pdf"]
     assert first["has_more"] is True and first["next_offset"] == 2
     assert "page through the rest" in json.dumps(first["next_steps"])
-    second, _ = run(client, "browse_documents", limit=2, offset=2)
+    second, _ = run(client, "list_documents", limit=2, offset=2)
     assert [d["name"] for d in second["documents"]] == ["doc0.pdf"]
     assert second["has_more"] is False
     # No paging advice when there is nothing left to page through.
     assert "page through the rest" not in json.dumps(second["next_steps"])
 
 
-def test_browse_documents_scopes_that_are_not_here_are_refused(client, store_path):
+def test_list_documents_scopes_that_are_not_here_are_refused(client, store_path):
     """An unknown collection or folder is refused, not ignored: ignoring it would
     list the whole library as if it were it."""
     seed_doc(store_path, "pi-a", "attention.pdf")
@@ -189,11 +192,11 @@ def test_browse_documents_scopes_that_are_not_here_are_refused(client, store_pat
                         ({"folder_id": "folder-123"}, "NOT_FOUND"),
                         ({"collection": "papers"}, "NOT_FOUND"),
                         ({"collection": "papers", "path": "Research"}, "INVALID_INPUT")):
-        payload, is_error = run(client, "browse_documents", **scope)
+        payload, is_error = run(client, "list_documents", **scope)
         assert is_error and payload["errorCode"] == code, scope
-    bad_sort, is_error = run(client, "browse_documents", sort="relevance")
+    bad_sort, is_error = run(client, "list_documents", sort="relevance")
     assert is_error and bad_sort["errorCode"] == "INVALID_INPUT"
-    listed, is_error = run(client, "browse_documents", path="")
+    listed, is_error = run(client, "list_documents", path="")
     assert not is_error and listed["documents"][0]["page_count"] == 2
 
 
@@ -208,8 +211,8 @@ def test_expand_pages_enforces_contract_pattern():
         assert excinfo.value.code == "invalid"
 
 
-def test_browse_documents_empty(client):
-    payload, is_error = run(client, "browse_documents")
+def test_list_documents_empty(client):
+    payload, is_error = run(client, "list_documents")
     assert not is_error
     assert payload["documents"] == []
     assert "library is empty" in json.dumps(payload)
@@ -250,13 +253,13 @@ def test_get_document_duplicate_names_resolve_newest(client, store_path):
     assert payload["description"] == "new copy"
 
 
-# ── get_document_structure ──
+# ── get_outline ──
 
-def test_structure_is_the_cloud_outline_text(client, store_path):
+def test_outline_is_the_cloud_outline_text(client, store_path):
     seed_doc(store_path, "pi-a", "report.pdf")
-    payload, is_error = run(client, "get_document_structure", path="report.pdf")
+    payload, is_error = run(client, "get_outline", path="report.pdf")
     assert not is_error
-    assert payload["path"] == "report.pdf"
+    assert (payload["path"], payload["page_count"]) == ("report.pdf", 2)
     assert "pagination" not in payload and "total_parts" not in payload
     assert payload["structure"] == (
         "Doc  (p.1) — root summary\n"
@@ -265,12 +268,12 @@ def test_structure_is_the_cloud_outline_text(client, store_path):
     assert payload["next_steps"]["options"] == []
 
 
-def test_structure_without_outline_says_read_the_pages(client, store_path):
+def test_a_document_without_an_outline_says_read_the_pages(client, store_path):
     seed_doc(store_path, "pi-a", "report.pdf", tree=[])
-    payload, is_error = run(client, "get_document_structure", path="report.pdf")
+    payload, is_error = run(client, "get_outline", path="report.pdf")
     assert not is_error
     assert (payload["structure"], payload["outline_status"]) == ("", "none")
-    assert "get_page_content()" in payload["next_steps"]["options"][0]
+    assert "read_pages()" in payload["next_steps"]["options"][0]
     document, _ = run(client, "get_document", path="report.pdf")
     assert document["outline_status"] == "none"
 
@@ -296,51 +299,47 @@ def test_outline_parts():
         "Part  (p.1)\n\tChapter  (p.3)",
         "\t\tSection  (p.4)\nAppendix"]
     assert _outline_parts([{"title": "", "nodes": []}], 1000) == []
-    # Of the sections the optimizer folded into one, those its title leaves out.
-    folded = [{"title": "Item 1. Business; Competition", "start_index": 1, "summary": "What it does.",
-               "key_items": ["Item 1. Business", "Competition", "Seasonality", "Our\n people"]}]
-    assert _outline_parts(folded, 1000) == [
-        "Item 1. Business; Competition [Seasonality; Our people]  (p.1) — What it does."]
-    # Sections of one page were first joined under a title made of theirs.
-    joined = [{"title": "Examinations", "start_index": 1, "summary": "Who is examined.",
-               "key_items": ["Planning; Testing", "Agents; Dealers", "Agents", "Dealers"]}]
-    assert _outline_parts(joined, 1000) == [
-        "Examinations [Planning; Testing; Agents; Dealers]  (p.1) — Who is examined."]
+    # Of the sections the optimizer folded into one, those its title leaves out;
+    # sections of one page were first joined under a title made of theirs.
+    for title, folded, shown in (
+            ("Item 1. Business; Competition",
+             ["Item 1. Business", "Competition", "Seasonality", "Our\n people"],
+             "Item 1. Business; Competition [Seasonality; Our people]"),
+            ("Examinations",
+             ["Planning; Testing", "Agents; Dealers", "Agents", "Dealers"],
+             "Examinations [Planning; Testing; Agents; Dealers]")):
+        assert _outline_parts([{"title": title, "start_index": 1, "summary": "About it.",
+                                "key_items": folded}], 1000) == [
+            f"{shown}  (p.1) — About it."]
 
 
-def test_structure_multipart_pagination(client, store_path):
-    big_tree = [{
-        "title": f"Chapter {index}", "node_id": f"{index:04d}",
-        "start_index": index + 1, "end_index": index + 1,
-        "summary": "s" * 4000, "text": "T",
-    } for index in range(60)]
-    seed_doc(store_path, "pi-big", "big.pdf", tree=big_tree,
-             pages=[{"page_index": 1, "markdown": "x"}])
-    first, _ = run(client, "get_document_structure", path="big.pdf")
+def test_a_long_outline_comes_in_parts(client, store_path):
+    seed_doc(store_path, "pi-big", "big.pdf", tree=[{
+        "title": f"Chapter {number}", "start_index": number, "end_index": number,
+        "summary": "s" * 4000} for number in range(1, 61)])
+    first, _ = run(client, "get_outline", path="big.pdf")
     assert first["total_parts"] > 1
     assert first["pagination"] == {
-        "part": 1, "total_parts": first["total_parts"], "has_more": True,
-    }
+        "part": 1, "total_parts": first["total_parts"], "has_more": True}
     lines = []
     for part in range(1, first["total_parts"] + 1):
-        payload, _ = run(client, "get_document_structure", path="big.pdf",
-                         part=part)
+        text, _ = call_tool(client, "get_outline", {"path": "big.pdf", "part": part})
+        assert len(text) <= 100_000
+        payload = json.loads(text)
         lines.extend(payload["structure"].split("\n"))
         assert payload["pagination"]["has_more"] == (part < first["total_parts"])
         assert bool(payload["next_steps"]["options"]) == payload["pagination"]["has_more"]
-    assert lines == [f"Chapter {index}  (p.{index + 1}) — {'s' * 4000}"
-                     for index in range(60)]
-
-    clamped, _ = run(client, "get_document_structure", path="big.pdf",
-                     part=999)
-    assert clamped["pagination"]["part"] == first["total_parts"]
+    assert lines == [f"Chapter {number}  (p.{number}) — {'s' * 4000}"
+                     for number in range(1, 61)]
+    last, _ = run(client, "get_outline", path="big.pdf", part=999)
+    assert last["pagination"]["part"] == first["total_parts"]
 
 
-# ── get_page_content ──
+# ── read_pages ──
 
 def test_page_content(client, store_path):
     seed_doc(store_path, "pi-a", "report.pdf")
-    payload, is_error = run(client, "get_page_content", path="report.pdf",
+    payload, is_error = run(client, "read_pages", mode="text", path="report.pdf",
                             pages="1-2")
     assert not is_error
     assert payload["total_pages"] == 2
@@ -354,13 +353,13 @@ def test_page_content(client, store_path):
 
 def test_page_content_out_of_range(client, store_path):
     seed_doc(store_path, "pi-a", "report.pdf")
-    mixed, is_error = run(client, "get_page_content", path="report.pdf",
+    mixed, is_error = run(client, "read_pages", mode="text", path="report.pdf",
                           pages="1,99")
     assert not is_error
     assert mixed["returned_pages"] == "1"
     assert "out of range" in mixed["next_steps"]["summary"]
 
-    all_out, is_error = run(client, "get_page_content", path="report.pdf",
+    all_out, is_error = run(client, "read_pages", mode="text", path="report.pdf",
                             pages="99")
     assert is_error and all_out["errorCode"] == "INVALID_INPUT"
     assert all_out["max_pages"] == 2
@@ -369,17 +368,17 @@ def test_page_content_out_of_range(client, store_path):
 def test_out_of_range_pages_reported_as_ranges(client, store_path):
     """Spans compress — enumerating them one by one buries the response."""
     seed_doc(store_path, "pi-a", "report.pdf")
-    partial, is_error = run(client, "get_page_content", path="report.pdf",
+    partial, is_error = run(client, "read_pages", mode="text", path="report.pdf",
                             pages="1,5-9")
     assert not is_error
     assert "Pages 5-9 were out of range" in partial["next_steps"]["summary"]
 
-    spread, is_error = run(client, "get_page_content", path="report.pdf",
+    spread, is_error = run(client, "read_pages", mode="text", path="report.pdf",
                            pages="1,5,9")
     assert not is_error
     assert "Pages 5,9 were out of range" in spread["next_steps"]["summary"]
 
-    all_out, is_error = run(client, "get_page_content", path="report.pdf",
+    all_out, is_error = run(client, "read_pages", mode="text", path="report.pdf",
                             pages="5-9")
     assert is_error
     assert all_out["error"].endswith("you requested pages: 5-9")
@@ -389,14 +388,14 @@ def test_out_of_range_pages_reported_as_ranges(client, store_path):
 @pytest.mark.parametrize("bad_spec", ["abc", "5-3", "1,,2", "-3", ""])
 def test_page_content_invalid_spec(client, store_path, bad_spec):
     seed_doc(store_path, "pi-a", "report.pdf")
-    payload, is_error = run(client, "get_page_content", path="report.pdf",
+    payload, is_error = run(client, "read_pages", mode="text", path="report.pdf",
                             pages=bad_spec)
     assert is_error and payload["errorCode"] == "INVALID_INPUT"
 
 
 def test_page_content_zero_page_rejected(client, store_path):
     seed_doc(store_path, "pi-a", "report.pdf")
-    payload, is_error = run(client, "get_page_content", path="report.pdf",
+    payload, is_error = run(client, "read_pages", mode="text", path="report.pdf",
                             pages="0")
     assert is_error
     assert "positive integers" in payload["error"]
@@ -410,7 +409,7 @@ def test_page_content_preserves_blank_pages(client, store_path):
     seed_doc(store_path, "pi-a", "blanks.pdf", pages=pages)
     with warnings.catch_warnings():
         warnings.simplefilter("error", DeprecationWarning)
-        payload, is_error = run(client, "get_page_content",
+        payload, is_error = run(client, "read_pages", mode="text",
                                 path="blanks.pdf", pages="1-2")
     assert not is_error
     assert payload["content"][0] == {"page": 1, "text": ""}
@@ -420,7 +419,7 @@ def test_page_content_preserves_blank_pages(client, store_path):
 def test_created_at_accepts_z_suffixed_input(client, store_path):
     seed_doc(store_path, "pi-a", "cloudlike.pdf",
              created_at="2026-08-01T10:00:00.123Z")
-    payload, _ = run(client, "browse_documents")
+    payload, _ = run(client, "list_documents")
     assert payload["documents"][0]["created_at"] == "2026-08-01T10:00:00.123Z"
 
 
@@ -432,7 +431,7 @@ def test_page_content_char_budget(client, store_path):
         {"page_index": 2, "markdown": '"' * 20_000},
     ]
     seed_doc(store_path, "pi-a", "huge.pdf", pages=pages)
-    payload, is_error = run(client, "get_page_content", path="huge.pdf",
+    payload, is_error = run(client, "read_pages", mode="text", path="huge.pdf",
                             pages="1-2")
     assert not is_error
     assert payload["returned_pages"] == "1"
@@ -453,7 +452,7 @@ def test_page_content_reports_truncation_and_out_of_range_together(
         {"page_index": 2, "markdown": "short"},
     ]
     seed_doc(store_path, "pi-a", "huge.pdf", pages=pages)
-    payload, is_error = run(client, "get_page_content", path="huge.pdf",
+    payload, is_error = run(client, "read_pages", mode="text", path="huge.pdf",
                             pages="1-2,99")
     assert not is_error
     assert payload["returned_pages"] == "1"
@@ -522,14 +521,14 @@ def test_call_tool_doc_scope_limits_every_lookup(client, store_path):
     seed_doc(store_path, "pi-b", "payroll.pdf",
              created_at="2026-08-02T10:00:00.123000")
 
-    text, is_error = call_tool(client, "browse_documents", {},
+    text, is_error = call_tool(client, "list_documents", {},
                                doc_ids=["pi-a"])
     browse = json.loads(text)
     assert not is_error
     assert [doc["name"] for doc in browse["documents"]] == ["report.pdf"]
     assert browse["has_more"] is False
 
-    text, is_error = call_tool(client, "get_page_content",
+    text, is_error = call_tool(client, "read_pages",
                                {"path": "payroll.pdf", "pages": "1"},
                                doc_ids="pi-a")
     assert is_error and json.loads(text)["errorCode"] == "NOT_FOUND"
@@ -539,7 +538,7 @@ def test_call_tool_doc_scope_limits_every_lookup(client, store_path):
     assert not is_error
 
     # An empty allowlist scopes to nothing — it must not read as "unscoped".
-    text, is_error = call_tool(client, "browse_documents", {}, doc_ids=[])
+    text, is_error = call_tool(client, "list_documents", {}, doc_ids=[])
     assert not is_error and json.loads(text)["documents"] == []
 
 
@@ -547,7 +546,7 @@ def test_call_tool_scope_channel_not_injectable(client, store_path):
     """Model arguments cannot smuggle an allowlist: underscore keys are
     stripped before binding."""
     seed_doc(store_path, "pi-a", "report.pdf")
-    text, is_error = call_tool(client, "browse_documents",
+    text, is_error = call_tool(client, "list_documents",
                                {"_allowed_ids": ["pi-none"]})
     assert not is_error
     assert json.loads(text)["documents"]
@@ -559,20 +558,25 @@ def test_tools_never_raise(client, store_path, monkeypatch):
     seed_doc(store_path, "pi-a", "report.pdf")
     monkeypatch.setattr(client._api._store, "get_tree",
                         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
-    payload, is_error = run(client, "get_document_structure",
-                            path="report.pdf")
+    payload, is_error = run(client, "get_outline", path="report.pdf")
     assert is_error
     assert "boom" in payload["error"]
 
 
-def test_unknown_argument_is_passed_over(client, store_path):
-    """As on the cloud; but a path beside a collection, which has none, is
-    refused."""
+def test_unknown_argument_is_refused(client, store_path):
+    """Passed over, an argument that was to narrow the answer would widen it."""
     seed_doc(store_path, "pi-a", "report.pdf")
-    payload, is_error = run(client, "get_document", path="report.pdf",
-                            bogus=True)
-    assert not is_error and payload["name"] == "report.pdf"
-    scoped, is_error = run(client, "get_page_content", path="report.pdf",
+    for name, arguments, wrong in (
+            ("list_documents", {"metadata_filter": '{"year": 2024}'}, "metadata_filter"),
+            ("get_document", {"path": "report.pdf", "bogus": True}, "bogus"),
+            ("get_document", {"doc_name": "report.pdf"}, "doc_name without collection"),
+            ("get_folder_structure", {"collection": "papers"}, "collection")):
+        payload, is_error = run(client, name, **arguments)
+        assert is_error and payload["errorCode"] == "INVALID_INPUT"
+        assert payload["error"] == f"{name}() does not take {wrong}"
+    payload, is_error = run(client, "list_documents", folder_id="root", sort="time")
+    assert not is_error  # what the cloud's tools still take
+    scoped, is_error = run(client, "read_pages", mode="text", path="report.pdf",
                            pages="1", collection="papers")
     assert is_error and "name the document by `doc_name`" in scoped["error"]
 
@@ -585,8 +589,7 @@ def test_execution_type_error_is_internal_not_invalid_input(client, store_path,
     monkeypatch.setattr(client._api._store, "get_tree",
                         lambda *a, **k: (_ for _ in ()).throw(
                             TypeError("wrong shape")))
-    payload, is_error = run(client, "get_document_structure",
-                            path="report.pdf")
+    payload, is_error = run(client, "get_outline", path="report.pdf")
     assert is_error and payload["errorCode"] == "INTERNAL_ERROR"
     assert "wrong shape" in payload["error"]
 
@@ -645,7 +648,7 @@ def test_as_openai_tools_schemas_pass_through_verbatim(client):
              for tool in client.as_openai_tools(include_management=True)}
     assert (tools["remove_document"].params_json_schema
             == _local_schema("remove_document"))
-    pages = tools["get_page_content"].params_json_schema["properties"]["pages"]
+    pages = tools["read_pages"].params_json_schema["properties"]["pages"]
     assert pages["pattern"] and pages["minLength"] == 1
     assert all(tool.strict_json_schema is False for tool in tools.values())
 
@@ -696,6 +699,7 @@ def test_as_openai_tools_cloud_object_params_survive(monkeypatch):
     assert len(tools) == 1
     assert tools[0].params_json_schema == schema
     assert tools[0].params_json_schema is not schema  # copied, not aliased
+    assert [tool.__name__ for tool in cloud.agent_tools()] == ["get_document_image"]
 
 
 def _claude_session(server, *requests):
@@ -1345,9 +1349,9 @@ def test_as_anthropic_tools_local_in_process(client, store_path):
     # rejects async tools and vice versa.
     assert all(isinstance(tool, BetaFunctionTool) for tool in tools)
     assert [tool.name for tool in tools] == list(tool_names())
-    browse = {tool.name: tool for tool in tools}["browse_documents"]
-    assert browse.input_schema == _local_schema("browse_documents")
-    assert browse.description == _local_description("browse_documents")
+    browse = {tool.name: tool for tool in tools}["list_documents"]
+    assert browse.input_schema == _local_schema("list_documents")
+    assert browse.description == _local_description("list_documents")
     seed_doc(store_path, "pi-a", "report.pdf")
     # Results are the Anthropic SDK's own MCP conversion: content blocks.
     assert "report.pdf" in browse.call({})[0]["text"]
@@ -1360,7 +1364,7 @@ def test_as_anthropic_tools_async_flavor(client, store_path):
     assert all(isinstance(tool, BetaAsyncFunctionTool) for tool in tools)
     assert [tool.name for tool in tools] == list(tool_names())
     seed_doc(store_path, "pi-a", "report.pdf")
-    browse = {tool.name: tool for tool in tools}["browse_documents"]
+    browse = {tool.name: tool for tool in tools}["list_documents"]
     assert "report.pdf" in asyncio.run(browse.call({}))[0]["text"]
 
 
@@ -1382,7 +1386,7 @@ def test_as_anthropic_tools_local_failures_raise_toolerror(client, store_path):
     with pytest.raises(ToolError) as excinfo:
         tools["get_document"].call({"path": "ghost.pdf"})
     assert json.loads(excinfo.value.content[0]["text"])["errorCode"] == "NOT_FOUND"
-    assert "report.pdf" in tools["browse_documents"].call({})[0]["text"]
+    assert "report.pdf" in tools["list_documents"].call({})[0]["text"]
 
 
 def test_as_anthropic_tools_cloud_iserror_raises_toolerror(
@@ -2409,7 +2413,7 @@ def test_browse_time_sort_uses_native_pagination(client, store_path, monkeypatch
         return original(**kwargs)
 
     monkeypatch.setattr(client, "list_documents", spy)
-    payload, is_error = run(client, "browse_documents", limit=2)
+    payload, is_error = run(client, "list_documents", limit=2)
     assert not is_error
     assert calls == [{"limit": 2, "offset": 0, "folder_id": "root",
                       "recursive": False}]
@@ -2451,7 +2455,7 @@ def test_null_arguments_mean_omitted(client, store_path):
     MCP handler) used to trip parameter validation — None ≡ omitted is
     enforced once, in call_tool."""
     seed_doc(store_path, "pi-a", "report.pdf")
-    payload, is_error = run(client, "browse_documents", folder_id=None,
+    payload, is_error = run(client, "list_documents", folder_id=None,
                             sort=None, query=None)
     assert not is_error
     assert [doc["name"] for doc in payload["documents"]] == ["report.pdf"]
@@ -2461,7 +2465,7 @@ def test_page_spec_span_bomb_rejected(client, store_path):
     """An absurd range must be rejected arithmetically, not expanded into
     billions of integers in the caller's process."""
     seed_doc(store_path, "pi-a", "report.pdf")
-    payload, is_error = run(client, "get_page_content", path="report.pdf",
+    payload, is_error = run(client, "read_pages", mode="text", path="report.pdf",
                             pages="1-1000000000")
     assert is_error and payload["errorCode"] == "INVALID_INPUT"
     assert "Too many pages" in payload["error"]
@@ -2574,8 +2578,6 @@ def test_live_cloud_envelope_field_parity(tmp_path):
     cloud = {
         "browse_documents": cloud_browse,
         "get_document": call("get_document", {"path": path}),
-        "get_document_structure": call("get_document_structure",
-                                       {"path": path}),
         "get_page_content": call("get_page_content",
                                  {"path": path, "pages": "1"}),
     }
@@ -2584,18 +2586,17 @@ def test_live_cloud_envelope_field_parity(tmp_path):
     local_client = PageIndexLocalClient(storage_path=store)
     seed_doc(store, "pi-parity", "parity.pdf")
     local = {
-        "browse_documents": run(local_client, "browse_documents")[0],
+        "browse_documents": run(local_client, "list_documents")[0],
         "get_document": run(local_client, "get_document",
                             path="parity.pdf")[0],
-        "get_document_structure": run(local_client, "get_document_structure",
-                                      path="parity.pdf")[0],
-        "get_page_content": run(local_client, "get_page_content",
+        "get_page_content": run(local_client, "read_pages", mode="text",
                                 path="parity.pdf", pages="1")[0],
     }
 
     for name in cloud:
         assert cloud[name].get("success") is True, name
-        missing = set(local[name]) - set(cloud[name])
+        # `total` is a local addition.
+        missing = set(local[name]) - set(cloud[name]) - {"total"}
         assert not missing, (name, missing)
         assert (set(local[name]["next_steps"])
                 <= set(cloud[name]["next_steps"]) | {"auto_retry"}), name
@@ -2603,9 +2604,6 @@ def test_live_cloud_envelope_field_parity(tmp_path):
     local_doc = local["browse_documents"]["documents"][0]
     cloud_doc = cloud_browse["documents"][0]
     assert set(local_doc) - set(cloud_doc) <= {"metadata", "page_count", "preview"}
-    # Both outlines are text; local renders it as the cloud does.
-    assert isinstance(cloud["get_document_structure"]["structure"], str)
-
     assert (set(local["get_page_content"]["content"][0])
             <= set(cloud["get_page_content"]["content"][0]))
 
@@ -3118,7 +3116,7 @@ def test_call_tool_rejects_non_object_arguments(client):
     """A non-dict arguments value must come back as the guided envelope,
     never raise into the agent loop."""
     for bad in ([1, 2], "doc_name=a.pdf"):
-        text, is_error = call_tool(client, "browse_documents", bad)
+        text, is_error = call_tool(client, "list_documents", bad)
         payload = json.loads(text)
         assert is_error and payload["errorCode"] == "INVALID_INPUT"
 
