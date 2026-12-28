@@ -3626,6 +3626,7 @@ class PageIndexClient:
         self,
         answer: str,
         doc_id: Optional[Union[str, list[str]]] = None,
+        collection_id: Optional[str] = None,
     ) -> list[dict[str, Any]]:
         """
         The citations in a cited answer, each with the id of the document
@@ -3644,10 +3645,13 @@ class PageIndexClient:
                 was about — what ``chat(doc_id=...)`` took. Citations name
                 documents by name or by library path
                 (``Research/2024/Q3.pdf``), and the ids come from here;
-                without it your own library is listed. With it, a cited
-                path that none of them is at matches by its file name. Two
-                documents sharing a cited name raise PageIndexAPIError
-                naming both ids: pass ``doc_id`` to pick.
+                without it they are looked up in what ``list_documents()``
+                lists. With it, a cited path that none of them is at matches
+                by its file name. Two documents sharing a cited name raise
+                PageIndexAPIError naming both ids: pass ``doc_id`` to pick.
+            collection_id (str, optional): The collection the answer was
+                about, what ``chat(collection_id=...)`` took: its documents
+                alone are looked up. Not with ``doc_id``.
 
         Returns:
             list: One dict per distinct citation: ``{'document', 'doc_id',
@@ -3671,6 +3675,9 @@ class PageIndexClient:
             raise PageIndexAPIError("doc_id is empty. Pass the answer's "
                                     "document ids, or omit doc_id to "
                                     "resolve against your library.")
+        if doc_id is not None and collection_id is not None:
+            raise PageIndexAPIError("doc_id and collection_id both say what the "
+                                    "answer was about: pass one of them.")
         citations = _parse_citations(answer)
         if not citations:
             return []
@@ -3681,10 +3688,7 @@ class PageIndexClient:
                     for one_id in dict.fromkeys(doc_ids)]
         else:
             from .agent_tools import _all_documents
-            docs = _all_documents(self)
-            if not cloud:  # that is without those in collections
-                for collection in self.list_collections()["collections"]:
-                    docs += _all_documents(self, collection_id=collection["id"])
+            docs = _all_documents(self, collection_id=collection_id)
         names: dict[str, list[str]] = {}
         paths: dict[str, list[str]] = {}
         for doc in docs:
@@ -3729,6 +3733,7 @@ class PageIndexClient:
         self,
         answer: str,
         doc_id: Optional[Union[str, list[str]]] = None,
+        collection_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Display-ready citations: the answer text with citation tags
@@ -3743,6 +3748,7 @@ class PageIndexClient:
         Args:
             answer (str): The answer text, tags included.
             doc_id (str | list[str], optional): As in ``get_citations()``.
+            collection_id (str, optional): As in ``get_citations()``.
 
         Returns:
             dict: ``{'answer': str, 'citations': list}`` where each
@@ -3753,7 +3759,7 @@ class PageIndexClient:
             when the block could be read, ``'bbox'``, ``'block_type'``,
             ``'text'``).
         """
-        entries = self.get_citations(answer, doc_id=doc_id)
+        entries = self.get_citations(answer, doc_id=doc_id, collection_id=collection_id)
         index: dict[Any, int] = {
             (c["document"], c["page"], c.get("block_id"),
              tuple(c["box"]) if "box" in c else None): i

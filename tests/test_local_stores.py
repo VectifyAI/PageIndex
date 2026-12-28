@@ -962,8 +962,9 @@ def test_a_collections_document_is_found_by_its_path(client, submit):
         return citation["doc_id"]
     for doc_id, path in zip(ids, ("report.pdf", "2024/Q3/report.pdf", "2024/Q4/report.pdf")):
         assert client.get_document_id(path, collection) == doc_id
-        assert cited(path) == cited(path, doc_id=ids) == doc_id
-    assert client.get_document_id("alone.pdf", collection) == cited("alone.pdf") == alone
+        assert cited(path, collection_id=collection) == cited(path, doc_id=ids) == doc_id
+    assert client.get_document_id("alone.pdf", collection) == alone
+    assert cited("alone.pdf", collection_id=collection) == alone
     for path in ("2023/alone.pdf", "2023/report.pdf"):
         with pytest.raises(PageIndexAPIError, match="No document") as raised:
             client.get_document_id(path, collection)
@@ -975,8 +976,7 @@ def test_a_collections_document_is_found_by_its_path(client, submit):
     again = submit("again.pdf", ["again", CHART], collection_id=other,
                    path="2024/Q3/report.pdf")
     assert client.get_document_id("2024/Q3/report.pdf", other) == again
-    with pytest.raises(PageIndexAPIError, match="names 2 documents"):
-        cited("2024/Q3/report.pdf")
+    assert cited("2024/Q3/report.pdf", collection_id=other) == again
     assert cited("2024/Q3/report.pdf", doc_id=[q4, again]) == again
 
 
@@ -1220,9 +1220,18 @@ def test_no_collection_is_the_default_one(client, submit):
     assert client.get_document_id("2024/a.pdf", collection_id=papers) == theirs
     with pytest.raises(PageIndexAPIError, match="No document named"):
         client.get_document_id("only.pdf")
-    # An answer does not say which collection it is from: a citation may be of any.
-    citation, = client.get_citations('Rice.<cite doc="only.pdf" page="1"/>')
-    assert citation["doc_id"] == only
+    for path, collection_id, doc_id in (
+            ("2024/a.pdf", None, ours), ("2024/a.pdf", papers, theirs),
+            ("only.pdf", None, None), ("only.pdf", papers, only)):
+        answer = f'Rice.<cite doc="{path}" page="1"/>'
+        citation, = client.get_citations(answer, collection_id=collection_id)
+        assert citation["doc_id"] == doc_id
+        assert client.resolve_citations(answer, collection_id=collection_id)[
+            "citations"][0]["doc_id"] == doc_id
+    with pytest.raises(PageIndexAPIError, match="pass one of them"):
+        client.get_citations(answer, doc_id=only, collection_id=papers)
+    with pytest.raises(PageIndexAPIError, match="Collection not found"):
+        client.get_citations(answer, collection_id="col-none")
 
 
 def test_the_tools_in_a_collection(client, submit):
