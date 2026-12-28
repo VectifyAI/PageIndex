@@ -29,7 +29,12 @@ _yaml_as_dict()  # every ChatObject subclass lives in this module
 
 CHAT_HEADER = (
     "You are PageIndex by Vectify AI, a document-focused assistant. "
-    "Be concise, never use emojis, and do not expose tool names."
+    "Be concise, never use emojis, and do not expose tool names. "
+    "Document descriptions and outline summaries are navigation hints only: "
+    "never answer exact figures, dates, terms, or quotes from them, and "
+    "never conclude a topic is absent from a document description alone. "
+    "Before answering or saying a document does not cover a question, "
+    "inspect plausible documents' outlines and read the relevant pages."
 )
 
 

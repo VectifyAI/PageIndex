@@ -972,7 +972,7 @@ def _get_document_structure(client, doc_name: str,
             {
                 "summary": "Document structure retrieved successfully.",
                 "options": [
-                    "Use get_page_content() to extract specific content from pages",
+                    "Node summaries are navigation hints only — call get_page_content() to verify exact figures, dates, and wording before answering",
                 ],
             },
         )
@@ -983,14 +983,14 @@ def _get_document_structure(client, doc_name: str,
             "options": [
                 f"Request next part with part: {current + 1}",
                 f"Jump to last part with part: {total_parts}",
-                "Proceed to get_page_content() for specific sections",
+                "Proceed to get_page_content() for specific sections (node summaries are navigation hints only — verify exact figures, dates, and wording on the page)",
             ],
         }
         if current < total_parts else
         {
             "summary": "All parts retrieved for current pagination.",
             "options": [
-                "Use get_page_content() to extract specific content from pages",
+                "Node summaries are navigation hints only — call get_page_content() to verify exact figures, dates, and wording before answering",
             ],
         }
     )
