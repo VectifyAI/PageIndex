@@ -46,7 +46,7 @@ def test_without_pagedb_documents_are_text(submit, without_pagedb, tmp_path):
     assert not (tmp_path / "store" / "pagedb").exists()
     assert "view_pages" not in tool_names()
     result, pictures, is_error = _invoke(
-        client, "get_page_content", doc_name="report.pdf", pages="1-2")
+        client, "get_page_content", path="report.pdf", pages="1-2")
     assert not is_error and not pictures and "picture_pages" not in result
     with pytest.raises(PageIndexAPIError, match=r"pageindex\[pagedb\]"):
         client.page_image(doc_id, 1)
@@ -98,7 +98,7 @@ def test_a_document_pagedb_cannot_take_is_indexed(submit, monkeypatch):
         client, doc_id = submit([TEXT])
     assert client.get_document(doc_id)["status"] == "completed"
     result, pictures, is_error = _invoke(
-        client, "view_pages", doc_name="report.pdf", pages="1")
+        client, "view_pages", path="report.pdf", pages="1")
     assert is_error and not pictures and "no page pictures" in result["error"]
 
 
@@ -106,7 +106,7 @@ def test_get_page_content_attaches_picture_pages(submit, monkeypatch):
     pytest.importorskip("pagedb")
     client, _ = submit([TEXT] + ["A chart"] * 6)
     result, pictures, _ = _invoke(
-        client, "get_page_content", doc_name="report.pdf", pages="1-7")
+        client, "get_page_content", path="report.pdf", pages="1-7")
     assert result["picture_pages"] == "2-7"
     assert result["attached_picture_pages"] == "2-6"
     assert [block["text"] for block in pictures[::2]] == [
@@ -120,7 +120,7 @@ def test_get_page_content_attaches_picture_pages(submit, monkeypatch):
         raise RuntimeError("no picture")
     monkeypatch.setattr(agent_tools, "_draw", fail)
     result, pictures, is_error = _invoke(
-        client, "get_page_content", doc_name="report.pdf", pages="1-2")
+        client, "get_page_content", path="report.pdf", pages="1-2")
     assert not is_error and not pictures
     assert result["picture_pages"] == "2" and "attached_picture_pages" not in result
     assert "could not be attached" in result["next_steps"]["options"][0]
@@ -158,7 +158,7 @@ def test_only_the_pages_that_are_pictures_are_stored_drawn(submit, tmp_path):
         return [path for path in files if path.suffix in (".png", ".jpeg", ".jpg")]
     client, doc_id = submit([TEXT, "A chart", TEXT])
     picture, = stored()
-    _, pictures, _ = _invoke(client, "view_pages", doc_name="report.pdf", pages="1-3")
+    _, pictures, _ = _invoke(client, "view_pages", path="report.pdf", pages="1-3")
     assert base64.b64decode(pictures[3]["data"]) == picture.read_bytes()
     assert stored() == [picture]
     client.delete_document(doc_id)
@@ -170,14 +170,14 @@ def test_view_pages(submit):
     client, _ = submit([TEXT, "A chart"])
     assert "view_pages" in tool_names()
     result, pictures, is_error = _invoke(
-        client, "view_pages", doc_name="report.pdf", pages="1-2")
+        client, "view_pages", path="report.pdf", pages="1-2")
     assert not is_error and result["returned_pages"] == "1-2"
     assert "apples" in result["content"][0]["text"]
     assert [block["type"] for block in pictures] == ["text", "image"] * 2
 
     box = {"x0": 0, "y0": 0.25, "x1": 1, "y1": 0.5}
     result, (label, zoomed), _ = _invoke(
-        client, "view_pages", doc_name="report.pdf", pages="1", box=box)
+        client, "view_pages", path="report.pdf", pages="1", box=box)
     assert (result["page"], result["box"], result["returned_pages"]) == (1, box, "1")
     assert label["text"] == "Page 1 of report.pdf, x0 0, y0 0.25, x1 1, y1 0.5:"
     assert base64.b64decode(zoomed["data"]) != base64.b64decode(pictures[1]["data"])
@@ -195,7 +195,7 @@ def test_view_pages_refuses(submit, arguments, error):
     pytest.importorskip("pagedb")
     client, _ = submit([TEXT, "A chart"])
     text, is_error = call_tool(client, "view_pages",
-                               {"doc_name": "report.pdf", **arguments})
+                               {"path": "report.pdf", **arguments})
     assert is_error and error in json.loads(text)["error"]
 
 
@@ -203,7 +203,7 @@ def test_view_pages_keeps_to_the_chats_documents(submit):
     pytest.importorskip("pagedb")
     client, _ = submit([TEXT])
     text, is_error = call_tool(client, "view_pages", {
-        "doc_name": "report.pdf", "pages": "1"}, doc_ids=["pi-other"])
+        "path": "report.pdf", "pages": "1"}, doc_ids=["pi-other"])
     assert is_error and "not found" in json.loads(text)["error"].lower()
 
 
