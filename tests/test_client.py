@@ -3531,9 +3531,13 @@ def test_page_image_gives_the_picture(served):
     client, calls, answers = served
     link = "https://files.example/p12.jpg?sig=1"
     answers.to = lambda method, path, kw: (
-        {"images": [{"page": 12, "url": link}]} if path.startswith("/doc/")
+        {"images": [{"page": 12, "url": link}]} if path == "/doc/pi%2F1/images"
         else FakeResponse(content=b"PAGE"))
     assert client.page_image("pi/1", 12) == b"PAGE"
+    assert calls[0] == {"method": "GET", "path": "/doc/pi%2F1/images",
+                        "headers": {"api_key": "secret"},
+                        "params": {"start": 12, "end": 12}, "timeout": 30}
+    assert len(calls) == 2
     assert calls[-1]["path"] == link
     assert "headers" not in calls[-1]  # the API key stays off the storage link
 
@@ -3549,28 +3553,42 @@ def test_page_image_gives_the_picture(served):
     assert raised.value.status_code == 422
 
 
-def test_page_images_on_an_older_server(served):
+@pytest.mark.parametrize("detail", ["Not Found", "Document not found."])
+@pytest.mark.parametrize("region", [False, True])
+def test_page_image_not_found_does_not_try_legacy_route(served, detail, region):
     client, calls, answers = served
+    answers.to = lambda *_: (404, {"detail": detail})
+    with pytest.raises(PageIndexAPIError, match=detail) as raised:
+        if region:
+            client.page_image("missing", 3, box=(0, 0, 1, 1))
+        else:
+            client.page_image_url("missing", 3)
+    assert raised.value.status_code == 404
+    suffix = "/region" if region else ""
+    assert [(call["method"], call["path"]) for call in calls] == [
+        ("GET", f"/doc/missing/images{suffix}")]
+
+
+def test_page_images_on_custom_base_url(monkeypatch):
+    client = PageIndexClient(api_key="secret", base_url="https://private.example/api/")
+    calls = []
     link = "https://files.example/page.jpg"
-
-    def older(method, path, kw):
-        if path == "/doc/s3/pi%2F1/images":
-            return {"images": [{"page": 3, "url": link}]}
-        if path == "/doc/s3/pi%2F1/images/region":
+    def handler(method, url, kw):
+        calls.append((method, url, kw))
+        if url == "https://private.example/api/doc/pi%2F1/images":
+            return FakeResponse({"images": [{"page": 3, "url": link}]})
+        if url == "https://private.example/api/doc/pi%2F1/images/region":
             return FakeResponse(content=b"PART")
-        return 404, {"detail": "Not Found"}
-
-    answers.to = older
+        raise AssertionError(f"Unexpected request: {url}")
+    _patch_requests(monkeypatch, handler)
     assert client.page_image_url("pi/1", 3) == link
     assert client.page_image("pi/1", 3, box=(0, 0, 1, 1)) == b"PART"
-    assert calls[-1]["params"] == {"page": 3, "box": "0,0,1,1"}
-    assert calls[-1]["headers"] == {"api_key": "secret"}
-
-    answers.to = lambda *_: (404, {"detail": "Document not found."})
-    calls.clear()
-    with pytest.raises(PageIndexAPIError, match="Document not found"):
-        client.page_image_url("missing", 3)
-    assert len(calls) == 1
+    assert calls == [
+        ("GET", "https://private.example/api/doc/pi%2F1/images",
+         {"headers": {"api_key": "secret"}, "params": {"start": 3, "end": 3}, "timeout": 30}),
+        ("GET", "https://private.example/api/doc/pi%2F1/images/region",
+         {"headers": {"api_key": "secret"}, "params": {"page": 3, "box": "0,0,1,1"}, "timeout": 60}),
+    ]
 
 
 def test_update_document_changes_only_the_keys_named(served):
