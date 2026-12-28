@@ -287,8 +287,7 @@ def _resolve_document(
     documents: Optional[list[dict[str, Any]]] = None,
     allowed_ids: Optional[frozenset] = None,
 ) -> "tuple[Optional[dict[str, Any]], Optional[_ToolResult]]":
-    """Resolve path to a list entry of the collection. A file name alone resolves to
-    the one document in a folder that has it. Returns (entry, None) or
+    """Resolve path to a list entry of the collection. Returns (entry, None) or
     (None, error_payload_pair)."""
     from .local_api import _collection_path
     if documents is None:
@@ -298,10 +297,9 @@ def _resolve_document(
         path = _collection_path(path, "path")
     except PageIndexAPIError:
         pass  # no document has such a path
-    found = ([doc for doc in documents if doc["path"] == path]
-             or [doc for doc in documents if doc["name"] == path])
-    if len(found) == 1:
-        return found[0], None
+    entry = next((doc for doc in documents if doc["path"] == path), None)
+    if entry is not None:
+        return entry, None
     similar = _similar_paths(documents, path)
     message = (
         f"Document not found. {_did_you_mean(similar)}"
@@ -833,7 +831,7 @@ def _list_documents(client, collection_id: Optional[str], path: str = "",
             empty = ("This folder is empty. List another folder, or the library "
                      "root with list_documents()")
         else:
-            empty = "The library is empty: no document has been added to it yet."
+            empty = "There are no documents here."
         return _success(data, {"summary": "Nothing to show", "options": [empty]})
 
     options = []
@@ -1679,9 +1677,7 @@ def _remove_document(client, collection_id: Optional[str], paths: list[str],
         entry, error = _resolve_document(client, collection_id, path, documents,
                                          _allowed_ids)
         named = _reference(path)
-        # Only by the full path: once a.pdf is deleted, its name alone would name
-        # the a.pdf of a folder.
-        if error is not None or entry is None or (entry["path"] or path) != path:
+        if error is not None or entry is None:
             results.append({**named, "status": "not_found"})
             continue
         try:

@@ -218,7 +218,7 @@ def test_list_documents_empty(client):
     payload, is_error = run(client, "list_documents")
     assert not is_error
     assert payload["documents"] == []
-    assert "library is empty" in json.dumps(payload)
+    assert payload["next_steps"]["options"] == ["There are no documents here."]
 
 
 # ── get_document ──

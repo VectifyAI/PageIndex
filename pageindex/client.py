@@ -3209,7 +3209,9 @@ class PageIndexClient:
         ``model`` so the framework default applies). To target a folder,
         a collection or documents, prepend ``folder_context(folder_id)`` /
         ``collection_context(collection_id)`` /
-        ``document_context(doc_id)`` to your first message; to
+        ``document_context(doc_id)`` to your first message; for a local
+        collection or its documents, also pass ``collection_id=`` here,
+        or the tools read the default collection. To
         customize further, switch to those methods directly. You run this
         config in your own environment, so its model auth comes from
         there — ``chat_backend`` does not travel with it.
@@ -3360,7 +3362,9 @@ class PageIndexClient:
         header or its block-level breakpoint. To target a folder, a
         collection or documents, prepend ``folder_context(folder_id)`` /
         ``collection_context(collection_id)`` /
-        ``document_context(doc_id)`` to your first message; to
+        ``document_context(doc_id)`` to your first message; for a local
+        collection or its documents, also pass ``collection_id=`` here,
+        or the tools read the default collection. To
         customize further, switch to those methods directly.
 
         Args:
@@ -3487,7 +3491,9 @@ class PageIndexClient:
         ``max_buffer_size=`` alongside the unpack. To target a folder, a collection or
         documents, prepend ``folder_context(folder_id)`` /
         ``collection_context(collection_id)`` /
-        ``document_context(doc_id)`` to your prompt; to customize (your own system prompt, extra
+        ``document_context(doc_id)`` to your prompt; for a local
+        collection or its documents, also pass ``collection_id=`` here,
+        or the tools read the default collection. To customize (your own system prompt, extra
         servers), switch to those methods directly.
 
         Args:

@@ -1347,12 +1347,10 @@ def test_the_tools_in_the_folders_of_a_collection(client, submit):
     assert found(path="2024") == ["2024/Q3/report.pdf", "2024/Q4/report.pdf"]
     assert found(recursive=False) == ["readme.pdf"]
 
-    # A document by its path in the collection, or by a file name that only it has.
+    # A document by its path in the collection, not by its file name alone.
     here = {"collection_id": filings, "path": "2024/Q3/report.pdf"}
     read = _run(client, "read_pages", mode="text", pages="1", **here)
     assert "apples of 2024/Q3/report.pdf" in read["content"][0]["text"]
-    assert _run(client, "get_document", filings,
-                path="summary.pdf")["path"] == "2023/summary.pdf"
     several = _run(client, "get_document", filings, path="report.pdf")
     assert several["errorCode"] == "NOT_FOUND" and sorted(several["similar_files"][:2]) == [
         "2024/Q3/report.pdf", "2024/Q4/report.pdf"]
@@ -1728,15 +1726,16 @@ def test_documents_in_languages_without_spaces_are_searched(client, name, questi
     assert _paths(found["results"][0]) == [name]
 
 
-def test_a_document_is_named_by_its_file_name_when_no_other_has_it(client, submit):
+def test_a_file_name_alone_is_answered_with_the_path_as_in_the_cloud(client, submit):
     client.create_folder("Research")
     submit("mine.pdf", path="Research/")
     for name, more in (("get_document", {}), ("get_outline", {}), ("read_pages", {"pages": "1"}),
                        ("search_pages", {"questions": ["apples"]}),
                        ("zoom_in", {"page_number": 1, "bbox": [0, 0, 1, 0.5]})):
-        assert _run(client, name, path="mine.pdf", **more)["path"] == "Research/mine.pdf", name
+        missed = _run(client, name, path="mine.pdf", **more)
+        assert missed["errorCode"] == "NOT_FOUND", name
+        assert missed["similar_files"] == ["Research/mine.pdf"], name
     assert "Did you mean" in _run(client, "get_document", path="Papers/mine.pdf")["error"]
-    # Deleting takes the full path: the name alone may be of another, deleted before.
     left, = _run(client, "remove_document", paths=["mine.pdf"])["results"]
     assert left["status"] == "not_found"
     gone, = _run(client, "remove_document", paths=["Research/mine.pdf"])["results"]
