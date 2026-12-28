@@ -1250,7 +1250,7 @@ def test_the_tools_pick_documents_by_metadata(client, submit):
         everything = _run(client, tool, **more)
         for none in (None, "", "{}", {}):
             assert _run(client, tool, filter=none, **more) == everything, (tool, none)
-        for wrong in ([], "[]", False, 0):
+        for wrong in ([], "[]", False, 0, "null"):
             refused = _run(client, tool, filter=wrong, **more)
             assert refused.get("errorCode") == "INVALID_INPUT", (tool, wrong)
 
