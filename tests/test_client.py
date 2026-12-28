@@ -4480,6 +4480,7 @@ def test_folder_context(cloud):
     assert 'with folder_id="f-2", recursive=true.' in text
     assert ('Folder info: {"id": "f-1", "name": "Research"}\n'
             in client.folder_context("f-1"))
+    assert client.folder_context(path="Research/Q3") == text
     with pytest.raises(PageIndexAPIError, match="not found"):
         client.folder_context("f-9")
     with pytest.raises(PageIndexAPIError, match="must be a string"):

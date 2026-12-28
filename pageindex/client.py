@@ -3715,20 +3715,33 @@ class PageIndexClient:
                            **entry} for i, entry in enumerate(entries, 1)],
         }
 
-    def folder_context(self, folder_id: str) -> str:
+    def folder_context(self, folder_id: Optional[str] = None, *,
+                       path: Optional[str] = None,
+                       collection_id: Optional[str] = None) -> str:
         """
         Folder targeting text for the first user message, placed as
         ``document_context`` is (and ahead of it, the managed chat's
         order): the folder's name and metadata, and the directive to
         discover its documents there, rendered as the managed chat renders
-        its own ``folder_id``. ``chat(folder_id=...)`` places it for you.
-        ``"root"`` is the library itself: ``""``, nothing to place, as the
-        managed chat places nothing for it. Raises PageIndexAPIError if the
-        folder does not exist.
+        its own ``folder_id``. ``chat()`` places it for you, and takes the
+        folder the same way: its ``path``, like ``"2024/Q3"``, or its
+        ``folder_id``; for a folder of a collection, its ``path`` there with
+        ``collection_id``. ``"root"`` is the library itself: ``""``, nothing
+        to place, as the managed chat places nothing for it. Raises
+        PageIndexAPIError if the folder does not exist.
         """
-        from .agent_tools import folder_targeting_block
+        from .agent_tools import collection_targeting_block, folder_targeting_block
+        if collection_id is not None:
+            if path is None or folder_id is not None:
+                raise PageIndexAPIError(
+                    "A collection's folder is named by its path: pass path with "
+                    "collection_id, without folder_id. For the whole collection, "
+                    "call collection_context().")
+            return cast(str, collection_targeting_block(self, collection_id, path)[0])
+        if path is not None:
+            folder_id = self._folder_at(path, folder_id) or "root"
         if folder_id is None:
-            raise PageIndexAPIError("folder_id must be a string.")
+            raise PageIndexAPIError("Pass the folder's path or folder_id.")
         return folder_targeting_block(self, folder_id) or ""
 
     def collection_context(self, collection_id: str) -> str:

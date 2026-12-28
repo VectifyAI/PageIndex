@@ -1124,6 +1124,27 @@ def test_a_field_whose_lists_are_all_empty_is_one_to_filter_by(client, submit):
     assert _paths(without) == ["a.pdf"]
 
 
+def test_folder_context_takes_a_folder_as_chat_does(client, submit):
+    folder = client.create_folder("Research/2024")["folder"]["id"]
+    papers = client.create_collection("Papers")["collection"]["id"]
+    submit("a.pdf", collection_id=papers, path="2024/a.pdf")
+    by_id = client.folder_context(folder)
+    assert by_id.startswith("The user has specified folder: Research/2024\n")
+    assert client.folder_context(path="Research/2024/") == by_id
+    assert client.folder_context(path="/") == ""
+    inside = client.folder_context(path="2024/", collection_id=papers)
+    assert inside.startswith("The user has specified folder: 2024, in collection: Papers\n")
+    assert 'list_documents(collection="Papers", path="2024", recursive=true)' in inside
+    for wrong, said in (({}, "path or folder_id"),
+                        ({"folder_id": folder, "path": "Research"}, "pass one of them"),
+                        ({"collection_id": papers}, "named by its path"),
+                        ({"collection_id": papers, "folder_id": folder}, "named by its path"),
+                        ({"path": "2023"}, "No folder at path"),
+                        ({"collection_id": papers, "path": "2023"}, "not found in this")):
+        with pytest.raises(PageIndexAPIError, match=said):
+            client.folder_context(**wrong)
+
+
 def test_collection_context(client, submit):
     papers = client.create_collection("Papers", "On rice")["collection"]["id"]
     place = 'collection="Papers"'
