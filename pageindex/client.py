@@ -3712,11 +3712,11 @@ class PageIndexClient:
         left alone, so an app can call this each time it starts.
 
         The JSON files stay beside the new library and are not read again:
-        ``manifest.json``, ``folders.json``, ``collections.json``,
-        ``folder_details.json`` and one folder a document in ``docs``. They are
-        yours to delete, and still have the documents you delete later. Submit
-        nothing while this runs, and stop other programs that use the library
-        first: what is added to the JSON files meanwhile or later is not in it.
+        ``manifest.json``, ``folders.json``, ``collections.json`` and one
+        folder a document in ``docs``. They are yours to delete, and still have
+        the documents you delete later. Submit nothing while this runs, and stop
+        other programs that use the library first: what is added to the JSON
+        files meanwhile or later is not in it.
 
         Args:
             files_dir (str or os.PathLike, optional): The folder on your disk,
@@ -3785,8 +3785,7 @@ class PageIndexClient:
     ) -> dict[str, Any]:
         """
         Create a folder (workspace). A name another folder in the same place
-        has raises PageIndexAPIError (HTTP 400). In local mode a folder's ID
-        is its path, ``"Research/2024"``.
+        has raises PageIndexAPIError (HTTP 400).
 
         Args:
             name (str): The folder's name, or its path, ``"Research/2024"``:
@@ -3861,6 +3860,53 @@ class PageIndexClient:
             {**row, "path": "/".join(by_id[one]["name"] for one in reversed(above[row["id"]])),
              "document_count": counts[row["id"]]}
             for row in listing["folders"]]}
+
+    def update_folder(self, folder_id: Optional[str] = None, path: Optional[str] = None,
+                      *, new_path: Optional[str] = None, description: Optional[str] = None,
+                      collection_id: Optional[str] = None) -> dict[str, Any]:
+        """
+        Rename a folder or move it, with everything in it, or change its
+        description. Its documents keep their IDs, and the folder keeps its
+        own; their paths change, and the old ones are gone.
+
+        Args:
+            folder_id (str, optional): The folder's ID.
+            path (str, optional): Its path instead, ``"2024/Q3"``.
+            new_path (str, optional): The path it gets: ``"2024/Q4"`` renames
+                ``"2024/Q3"``, and ``"Archive/Q3"`` moves it. A folder is never
+                merged with one that is there (HTTP 409) nor moved into itself
+                (HTTP 400). In the library the folder to move it to has to
+                exist (HTTP 404), and in the cloud its documents' metadata has
+                to fit the fields declared there (HTTP 400).
+            description (str, optional): What the folder holds.
+            collection_id (str, optional): With ``path``, a folder of the
+                collection, which has no description.
+
+        Returns:
+            dict: {'folder': {'id', 'name', 'description',
+            'parent_folder_id'}}; of a collection, {'collection_id', 'path',
+            'document_count'}: its new path and the documents in it.
+        """
+        from .local_api import _collection_path
+        prefix = "Failed to update folder"
+        if collection_id is not None:
+            if path is None or new_path is None or (
+                    folder_id is not None or description is not None):
+                raise PageIndexAPIError(
+                    f"{prefix}: a folder of a collection has a path and no more: pass "
+                    "path and new_path with collection_id.", status_code=400)
+            return self._api.move_collection_folder(collection_id, path, new_path)
+        if path is not None:
+            folder_id = self._folder_at(path, folder_id)
+        if folder_id is None:
+            raise PageIndexAPIError(
+                f"{prefix}: pass the path or folder_id of one folder, not of the "
+                "library itself.", status_code=400)
+        name = parent_folder_id = None
+        if new_path is not None:
+            above, _, name = _collection_path(new_path, prefix).rpartition("/")
+            parent_folder_id = self.get_folder_id(above) if above else "root"
+        return self._api.update_folder(folder_id, name, description, parent_folder_id)
 
     def delete_folder(self, folder_id: Optional[str] = None, path: Optional[str] = None,
                       collection_id: Optional[str] = None) -> dict[str, Any]:
@@ -3939,6 +3985,18 @@ class PageIndexClient:
             dict: {'collection': {'id', 'name', 'description'}}.
         """
         return self._api.create_collection(name=name, description=description)
+
+    def update_collection(self, collection_id: str, *, name: Optional[str] = None,
+                          description: Optional[str] = None) -> dict[str, Any]:
+        """
+        Rename a collection, or change its description. Its ID stays, and so
+        do its documents. A name another of your collections has raises
+        PageIndexAPIError (HTTP 409).
+
+        Returns:
+            dict: {'collection': {'id', 'name', 'description'}}.
+        """
+        return self._api.update_collection(collection_id, name, description)
 
     def list_collections(self) -> dict[str, Any]:
         """

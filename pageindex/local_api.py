@@ -11,6 +11,7 @@ import unicodedata
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
+from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Sequence
@@ -136,7 +137,7 @@ class LocalAPI:
             raise PageIndexAPIError(
                 "Failed to submit document: beta_headers is not supported in local mode."
             )
-        folder = self._folder_path(folder_id, "Failed to submit document")
+        self._folder_path(folder_id, "Failed to submit document")
         if collection_id is not None and folder_id is not None:
             raise PageIndexAPIError(
                 "Failed to submit document: collection_id cannot be combined with "
@@ -197,13 +198,13 @@ class LocalAPI:
         doc_id = "pi-" + uuid.uuid4().hex
         try:
             return self._index(doc_id, file_path, doc_name, page_texts, mode,
-                               folder, metadata, collection_id, path, cloud_outline)
+                               folder_id, metadata, collection_id, path, cloud_outline)
         except BaseException:
             self._store.delete_document(doc_id)
             raise
 
     def _index(self, doc_id: str, file_path: str, doc_name: str,
-               page_texts: list[str], mode: str, folder: str,
+               page_texts: list[str], mode: str, folder_id: str | None,
                metadata: dict | None, collection_id: str | None,
                path: str | None,
                cloud_outline: Callable[[str], dict] | None) -> dict[str, Any]:
@@ -229,8 +230,10 @@ class LocalAPI:
         # Check-then-write under the store lock; the early pre-checks in
         # submit_document are advisory only.
         with self._store.lock():
-            # At the library root if its folder was deleted meanwhile.
-            folder = folder if folder and folder in self._store.folders() else ""
+            try:  # its folder may have been moved meanwhile
+                folder = self._folder_path(folder_id, "")
+            except PageIndexAPIError:  # or deleted
+                folder = ""
             self._check_fields(metadata, collection_id, "Failed to submit document")
             placed = {}
             if collection_id is None:
@@ -539,7 +542,8 @@ class LocalAPI:
                 status_code=404)
         return {**{key: meta.get(key) for key in
                    ("id", "name", "description", "status", "createdAt", "pageNum",
-                    "folderId", "collectionId", "metadata")},
+                    "collectionId", "metadata")},
+                "folderId": self._folder_ids()(meta.get("folderId")),
                 "path": _path(meta),
                 **({"error": meta["error"]} if meta.get("error") else {})}
 
@@ -668,7 +672,8 @@ class LocalAPI:
             self._check_fields(meta.get("metadata"), meta.get("collectionId"), prefix)
             self._store.update_meta(doc_id, **changes)
         return {"doc_id": doc_id, "metadata": meta.get("metadata"),
-                "folderId": meta.get("folderId"), "collectionId": meta.get("collectionId"),
+                "folderId": self._folder_ids()(meta.get("folderId")),
+                "collectionId": meta.get("collectionId"),
                 "path": _path(meta)}
 
     def convert_to_pagedb(self, files_dir: str | None = None) -> dict[str, Any]:
@@ -768,6 +773,7 @@ class LocalAPI:
                      and _in_folder(m.get("folderId"), folder, recursive)]
         if meets is not None:
             metas = [m for m in metas if meets(m.get("metadata") or {})]
+        id_of = self._folder_ids()
         documents = [{
             "id": m.get("id"),
             "name": m.get("name"),
@@ -775,7 +781,7 @@ class LocalAPI:
             "status": m.get("status"),
             "createdAt": m.get("createdAt"),
             "pageNum": m.get("pageNum", 0),
-            "folderId": m.get("folderId"),
+            "folderId": id_of(m.get("folderId")),
             "collectionId": m.get("collectionId"),
             "path": _path(m),
             "metadata": m.get("metadata"),
@@ -792,54 +798,117 @@ class LocalAPI:
 
     # ── folders ──
 
+    def _folder_ids(self) -> Callable[[str | None], str | None]:
+        """Gives a folder's ID for its path, None for the library root's."""
+        folders = cache(self._store.folders)
+        return lambda path: folders().get(path, {}).get("id") if path else None
+
     def _folder_path(self, folder_id: str | None, error_prefix: str) -> str:
         """The folder's path, "" for the library root, once it is there."""
         if folder_id in (None, "", "root"):
             return ""
-        if folder_id not in self._store.folders():
-            raise PageIndexAPIError(
-                f"{error_prefix}: Folder not found: {folder_id!r}.", status_code=404)
-        return folder_id
+        for path, row in self._store.folders().items():
+            if row["id"] == folder_id:
+                return path
+        raise PageIndexAPIError(
+            f"{error_prefix}: Folder not found: {folder_id!r}.", status_code=404)
 
     def create_folder(self, name: str, description: str | None = None,
                       parent_folder_id: str | None = None) -> dict[str, Any]:
         prefix = "Failed to create folder"
+        with self._store.lock():
+            path = self._folder_named(name, parent_folder_id, prefix)
+            if path in self._store.folders():
+                raise PageIndexAPIError(
+                    f"{prefix}: {path!r} already exists.", status_code=400)
+            folder_id = "fld-" + uuid.uuid4().hex
+            self._store.create_folder(path, {"id": folder_id, "description": description})
+        return {"folder": next(folder for folder in self.list_folders()["folders"]
+                               if folder["id"] == folder_id)}
+
+    def _folder_named(self, name: str, parent_folder_id: str | None, prefix: str) -> str:
+        """The path of a folder of that name in the parent folder."""
         try:
             name = validate_folder_name(name)
         except ValueError as e:
             raise PageIndexAPIError(f"{prefix}: {e}") from e
+        path = "/".join(filter(None, (self._folder_path(parent_folder_id, prefix), name)))
+        if path == "root":
+            raise PageIndexAPIError(f'{prefix}: "root" names the library root.')
+        return path
+
+    def update_folder(self, folder_id: str, name: str | None = None,
+                      description: str | None = None,
+                      parent_folder_id: str | None = None) -> dict[str, Any]:
+        """``parent_folder_id`` is "root" for the library root."""
+        prefix = "Failed to update folder"
         with self._store.lock():
-            parent = self._folder_path(parent_folder_id, prefix)
-            path = f"{parent}/{name}" if parent else name
-            if path == "root":
-                raise PageIndexAPIError(
-                    f'{prefix}: "root" names the library root.')
-            if path in self._store.folders():
-                raise PageIndexAPIError(
-                    f"{prefix}: {path!r} already exists.", status_code=400)
-            self._store.create_folder(path)
+            source = self._folder_path(folder_id, prefix)
+            if not source:
+                raise PageIndexAPIError(f"{prefix}: the library root is not a folder.")
+            id_of = self._folder_ids()
+            parent, _, old_name = source.rpartition("/")
+            target = source if name is parent_folder_id is None else self._folder_named(
+                old_name if name is None else name,
+                id_of(parent) if parent_folder_id is None else parent_folder_id, prefix)
+            row = self._store.folders()[source]
+            if target != source:
+                if _in_folder(target, source, True):
+                    raise PageIndexAPIError(
+                        f"{prefix}: a folder cannot be moved into itself.", status_code=400)
+                if target in self._store.folders():
+                    raise PageIndexAPIError(
+                        f"{prefix}: {target!r} already exists.", status_code=409)
+                self._store.move_folder(source, target)
             if description is not None:
-                self._store.save_folder_details(
-                    {**self._store.folder_details(), path: {"description": description}})
-        return {"folder": next(folder for folder in self.list_folders()["folders"]
-                               if folder["id"] == path)}
+                row = {**row, "description": description}
+                self._store.save_folder(target, row)
+        return {"folder": {
+            "id": folder_id, "name": target.rpartition("/")[2],
+            "description": row.get("description"),
+            "parent_folder_id": id_of(parent) if parent_folder_id is None else (
+                None if parent_folder_id == "root" else parent_folder_id)}}
+
+    def move_collection_folder(self, collection_id: str, path: str,
+                               new_path: str) -> dict[str, Any]:
+        prefix = "Failed to update folder"
+        source, target = (_collection_path(one, prefix) for one in (path, new_path))
+        if not source or not target:
+            raise PageIndexAPIError(
+                f"{prefix}: a collection's top is not a folder.", status_code=400)
+        with self._store.lock():
+            self._require_collection(collection_id, prefix)
+            documents = sum(_in_folder(_path(meta).rpartition("/")[0], source, True)
+                            for meta in self._documents_in(collection_id))
+            if not documents:
+                raise PageIndexAPIError(
+                    f"{prefix}: no folder at path {source!r} in this collection.",
+                    status_code=404)
+            if target != source:
+                if _in_folder(target, source, True):
+                    raise PageIndexAPIError(
+                        f"{prefix}: a folder cannot be moved into itself.", status_code=400)
+                self._place(collection_id, target, "", prefix)
+                self._store.move_folder(source, target, collection_id)
+        return {"collection_id": collection_id, "path": target,
+                "document_count": documents}
 
     def list_folders(self, parent_folder_id: str | None = None) -> dict[str, Any]:
         parent = self._folder_path(parent_folder_id, "Failed to list folders")
-        paths = self._store.folders()
-        details = self._store.folder_details()
+        rows = self._store.folders()
         files = Counter(meta.get("folderId") for meta in self._store.list_metas())
-        children = Counter(path.rpartition("/")[0] for path in paths)
+        children = Counter(path.rpartition("/")[0] for path in rows)
+        id_of = self._folder_ids()
         folders = [{
-            "id": path,
+            "id": row["id"],
             "name": path.rpartition("/")[2],
-            "description": details.get(path, {}).get("description"),
-            "parent_folder_id": path.rpartition("/")[0] or None,
+            "description": row.get("description"),
+            "parent_folder_id": id_of(path.rpartition("/")[0]),
             "created_at": None,
             "updated_at": None,
             "file_count": files[path],
             "children_count": children[path],
-        } for path in paths
+        } for path, row in rows.items()
             if parent_folder_id is None or path.rpartition("/")[0] == parent]
         return {"folders": folders, "total": len(folders)}
 
@@ -864,12 +933,7 @@ class LocalAPI:
                             for meta in self._store.list_metas())
             folders = sum(_in_folder(path, folder, True) for path in self._store.folders())
             self._store.delete_folder(folder)
-            details = self._store.folder_details()
-            left = {path: row for path, row in details.items()
-                    if not _in_folder(path, folder, True)}
-            if left != details:
-                self._store.save_folder_details(left)
-        return {"folder_id": folder, "deleted": True, "deleted_documents": documents,
+        return {"folder_id": folder_id, "deleted": True, "deleted_documents": documents,
                 "deleted_folders": folders, "surviving_folders": 0}
 
     # ── collections ──
@@ -911,20 +975,40 @@ class LocalAPI:
 
     def create_collection(self, name: str,
                           description: str | None = None) -> dict[str, Any]:
-        prefix = "Failed to create collection"
+        with self._store.lock():
+            collection_id = "col-" + uuid.uuid4().hex
+            row = {"name": self._collection_name(
+                name, collection_id, "Failed to create collection"),
+                "description": description}
+            self._store.save_collection(collection_id, {**row, "createdAt": _now_iso()})
+        return {"collection": {"id": collection_id, **row}}
+
+    def update_collection(self, collection_id: str, name: str | None = None,
+                          description: str | None = None) -> dict[str, Any]:
+        prefix = "Failed to update collection"
+        with self._store.lock():
+            self._require_collection(collection_id, prefix)
+            row = dict(self._store.collections()[collection_id])
+            if name is not None:
+                row["name"] = self._collection_name(name, collection_id, prefix)
+            if description is not None:
+                row["description"] = description
+            self._store.save_collection(collection_id, row)
+        return {"collection": {"id": collection_id, "name": row["name"],
+                               "description": row["description"]}}
+
+    def _collection_name(self, name: str, collection_id: str, error_prefix: str) -> str:
+        """``name`` as the collection takes it, once no other collection has it."""
         name = name.strip()
         if not 1 <= len(name) <= 255:
             raise PageIndexAPIError(
-                f"{prefix}: name must be 1-255 characters.", status_code=400)
-        with self._store.lock():
-            if name.casefold() in map(str.casefold, self.collection_names().values()):
-                raise PageIndexAPIError(
-                    f"{prefix}: A collection with this name already exists.",
-                    status_code=409)
-            collection_id = "col-" + uuid.uuid4().hex
-            row = {"name": name, "description": description}
-            self._store.save_collection(collection_id, {**row, "createdAt": _now_iso()})
-        return {"collection": {"id": collection_id, **row}}
+                f"{error_prefix}: name must be 1-255 characters.", status_code=400)
+        if any(other.casefold() == name.casefold()
+               for key, other in self.collection_names().items() if key != collection_id):
+            raise PageIndexAPIError(
+                f"{error_prefix}: A collection with this name already exists.",
+                status_code=409)
+        return name
 
     def collection_names(self) -> dict[str, str]:
         """Each collection's name, by its id."""
@@ -960,7 +1044,7 @@ class LocalAPI:
 
     def _declared(self, collection_id: str | None) -> dict | None:
         """The fields declared for a collection, or for the library."""
-        row = (self._store.folder_details().get("", {}) if collection_id is None
+        row = (self._store.details() if collection_id is None
                else self._store.collections()[collection_id])
         return row.get("fields")
 
@@ -969,7 +1053,7 @@ class LocalAPI:
         that are described in one way everywhere."""
         collections = self._store.collections()
         said: dict[str, set[str]] = {}
-        for row in ([*collections.values(), self._store.folder_details().get("", {})]
+        for row in ([*collections.values(), self._store.details()]
                     if collection_id is None else [collections[collection_id]]):
             for key, field in row.get("fields", {}).items():
                 if field.get("description"):
@@ -990,8 +1074,7 @@ class LocalAPI:
                     f"{error_prefix}: a local folder has no metadata fields of its own. "
                     'Pass folder_id="root", for every document that is in no '
                     "collection, or a collection_id.", status_code=400)
-            details = self._store.folder_details()
-            row = details.get("", {})
+            row = self._store.details()
             documents = [meta for meta in self._store.list_metas()
                          if not meta.get("collectionId")]
         if fields is not None and "fields" in row:
@@ -1004,7 +1087,7 @@ class LocalAPI:
         if collection_id is not None:
             self._store.save_collection(collection_id, row)
         else:
-            self._store.save_folder_details({**details, "": row})
+            self._store.save_details(row)
         return documents
 
     def create_metadata_schema(self, folder_id: str | None = None,
@@ -1037,7 +1120,8 @@ class LocalAPI:
                           **fields.get(key, {})} for key, field in declared.items()}})}
         folder = self._folder_path(folder_id, prefix)
         fields = self._declared(None)
-        return {**owner, "workspace_id": folder.partition("/")[0] or "root",
+        return {**owner,
+                "workspace_id": self._folder_ids()(folder.partition("/")[0]) or "root",
                 "inherited": bool(folder),
                 "schema": None if fields is None else {"fields": fields}}
 

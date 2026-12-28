@@ -12,7 +12,8 @@ import pytest
 from PyPDF2 import PdfReader, PdfWriter
 
 from conftest import build_pdf, exit_code_in_forked_child
-from pageindex import PageIndexAPIError, PageIndexClient, agent_tools, pagedb_store
+from pageindex import (PageIndexAPIError, PageIndexClient, agent_tools, local_store,
+                       pagedb_store)
 from pageindex.agent_tools import _tool_specs, call_tool
 from pageindex.flash import page_index_flash
 from pageindex.local_api import LocalAPI
@@ -110,7 +111,7 @@ def test_a_library_from_before_pdfs_were_kept(kind, client, tmp_path, caplog):
         "metadata": None, "mode": "flash"}, TREE,
         [{"page_index": page, "markdown": "The harvest of apples"} for page in range(1, 9)])
     client.create_folder("Archive")
-    client.update_document("pi-old", folder_id="Archive")
+    client.update_document("pi-old", path="Archive/")
     found = _run(client, "search_documents", questions=["apple"], path="Archive")
     assert _paths(found["results"][0]) == ["Archive/old.pdf"]
     text = _run(client, "read_pages", mode="text", path="Archive/old.pdf", pages="1-8")
@@ -148,7 +149,7 @@ def _library(client):
     return (documents, [client._api._store.get_tree(document["id"])
                         for document in documents],
             client.list_folders(), client.list_collections(),
-            client._api._store.folder_details())
+            client._api._store.folders(), client._api._store.details())
 
 
 def test_a_json_library_is_converted_whole(json_client, tmp_path):
@@ -293,44 +294,239 @@ def test_what_is_kept_of_a_document(client, submit):
 # ── folders ──
 
 def test_folders(client, submit):
-    assert client.create_folder("Research")["folder"]["id"] == "Research"
-    inner = client.create_folder("2024", parent_folder_id="Research")["folder"]
-    assert (inner["id"], inner["name"], inner["parent_folder_id"]) == (
-        "Research/2024", "2024", "Research")
-    client.create_folder("Research 2")
-    for name, options, said in (("2024", {"parent_folder_id": "Research"}, "already exists"),
+    research = client.create_folder("Research")["folder"]["id"]
+    inner = client.create_folder("2024", parent_folder_id=research)["folder"]
+    assert (inner["name"], inner["parent_folder_id"]) == ("2024", research)
+    other = client.create_folder("Research 2")["folder"]["id"]
+    assert len({research, inner["id"], other}) == 3
+    for name, options, said in (("2024", {"parent_folder_id": research}, "already exists"),
                                 ("x", {"parent_folder_id": "Nowhere"}, "Folder not found"),
                                 ("root", {}, "library root")):
         with pytest.raises(PageIndexAPIError, match=said):
             client.create_folder(name, **options)
 
-    top, deep = submit("top.pdf"), submit("deep.pdf", folder_id="Research/2024")
-    beside = submit("beside.pdf", folder_id="Research 2")
-    assert client.get_document(deep)["folderId"] == "Research/2024"
+    top, deep = submit("top.pdf"), submit("deep.pdf", folder_id=inner["id"])
+    beside = submit("beside.pdf", folder_id=other)
+    assert client.get_document(deep)["folderId"] == inner["id"]
     assert client.get_document_path(deep) == "Research/2024/deep.pdf"
-    assert client.get_folder_id("Research/2024") == "Research/2024"
-    assert client.get_folder_path("Research/2024") == "Research/2024"
+    assert client.get_folder_id("Research/2024") == inner["id"]
+    assert client.get_folder_path(inner["id"]) == "Research/2024"
 
     def listed(**scope):
         return {row["id"] for row in client.list_documents(**scope)["documents"]}
     assert listed() == {top, deep, beside}
     assert listed(folder_id="root") == {top}
-    assert listed(folder_id="Research") == set()
-    assert listed(folder_id="Research", recursive=True) == {deep}
+    assert listed(folder_id=research) == set()
+    assert listed(folder_id=research, recursive=True) == {deep}
     assert {row["id"]: (row["file_count"], row["children_count"])
             for row in client.list_folders()["folders"]} == {
-        "Research": (0, 1), "Research/2024": (1, 0), "Research 2": (1, 0)}
-    assert [row["id"] for row in client.list_folders("Research")["folders"]] == [
-        "Research/2024"]
+        research: (0, 1), inner["id"]: (1, 0), other: (1, 0)}
+    assert [row["id"] for row in client.list_folders(research)["folders"]] == [
+        inner["id"]]
 
-    client.update_document(top, folder_id="Research")
+    assert client.update_document(top, folder_id=research)["folderId"] == research
     assert client.get_document_path(top) == "Research/top.pdf"
-    assert client.delete_folder("Research") == {
-        "folder_id": "Research", "deleted": True, "deleted_documents": 2,
+    assert client.delete_folder(research) == {
+        "folder_id": research, "deleted": True, "deleted_documents": 2,
         "deleted_folders": 2, "surviving_folders": 0}
     assert listed() == {beside}
     with pytest.raises(PageIndexAPIError, match="Folder not found"):
-        client.delete_folder("Research")
+        client.delete_folder(research)
+
+
+def test_a_folder_is_renamed_and_moved_with_what_is_in_it(client, submit, tmp_path):
+    year = client.create_folder("Research/2024", "This year's")["folder"]
+    inner = client.create_folder("Research/2024/Q1", "The first")["folder"]
+    for path in ("Research 2", "Archive", "Research/2024 b"):
+        client.create_folder(path)
+    deep, beside = submit("deep.pdf", path="Research/2024/Q1/"), submit("b.pdf", path="Research 2/")
+
+    def folders():
+        return {row["path"]: (row["id"], row["description"], row["document_count"])
+                for row in client.list_folders()["folders"]
+                if row["id"] in (year["id"], inner["id"])}
+
+    renamed = client.update_folder(path="Research/2024", new_path="Research/2023")
+    assert renamed == {"folder": {
+        "id": year["id"], "name": "2023", "description": "This year's",
+        "parent_folder_id": year["parent_folder_id"]}}
+    client.update_folder(year["id"], new_path="/Archive/2023/", description="Last year's")
+    client = PageIndexClient(storage_path=str(tmp_path / "store"))
+    assert folders() == {"Archive/2023": (year["id"], "Last year's", 1),
+                         "Archive/2023/Q1": (inner["id"], "The first", 1)}
+    assert client.get_document(deep)["folderId"] == inner["id"]
+    assert client.get_document_path(deep) == "Archive/2023/Q1/deep.pdf"
+    assert client.get_document_id("Archive/2023/Q1/deep.pdf") == deep
+    assert client.get_document_path(beside) == "Research 2/b.pdf"
+    assert client.update_folder(year["id"], description="")["folder"]["description"] == ""
+    client.update_folder(path="Archive", new_path="Archive")  # where it is
+
+    before = client.list_folders()
+    for place, status, said in (
+            ({"path": "Archive/2023", "new_path": "Research 2"}, 409, "'Research 2' already"),
+            ({"path": "Archive", "new_path": "Archive/2023/Archive"}, 400, "into itself"),
+            ({"path": "Archive/2023", "new_path": "Nowhere/2023"}, 404, "No folder at path"),
+            ({"path": "Nowhere", "new_path": "Here"}, 404, "No folder at path"),
+            ({"path": "Archive", "new_path": "root"}, None, "library root"),
+            ({"path": "/", "new_path": "Here"}, 400, "the library itself")):
+        with pytest.raises(PageIndexAPIError, match=said) as raised:
+            client.update_folder(**place)
+        assert raised.value.status_code == status
+    assert client.list_folders() == before
+
+    # What is made where it was is another folder.
+    assert client.create_folder("Research/2024")["folder"]["id"] != year["id"]
+
+
+def test_a_folder_of_a_collection_is_renamed_and_moved(client, submit):
+    papers = client.create_collection("Papers")["collection"]["id"]
+    others = client.create_collection("Others")["collection"]["id"]
+    client.create_folder("2024")
+    moved, beside, other = (
+        submit(collection_id=papers, path="2024/Q1/a.pdf"),
+        submit(collection_id=papers, path="2024 b/a.pdf"),
+        submit(collection_id=others, path="2024/Q1/a.pdf"))
+
+    def move(path, new_path):
+        return client.update_folder(path=path, new_path=new_path, collection_id=papers)
+    assert move("2024", "Reports/2023/") == {
+        "collection_id": papers, "path": "Reports/2023", "document_count": 1}
+    assert [client.get_document(one)["path"] for one in (moved, beside, other)] == [
+        "Reports/2023/Q1/a.pdf", "2024 b/a.pdf", "2024/Q1/a.pdf"]
+    move("Reports/2023/Q1", "Q1")
+    assert [row["path"] for row in client.list_folders(collection_id=papers)["folders"]] == [
+        "2024 b", "Q1"]
+    submit(collection_id=papers, path="Reports.pdf")
+
+    for path, new_path, status, said in (
+            ("Q1", "2024 b", 409, "is a folder"), ("Q1", "Reports.pdf", 409, "a document"),
+            ("Q1", "Reports.pdf/in", 409, "cannot hold one"), ("Q1", "Q1/in", 400, "itself"),
+            ("Reports", "R", 404, "no folder at path"), ("Q1", "/", 400, "not a folder")):
+        with pytest.raises(PageIndexAPIError, match=said) as raised:
+            move(path, new_path)
+        assert raised.value.status_code == status
+    with pytest.raises(PageIndexAPIError, match="has a path and no more"):
+        client.update_folder(path="Q1", collection_id=papers, description="x")
+    assert client.get_document(moved)["path"] == "Q1/a.pdf"
+
+
+def test_a_folder_move_that_fails_midway_is_undone(json_client, tmp_path, monkeypatch):
+    client, pdf = json_client, tmp_path / "report.pdf"
+    pdf.write_bytes(build_pdf([TEXT, CHART]))
+    papers = client.create_collection("Papers")["collection"]["id"]
+    client.create_folder("Old")
+    for _ in range(2):
+        client.submit_document(str(pdf), path="Old/")
+        client.submit_document(str(pdf), path="Old/", collection_id=papers)
+    write = local_store._write_json_atomic
+
+    for scope in ({}, {"collection_id": papers}):
+        before, moved = _library(client), []
+
+        def full(path, data, moved=moved):
+            if path.name == "doc.json" and "New" in (data["folderId"], data.get("path", "")[:3]):
+                if moved:
+                    raise OSError("No space left on device")
+                moved.append(path)
+            write(path, data)
+        monkeypatch.setattr(local_store, "_write_json_atomic", full)
+        with pytest.raises(OSError, match="No space"):
+            client.update_folder(path="Old", new_path="New", **scope)
+        monkeypatch.undo()
+        assert moved and _library(client) == before
+        client.update_folder(path="Old", new_path="New", **scope)
+        assert [d["path"] for d in client.list_documents(
+            path="New", **scope)["documents"]] == ["New/report_1.pdf", "New/report.pdf"]
+
+
+def test_what_pagedb_has_no_room_for_is_an_error_of_this_package(kind, client, submit):
+    if kind == "json":
+        pytest.skip("a JSON library keeps a folder and a document of one path")
+    client.create_folder("2024")
+    client.create_folder("taken.pdf")
+    submit("a.pdf", path="2024/")
+    moved = submit("b.pdf", path="2024/")
+    accent, letters = "Caf\u00e9", "Cafe\u0301"
+    client.create_collection(accent)
+    papers = client.create_collection("Papers")["collection"]["id"]
+    before = client.list_folders(), client.list_collections(), client.list_documents()
+    for refused, said in (
+            (lambda: client.create_folder("2024/a.pdf"), "2024/a.pdf is a document"),
+            (lambda: client.update_folder(path="taken.pdf", new_path="2024/a.pdf"),
+             "2024/a.pdf is a document"),
+            (lambda: submit("taken.pdf"), "taken.pdf is a folder"),
+            (lambda: client.create_collection(letters), "a collection named"),
+            (lambda: client.update_collection(papers, name=letters), "a collection named")):
+        with pytest.raises(PageIndexAPIError, match=said) as raised:
+            refused()
+        assert raised.value.status_code == 409
+    assert before == (
+        client.list_folders(), client.list_collections(), client.list_documents())
+    assert client.get_document_path(moved) == "2024/b.pdf"
+
+
+def test_the_folders_another_program_made_have_ids(kind, tmp_path):
+    if kind == "json":
+        pytest.skip("only PageDB libraries are shared")
+    import pagedb
+    theirs = pagedb.PageDB(tmp_path / "store" / "pagedb" / "documents").create_collection(
+        "documents")
+    theirs.create_folder("Research/2024")
+    client = PageIndexClient(storage_path=str(tmp_path / "store"))
+    research, year = (client.get_folder_id(path) for path in ("Research", "Research/2024"))
+    assert client.get_folder_path(year) == "Research/2024"
+    client.update_folder(research, new_path="Archive")
+    theirs.create_folder("Research/2024")
+    assert client.get_folder_path(year) == "Archive/2024"
+    ids = [row["id"] for row in client.list_folders()["folders"]]
+    assert len(set(ids)) == 4 and research in ids
+
+
+def test_the_collections_another_program_made(kind, tmp_path):
+    if kind == "json":
+        pytest.skip("only PageDB libraries are shared")
+    import pagedb
+    (tmp_path / "report.pdf").write_bytes(build_pdf([TEXT]))
+    library = pagedb.PageDB(tmp_path / "store" / "pagedb" / "documents")
+    library.create_collection("Papers", metadata={"owner": "Li"}).add_document(
+        tmp_path / "report.pdf", path="2024/report.pdf")
+    client = PageIndexClient(storage_path=str(tmp_path / "store"))
+    listed, = client.list_collections()["collections"]
+    assert (listed["name"], listed["document_count"]) == ("Papers", 1) and listed["created_at"]
+    client.update_collection(listed["id"], description="What we read")
+    inside = client.get_document_id("2024/report.pdf", collection_id=listed["id"])
+    client.update_document(inside, collection_id=listed["id"], path="2025/")
+    theirs, = library.list_collections()
+    assert theirs.list_documents()[0].path == "2025/report.pdf"
+    assert theirs.metadata["owner"] == "Li" and theirs.metadata["description"] == "What we read"
+
+
+def test_a_collection_named_as_the_librarys_folder_is_not_the_library(client, submit):
+    """PageDB has the library's own documents in a collection too, known by that folder."""
+    named = client.create_collection("documents")["collection"]["id"]
+    ours, theirs = submit("a.pdf"), submit("b.pdf", collection_id=named)
+    client.create_folder("2024")
+    listed, = client.list_collections()["collections"]
+    assert (listed["id"], listed["name"], listed["document_count"]) == (named, "documents", 1)
+    assert [row["id"] for row in client.list_documents(folder_id="root")["documents"]] == [ours]
+    assert [row["id"] for row in client.list_documents(collection_id=named)["documents"]] == [
+        theirs]
+    client.delete_collection(named)
+    assert [row["id"] for row in client.list_documents()["documents"]] == [ours]
+    assert client.get_folder_id("2024")
+
+
+def test_a_search_ranks_the_pages_of_all_collections_together(client, submit):
+    papers, notes = (client.create_collection(name)["collection"]["id"]
+                     for name in ("Papers", "Notes"))
+    ids = [submit("a.pdf", ["pears and apples and plums", "The end"]),
+           submit("b.pdf", ["pears pears pears", "The end"], collection_id=papers),
+           submit("c.pdf", ["pears once, then much about something else entirely", "The end"],
+                  collection_id=notes)]
+    first, = client._api.search(["pears"], ids)
+    assert [hit[0] for hit in first] == [ids[1], ids[0], ids[2]]
+    assert client._api.search(["pears"], ids) == [first]  # as it was before all were indexed
+    assert [hit[0] for hit in client._api.search(["pears"], ids[2:])[0]] == ids[2:]
 
 
 def test_a_folder_is_found_by_the_name_it_was_created_with(client, submit):
@@ -347,9 +543,10 @@ def test_a_folder_is_found_by_the_name_it_was_created_with(client, submit):
 
 def test_a_folder_of_the_library_by_its_path(client, submit):
     inner = client.create_folder(" 2024\\Q3/")["folder"]  # its parent too
-    assert (inner["id"], inner["parent_folder_id"]) == ("2024/Q3", "2024")
-    assert client.create_folder("Q4/Oct", parent_folder_id="2024")["folder"]["id"] == (
-        "2024/Q4/Oct")
+    year = client.get_folder_id("2024")
+    assert (client.get_folder_id("2024/Q3"), year) == (inner["id"], inner["parent_folder_id"])
+    october = client.create_folder("Q4/Oct", parent_folder_id=year)["folder"]["id"]
+    assert client.get_folder_path(october) == "2024/Q4/Oct"
     with pytest.raises(PageIndexAPIError, match="already exists"):
         client.create_folder("2024/Q3")
 
@@ -368,7 +565,7 @@ def test_a_folder_of_the_library_by_its_path(client, submit):
             for row in client.list_folders()["folders"]} == {
         "2024": (2, 1), "2024/Q3": (1, 1), "2024/Q4": (0, 0), "2024/Q4/Oct": (0, 0)}
     assert [(row["path"], row["document_count"])
-            for row in client.list_folders("2024")["folders"]] == [
+            for row in client.list_folders(client.get_folder_id("2024"))["folders"]] == [
         ("2024/Q3", 1), ("2024/Q4", 0)]
 
     for call, status, said in (
@@ -453,8 +650,8 @@ def test_collections(client, submit):
     with pytest.raises(PageIndexAPIError, match="already exists") as raised:
         client.create_collection("PAPERS")
     assert raised.value.status_code == 409
-    client.create_folder("Research")
-    outside = submit("outside.pdf", folder_id="Research")
+    research = client.create_folder("Research")["folder"]["id"]
+    outside = submit("outside.pdf", path="Research/")
     inside = submit("inside.pdf", collection_id=filings["id"], metadata={"year": 2024})
 
     # Beside the folders: in neither the root nor a listing of every folder.
@@ -473,7 +670,7 @@ def test_collections(client, submit):
     assert client.get_collection(filings["id"])["metadata_schema"] == {
         "fields": {"year": {"type": "number"}}, "learned": True}
 
-    for call in (lambda: submit(folder_id="Research", collection_id=papers),
+    for call in (lambda: submit(folder_id=research, collection_id=papers),
                  lambda: client.list_documents(folder_id="root", collection_id=papers)):
         with pytest.raises(PageIndexAPIError, match="cannot be combined") as raised:
             call()
@@ -599,7 +796,7 @@ def test_a_document_has_a_path_in_its_collection(client, submit):
 def test_a_document_is_moved_to_any_place(client, submit):
     papers, filings = (client.create_collection(name)["collection"]["id"]
                        for name in ("Papers", "Filings"))
-    client.create_folder("Research/2024")
+    year = client.create_folder("Research/2024")["folder"]
     moved = submit("a.pdf", metadata={"year": 2024})
 
     def move(doc_id=moved, **place):
@@ -613,7 +810,7 @@ def test_a_document_is_moved_to_any_place(client, submit):
         return [row["path"] for row in client.list_folders(collection_id=papers)["folders"]]
 
     # In the library, and into a collection and about it.
-    assert move(path="Research/2024/") == (None, "Research/2024", "Research/2024/a.pdf")
+    assert move(path="Research/2024/") == (None, year["id"], "Research/2024/a.pdf")
     assert move(path="/") == (None, None, "a.pdf")
     assert move(collection_id=papers) == (papers, None, "a.pdf")
     assert move(collection_id=papers, path="2024/Q1/") == (papers, None, "2024/Q1/a.pdf")
@@ -628,7 +825,7 @@ def test_a_document_is_moved_to_any_place(client, submit):
     assert move(collection_id=filings, path="/") == (filings, None, "b.pdf")
     assert folders() == []
     assert client.update_document(moved, path="Research/") == {
-        "doc_id": moved, "metadata": {"year": 2024}, "folderId": "Research",
+        "doc_id": moved, "metadata": {"year": 2024}, "folderId": year["parent_folder_id"],
         "collectionId": None, "path": "Research/b.pdf"}
     assert client.list_documents(collection_id=filings)["total"] == 0
     assert [d["id"] for d in client.list_documents(path="Research")["documents"]] == [moved]
@@ -674,16 +871,36 @@ def test_a_moved_documents_metadata_fits_the_place_it_goes_to(client, submit):
         "collectionId": papers, "path": "a.pdf"}
 
 
+def test_a_collection_is_renamed(client, submit):
+    papers = client.create_collection("Papers", "What we read")["collection"]["id"]
+    client.create_collection("Filings")
+    inside = submit("a.pdf", collection_id=papers, metadata={"year": 2024})
+    before = client.get_collection(papers)
+    assert client.update_collection(papers, name=" 论文 ") == {
+        "collection": {"id": papers, "name": "论文", "description": "What we read"}}
+    client.update_collection(papers, description="On rice")
+    assert client.get_collection(papers) == {**before, "name": "论文", "description": "On rice"}
+    assert client.get_collection_id("论文") == papers
+    assert client.get_document(inside)["collectionId"] == papers
+    for collection_id, name, status in ((papers, "filings", 409), (papers, " ", 400),
+                                        ("col-none", "x", 404)):
+        with pytest.raises(PageIndexAPIError, match="Failed to update coll") as raised:
+            client.update_collection(collection_id, name=name)
+        assert raised.value.status_code == status
+    client.update_collection(papers, name="papers")
+    client.update_collection(papers, name="Papers")  # its own name, in another case
+
+
 def test_a_folder_keeps_its_description(client):
     created = client.create_folder("Research", "Papers to read")["folder"]
-    client.create_folder("2024", "This year's", parent_folder_id="Research")
+    client.create_folder("Research/2024", "This year's")
     client.create_folder("Old")
     assert created["description"] == "Papers to read"
-    assert {row["id"]: row["description"] for row in client.list_folders()["folders"]} == {
+    assert {row["path"]: row["description"] for row in client.list_folders()["folders"]} == {
         "Research": "Papers to read", "Research/2024": "This year's", "Old": None}
-    client.delete_folder("Research")
+    client.delete_folder(path="Research")
     client.create_folder("Research")
-    client.create_folder("2024", parent_folder_id="Research")
+    client.create_folder("Research/2024")
     assert {row["description"] for row in client.list_folders()["folders"]} == {None}
 
 
@@ -729,17 +946,17 @@ def test_a_collection_takes_only_the_fields_declared_for_it(client, submit):
 
 
 def test_documents_in_no_collection_take_only_the_librarys_fields(client, submit, tmp_path):
-    client.create_folder("A", "The A's")
-    client.create_folder("in", parent_folder_id="A")
+    a = client.create_folder("A", "The A's")["folder"]["id"]
+    inner = client.create_folder("A/in")["folder"]["id"]
     papers = client.create_collection("Papers")["collection"]["id"]
     metadata = {"year": 2023, "other": "x"}
-    docs = {place: submit(f"{place[-1:] or 'top'}.pdf", folder_id=place or None,
+    docs = {place: submit(f"{place[-1:] or 'top'}.pdf", path=f"{place}/",
                           metadata=metadata) for place in ("", "A", "A/in")}
     docs["col"] = submit("col.pdf", collection_id=papers, metadata=metadata)
     assert client.get_metadata_schema("root") == {
         "folder_id": "root", "workspace_id": "root", "inherited": False, "schema": None}
     # As a cloud folder can have: here a folder only keeps documents in order.
-    for folder in ("A", "A/in"):
+    for folder in (a, inner):
         for call in (lambda: client.create_metadata_schema(folder, YEAR),
                      lambda: client.delete_metadata_schema(folder)):
             with pytest.raises(PageIndexAPIError, match="no metadata fields of its own") as raised:
@@ -750,24 +967,24 @@ def test_documents_in_no_collection_take_only_the_librarys_fields(client, submit
         "folder_id": "root", "schema": {"fields": YEAR}}
     assert [place for place, doc in docs.items()
             if "other" in client.get_document(doc)["metadata"]] == ["col"]
-    assert client.get_metadata_schema("A/in") == {
-        "folder_id": "A/in", "workspace_id": "A", "inherited": True,
+    assert client.get_metadata_schema(inner) == {
+        "folder_id": inner, "workspace_id": a, "inherited": True,
         "schema": {"fields": YEAR}}
     assert client.list_folders()["folders"][0]["description"] == "The A's"
     again = PageIndexClient(storage_path=str(tmp_path / "store"))
     for call, said in (
             (lambda: submit("n.pdf", metadata={"open": True}), "unknown metadata field"),
-            (lambda: submit("n.pdf", folder_id="A/in", metadata={"open": True}), "unknown"),
+            (lambda: submit("n.pdf", folder_id=inner, metadata={"open": True}), "unknown"),
             (lambda: again.update_document(docs["A"], metadata={"year": "x"}), "expected")):
         with pytest.raises(PageIndexAPIError, match=said) as raised:
             call()
         assert raised.value.status_code == 400
     # From folder to folder the fields are the same.
-    assert client.update_document(docs["A"], folder_id="A/in")["folderId"] == "A/in"
+    assert client.update_document(docs["A"], folder_id=inner)["folderId"] == inner
 
     assert client.delete_metadata_schema("root") == {"folder_id": "root", "deleted": True}
     assert client.get_document(docs["A/in"])["metadata"] == {"year": 2023}
-    submit("n.pdf", folder_id="A", metadata=metadata)
+    submit("n.pdf", path="A/", metadata=metadata)
 
 
 def test_what_declares_no_fields(client):
@@ -793,8 +1010,9 @@ def test_the_metadata_of_a_document_another_program_added(kind, tmp_path):
     import pagedb
     path = tmp_path / "theirs.pdf"
     path.write_bytes(build_pdf([TEXT]))
-    pagedb.PageDB(tmp_path / "store" / "pagedb").create_collection(
-        "documents").add_document(path, metadata={"team": "x", "size": 3}).set_outline(
+    library = pagedb.PageDB(tmp_path / "store" / "pagedb" / "documents")
+    library.create_collection("documents").add_document(
+        path, metadata={"team": "x", "size": 3}).set_outline(
             [{"title": "Fruit", "level": 1, "page": 1}, {"title": "Pears", "level": 2, "page": 1}])
     client = PageIndexClient(storage_path=str(tmp_path / "store"))
     theirs = client.get_document_id("theirs.pdf")
@@ -816,7 +1034,7 @@ def test_the_model_is_told_what_fields_and_folders_hold(client, submit):
         "day": {"type": "string", "description": "Signed on"}})
     client.create_metadata_schema(collection_id=papers, fields={
         "day": {"type": "string", "description": "Expires on"}, "by": {"type": "string"}})
-    submit("a.pdf", folder_id="Research", metadata={"year": 2024, "day": "3 May"})
+    submit("a.pdf", path="Research/", metadata={"year": 2024, "day": "3 May"})
     submit("b.pdf", collection_id=papers, metadata={"day": "4 May", "by": "Li"})
 
     def told(**scope):
@@ -827,8 +1045,10 @@ def test_the_model_is_told_what_fields_and_folders_hold(client, submit):
     assert told(collection="Papers") == {"day": "Expires on", "by": None}
     said = agent_tools.library_block(client)
     assert "Fiscal year" in said and "Papers to read" in said
-    assert "Papers to read" in agent_tools.folder_targeting_block(client, "Research")
-    assert "metadata" not in agent_tools.folder_targeting_block(client, "Old")
+    assert "Papers to read" in agent_tools.folder_targeting_block(
+        client, client.get_folder_id("Research"))
+    assert "metadata" not in agent_tools.folder_targeting_block(
+        client, client.get_folder_id("Old"))
 
 
 def test_a_library_may_begin_with_declared_fields(client, submit, tmp_path):
@@ -847,9 +1067,11 @@ def test_a_library_may_begin_with_a_collection(client, tmp_path):
 
 def test_a_list_of_collections_that_cannot_be_read_is_not_written_over(
         kind, client, submit, tmp_path):
+    if kind == "pagedb":
+        pytest.skip("PageDB keeps its collections itself")
     papers = client.create_collection("Papers")["collection"]["id"]
     inside = submit(collection_id=papers)
-    collections = tmp_path / "store" / ("pagedb" if kind == "pagedb" else "") / "collections.json"
+    collections = tmp_path / "store" / "collections.json"
     whole = collections.read_bytes()
     collections.write_bytes(whole[:-3])
     for change in (lambda: client.create_collection("New"), client.list_collections,
@@ -945,7 +1167,7 @@ def test_a_collection_keeps_a_metadata_key_to_one_type(client, submit):
 def test_documents_by_metadata(client, submit):
     client.create_folder("Old")
     submit("a.pdf", metadata={"year": 2024, "by": "Li", "open": True, "tags": ["x", "y"]})
-    submit("b.pdf", folder_id="Old", metadata={"year": 2019, "by": "Ada"})
+    submit("b.pdf", path="Old/", metadata={"year": 2019, "by": "Ada"})
     submit("c.pdf")
     papers = client.create_collection("Papers")["collection"]["id"]
     submit("d.pdf", collection_id=papers, metadata={"year": 2024})
@@ -985,7 +1207,7 @@ def test_the_tools_pick_documents_by_metadata(client, submit):
     client.create_folder("Old")
     submit("b.pdf", metadata={"company": "3M", "year": 2024, "tags": ["x", "y", "x"]})
     submit("A.pdf", [TEXT, CHART, TEXT], metadata={"company": "3M", "year": "2021"})
-    submit("c.pdf", folder_id="Old", metadata={"company": "Apple", "year": 2019})
+    submit("c.pdf", path="Old/", metadata={"company": "Apple", "year": 2019})
     submit("d.pdf", metadata={"note": "n" * 200})
     papers = client.create_collection("Papers")["collection"]["id"]
     submit("e.pdf", collection_id=papers, metadata={"topic": "rice"})
@@ -1072,8 +1294,8 @@ def test_a_field_whose_lists_are_all_empty_is_one_to_filter_by(client, submit):
 def test_library_context(client, submit):
     assert client.library_context() == "The library holds 0 document(s)."
     client.create_folder("Research")
-    client.create_folder("2024", parent_folder_id="Research")
-    submit("a.pdf", folder_id="Research/2024",
+    client.create_folder("Research/2024")
+    submit("a.pdf", path="Research/2024/",
            metadata={"company": "3M", "year": 2024})
     submit("b.pdf", metadata={"company": "Apple", "year": 2019, "tags": ["x"],
                               "draft": True})
@@ -1172,7 +1394,7 @@ def test_the_tools_in_a_collection(client, submit):
 def test_the_tools_in_the_folders_of_a_collection(client, submit):
     filings = client.create_collection("Filings")["collection"]["id"]
     client.create_folder("2024")
-    submit("outside.pdf", ("apples outside", CHART), folder_id="2024")
+    submit("outside.pdf", ("apples outside", CHART), path="2024/")
     for path in ("readme.pdf", "2023/summary.pdf", "2024/Q3/report.pdf",
                  "2024/Q4/report.pdf"):
         submit("a.pdf", (f"apples of {path}", CHART), collection_id=filings, path=path)
@@ -1276,10 +1498,9 @@ def test_get_folder_structure(client, submit, monkeypatch):
         return {key: value for key, value in answer.items()
                 if key not in ("success", "next_steps")}
     assert tree() == {"path": "", "document_count": 0}
-    for name, parent in (("Research", None), ("2024", "Research"), ("Q1", "Research/2024"),
-                         ("Legal", None)):
-        client.create_folder(name, parent_folder_id=parent)
-    submit(folder_id="Research/2024")
+    for path in ("Research/2024/Q1", "Legal"):
+        client.create_folder(path)
+    submit(path="Research/2024/")
     year = {"path": "Research/2024", "document_count": 1,
             "folders": [{"path": "Research/2024/Q1", "document_count": 0}]}
     assert tree() == {"path": "", "document_count": 1, "folders": [
@@ -1313,7 +1534,7 @@ def test_the_folder_tree_tells_of_the_documents_in_collections(client, submit):
             "next_steps"]["options"] if "list_collections" in option]
 
     client.create_folder("Research")
-    submit(folder_id="Research")
+    submit(path="Research/")
     papers, filings, _ = (client.create_collection(name)["collection"]["id"]
                           for name in ("Papers", "Filings", "Empty"))
     assert told() == []
@@ -1336,21 +1557,19 @@ def test_a_list_of_folders_that_cannot_be_read_is_not_written_over(
     folders.write_bytes(damaged.encode("utf-8", "surrogateescape"))
     before = folders.read_bytes()
     for change in (lambda: client.create_folder("New"), client.list_folders,
-                   lambda: client.delete_folder("Research"),
-                   lambda: submit("in.pdf", folder_id="Research")):
+                   lambda: client.delete_folder(path="Research"),
+                   lambda: submit("in.pdf", path="Research/"), submit):
         with pytest.raises(PageIndexAPIError, match="folders.json"):
             change()
     assert folders.read_bytes() == before
-    # Told only once the document is indexed, it would have cost the model calls.
-    assert client.get_document(submit())["folderId"] is None
 
 
 def test_update_document(client, submit):
     doc_id = submit(metadata={"year": 2025, "draft": True})
-    client.create_folder("Archive")
+    archive = client.create_folder("Archive")["folder"]["id"]
     assert client.update_document(
-        doc_id, metadata={"draft": None, "team": "a"}, folder_id="Archive") == {
-        "doc_id": doc_id, "metadata": {"year": 2025, "team": "a"}, "folderId": "Archive",
+        doc_id, metadata={"draft": None, "team": "a"}, folder_id=archive) == {
+        "doc_id": doc_id, "metadata": {"year": 2025, "team": "a"}, "folderId": archive,
         "collectionId": None, "path": "Archive/report.pdf"}
     document = client.get_document(doc_id)
     assert document["metadata"] == {"year": 2025, "team": "a"}
@@ -1366,9 +1585,9 @@ def test_update_document(client, submit):
 
 def test_list_documents(client, submit):
     client.create_folder("Research")
-    client.create_folder("2024", parent_folder_id="Research")
+    client.create_folder("Research/2024")
     submit("top.pdf")
-    submit("deep.pdf", folder_id="Research/2024")
+    submit("deep.pdf", path="Research/2024/")
     top = _run(client, "list_documents")
     assert _paths(top) == ["top.pdf"]
     assert top["folders"] == [{"path": "Research", "document_count": 1}]
@@ -1386,7 +1605,7 @@ def test_list_documents(client, submit):
 
 def test_a_mistyped_folder_path_is_answered_with_the_nearest_folders(client, submit):
     client.create_folder("Clients")
-    client.create_folder("Acme", parent_folder_id="Clients")
+    client.create_folder("Clients/Acme")
     mine = submit("mine.pdf")
     for name, more in (("list_documents", {}), ("get_folder_structure", {}),
                        ("search_documents", {"questions": ["apple"]})):
@@ -1415,7 +1634,7 @@ def test_a_document_without_a_description_is_listed_with_its_beginning(client, s
 
 def test_a_chat_held_to_some_documents_sees_only_those(client, submit):
     client.create_folder("Research")
-    mine = submit("mine.pdf", folder_id="Research")
+    mine = submit("mine.pdf", path="Research/")
     submit("other.pdf")
 
     def scoped(name, **arguments):
@@ -1431,7 +1650,7 @@ def test_a_chat_held_to_some_documents_sees_only_those(client, submit):
 
 def test_search_documents(client, submit):
     client.create_folder("Research")
-    submit("apples.pdf", [TEXT, CHART], folder_id="Research", metadata={"year": 2026})
+    submit("apples.pdf", [TEXT, CHART], path="Research/", metadata={"year": 2026})
     submit("pears.pdf", [CHART, CHART])
     found = _run(client, "search_documents", questions=["the cost of it", "pear", "zebra"])
     costs, pears, zebra = found["results"]
@@ -1647,7 +1866,7 @@ def test_documents_in_languages_without_spaces_are_searched(client, name, questi
 
 def test_a_document_is_named_by_its_file_name_when_no_other_has_it(client, submit):
     client.create_folder("Research")
-    submit("mine.pdf", folder_id="Research")
+    submit("mine.pdf", path="Research/")
     for name, more in (("get_document", {}), ("get_outline", {}), ("read_pages", {"pages": "1"}),
                        ("search_pages", {"questions": ["apples"]}),
                        ("zoom_in", {"page_number": 1, "bbox": [0, 0, 1, 0.5]})):

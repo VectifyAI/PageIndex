@@ -20,11 +20,6 @@ logger = logging.getLogger(__name__)
 
 #: The longest side of a page's picture, the size the cloud's chat sees one at.
 PAGE_SIDE = 1320
-#: The file, beside a store's documents, of its collections: {id: {name, ...}}.
-COLLECTIONS = "collections.json"
-#: The file beside it of what is said of folders: {path: {description}}, and of the
-#: library itself, at the path "": {fields}.
-FOLDER_DETAILS = "folder_details.json"
 
 
 def open_store(storage_path):
@@ -142,14 +137,12 @@ class DocStore:
         self._docs = self._root / "docs"
         self._manifest = self._root / "manifest.json"
         self._folders = self._root / "folders.json"
-        self._collections = self._root / COLLECTIONS
-        self._folder_details = self._root / FOLDER_DETAILS
+        self._collections = self._root / "collections.json"
 
     def exists(self) -> bool:
         """Whether a document, folder or collection is kept here: a "docs" folder may
         be any."""
         return (self._folders.is_file() or self._collections.is_file()
-                or self._folder_details.is_file()
                 or any(self._docs.glob("*/doc.json")))
 
     def _doc_dir(self, doc_id: str) -> Path | None:
@@ -276,13 +269,23 @@ class DocStore:
         return existed
 
     # ── folders: a document's is its meta's folderId, the folder's path ──
-    def folders(self) -> list[str]:
-        """Every folder's path."""
-        return _read_list(self._folders) or []
+    def _rows(self) -> dict[str, dict]:
+        """What is kept of each folder, by its path, and of the library itself, by ""."""
+        return _read_list(self._folders) or {}
 
-    def create_folder(self, path: str) -> None:
+    def _save_rows(self, rows: dict[str, dict]) -> None:
         self._root.mkdir(parents=True, exist_ok=True)
-        _write_json_atomic(self._folders, sorted([*self.folders(), path]))
+        _write_json_atomic(self._folders, dict(sorted(rows.items())))
+
+    def folders(self) -> dict[str, dict]:
+        """Each folder's {"id", "description"} by its path, in order."""
+        return {path: row for path, row in self._rows().items() if path}
+
+    def create_folder(self, path: str, row: dict) -> None:
+        self.save_folder(path, row)
+
+    def save_folder(self, path: str, row: dict) -> None:
+        self._save_rows({**self._rows(), path: row})
 
     def delete_folder(self, path: str) -> None:
         """With every folder and document in it."""
@@ -291,14 +294,39 @@ class DocStore:
         for meta in self.list_metas():
             if inside(meta.get("folderId")):
                 self.delete_document(meta["id"])
-        _write_json_atomic(self._folders, [f for f in self.folders() if not inside(f)])
+        self._save_rows({f: row for f, row in self._rows().items() if not inside(f)})
 
-    def folder_details(self) -> "dict[str, dict]":
-        return _read_list(self._folder_details) or {}
+    def move_folder(self, source: str, target: str,
+                    collection_id: "str | None" = None) -> None:
+        """With everything in it, to ``target``, where no folder is; or, when a file
+        cannot be written, nothing. With ``collection_id``, a folder of the collection."""
+        key = "folderId" if collection_id is None else "path"
 
-    def save_folder_details(self, details: "dict[str, dict]") -> None:
-        self._root.mkdir(parents=True, exist_ok=True)
-        _write_json_atomic(self._folder_details, details)
+        def inside(folder: str | None) -> bool:
+            return f"{folder or ''}/".startswith(f"{source}/")
+
+        def moved(folder: str) -> str:
+            return target + folder[len(source):] if inside(folder) else folder
+
+        def write(metas):
+            for meta in metas:
+                _write_json_atomic(self._docs / meta["id"] / "doc.json", meta)
+        before = [meta for meta in self.list_metas()
+                  if meta.get("collectionId") == collection_id and inside(meta.get(key))]
+        try:
+            write({**meta, key: moved(meta[key])} for meta in before)
+            if collection_id is None:
+                self._save_rows({moved(f): row for f, row in self._rows().items()})
+        except BaseException:
+            write(before)
+            raise
+
+    def details(self) -> dict:
+        """What is kept of the library itself: the {"fields"} of its documents."""
+        return self._rows().get("", {})
+
+    def save_details(self, details: dict) -> None:
+        self.save_folder("", details)
 
     # ── collections: a document's is its meta's collectionId ──
     def collections(self) -> "dict[str, dict]":

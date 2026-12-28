@@ -381,7 +381,9 @@ def _resolve_folder(client, path, allowed_ids: Optional[frozenset] = None,
         folder = _collection_path(path, "path")
         if not folder:
             return "", None
-    paths = [row["path"] for row in client.list_folders(**(scope or {}))["folders"]]
+    rows = client.list_folders(**(scope or {}))["folders"]
+    paths = [row["path"] for row in rows]
+    folder = next((row["path"] for row in rows if row.get("id") == folder), folder)
     if folder in paths:
         return folder, None
     inside = f'collection="{collection}"' if collection is not None else ""
@@ -445,13 +447,12 @@ def _resolve_scope(client, path: str, recursive: bool, collection: Optional[str]
     folder, error = _resolve_folder(client, path, allowed_ids)
     if not folder and (recursive or allowed_ids is not None):
         return {}, error
-    return {"folder_id": folder or "root", "recursive": recursive}, error
+    return {"path": folder or "/", "recursive": recursive}, error
 
 
 def _in_a_folder(scope: dict[str, Any]) -> bool:
     """Whether the scope is one folder, not the top of the library or a collection."""
-    return (scope.get("path", "/") != "/"
-            or scope.get("folder_id", "root") != "root")
+    return scope.get("path", "/") != "/"
 
 
 def _as_filter(client, text: Any, collection: Optional[str],
@@ -871,8 +872,7 @@ def _list_documents(client, path: str = "", folder_id: str = "root",
     if filter not in (None, ""):
         scope["filter"] = _as_filter(client, filter, collection, _allowed_ids)
     # The folder's path, "" for the top.
-    here = scope.get("path", scope.get("folder_id", "root")).strip("/")
-    here = "" if collection is None and here == "root" else here
+    here = scope.get("path", "").strip("/")
     if _allowed_ids is None and not order_by:
         listing = client.list_documents(limit=limit, offset=offset, **scope)
         window, total = listing["documents"], listing["total"]
@@ -1023,7 +1023,7 @@ def _get_folder_structure(client, path: str = "", depth: Optional[int] = None,
         return out
 
     files = client.list_documents(limit=1, **(scope or {
-        "folder_id": folder or "root", "recursive": True}))["total"]
+        "path": folder or "/", "recursive": True}))["total"]
     tree = node(folder, files, levels)
     # What a call that looks into one of these folders takes.
     place = ("" if collection is None else f'collection="{collection}", ') + "path=…"
@@ -2768,10 +2768,10 @@ def folder_targeting_block(client, folder_id) -> Optional[str]:
         raise PageIndexAPIError(
             f"Folder not found or access denied: {folder_id}")
     if not getattr(client, "api_key", None):
-        path = json.dumps(folder_id, ensure_ascii=False)  # a local id is the path
+        path = json.dumps(folder["path"], ensure_ascii=False)
         described = {key: folder[key] for key in ("description",) if folder[key]}
         return (
-            f"The user has specified folder: {folder_id}\n"
+            f"The user has specified folder: {folder['path']}\n"
             + (f"Folder metadata: {json.dumps(described, ensure_ascii=False)}\n"
                if described else "") +
             f"Discover its documents with list_documents(path={path}, "
