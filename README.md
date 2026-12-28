@@ -156,7 +156,7 @@ AMD’s total net revenue was **$34.639 billion in fiscal 2025**, up **$8.854 bi
 | Multimodal understanding | Charts, tables and figures, with `pageindex[pagedb]` | ✓ |
 | [Collections & metadata](https://pageindex.ai/docs/documents/collections) | — | ✓ |
 | [Folders](https://pageindex.ai/docs/documents/folders) | — | ✓ |
-| [MCP server](https://pageindex.ai/docs/sdk/agents#connect-over-mcp) | — | ✓ |
+| [MCP server](https://pageindex.ai/docs/sdk/agents#connect-over-mcp) | On your machine, with `pageindex[pagedb]` | ✓ |
 
 ### Also on PageIndex Cloud
 
@@ -252,6 +252,14 @@ docs = client.list_documents()                  # every indexed document
 ```
 
 To remove a document, call `client.delete_document(doc_id)`.
+
+**Use them from an MCP client.** With `pageindex[pagedb]` installed, `pageindex mcp` lets Claude Code, Codex and other MCP clients read your indexed documents. It runs on your machine over stdio and needs no API key:
+
+```bash
+claude mcp add pageindex-local -- pageindex mcp --storage-path "$PWD/.pageindex"
+```
+
+An MCP client may start the server in another folder, so give the full path. The tools list and search the documents, and read their outlines, page text and page pictures. Search is by words, not meaning. A document submitted without `pageindex[pagedb]` is not included until you submit it again.
 
 A PageIndex tree looks like a table of contents optimized for LLMs and agents:
 

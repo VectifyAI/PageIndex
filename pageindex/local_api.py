@@ -223,6 +223,9 @@ class LocalAPI:
                     "mode": mode,
                     "pagedb": bool(kept),
                 }
+                if kept:
+                    # Before the save: from there on, nothing here may undo it.
+                    self._publish(doc_id, meta["name"], structure)
                 self._store.save_document(
                     doc_id, meta, remove_fields(structure, fields=["text"]), pages)
         except BaseException:
@@ -230,6 +233,14 @@ class LocalAPI:
                 self.pages.delete(doc_id)
             raise
         return {"doc_id": doc_id, "name": meta["name"], "usage": usage}
+
+    def _publish(self, doc_id: str, name: str, structure: list) -> None:
+        try:
+            self.pages.publish(doc_id, name, structure)
+        except Exception as e:
+            # Only `pageindex mcp` reads these; the client has its own.
+            warnings.warn(f"{name} keeps its id for a name in `pageindex mcp`: {e}",
+                          stacklevel=4)
 
     def _unique_doc_name(self, name: str) -> str:
         """Mirror the cloud upload: a taken name gets _1.._99 appended,
