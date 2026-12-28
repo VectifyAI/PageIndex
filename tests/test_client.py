@@ -3539,7 +3539,7 @@ def test_page_image_gives_the_picture(served):
 
     answers.to = lambda method, path, kw: FakeResponse(content=b"PART")
     assert client.page_image("pi/1", 12, box=(0.1, 0.4, 0.9, 0.7)) == b"PART"
-    assert (calls[-1]["method"], calls[-1]["path"]) == ("GET", "/doc/s3/pi%2F1/images/region")
+    assert (calls[-1]["method"], calls[-1]["path"]) == ("GET", "/doc/pi%2F1/images/region")
     assert calls[-1]["params"] == {"page": 12, "box": "0.1,0.4,0.9,0.7"}
     assert calls[-1]["headers"] == {"api_key": "secret"}
 
@@ -3547,6 +3547,30 @@ def test_page_image_gives_the_picture(served):
     with pytest.raises(PageIndexAPIError, match="box fractions") as raised:
         client.page_image("pi/1", 12, box=(0.9, 0.4, 0.1, 0.7))
     assert raised.value.status_code == 422
+
+
+def test_page_images_on_an_older_server(served):
+    client, calls, answers = served
+    link = "https://files.example/page.jpg"
+
+    def older(method, path, kw):
+        if path == "/doc/s3/pi%2F1/images":
+            return {"images": [{"page": 3, "url": link}]}
+        if path == "/doc/s3/pi%2F1/images/region":
+            return FakeResponse(content=b"PART")
+        return 404, {"detail": "Not Found"}
+
+    answers.to = older
+    assert client.page_image_url("pi/1", 3) == link
+    assert client.page_image("pi/1", 3, box=(0, 0, 1, 1)) == b"PART"
+    assert calls[-1]["params"] == {"page": 3, "box": "0,0,1,1"}
+    assert calls[-1]["headers"] == {"api_key": "secret"}
+
+    answers.to = lambda *_: (404, {"detail": "Document not found."})
+    calls.clear()
+    with pytest.raises(PageIndexAPIError, match="Document not found"):
+        client.page_image_url("missing", 3)
+    assert len(calls) == 1
 
 
 def test_update_document_changes_only_the_keys_named(served):
@@ -4128,7 +4152,7 @@ def test_image_url_request_wiring(cloud):
         {"page": 3, "mime_type": "image/jpeg", "object_key": "k3",
          "url": "https://signed/page-3.jpg", "expires_in": 3600}]}
     assert client.page_image_url("pi/1", 3) == "https://signed/page-3.jpg"
-    assert calls[-1]["url"] == "https://api.pageindex.ai/doc/s3/pi%2F1/images"
+    assert calls[-1]["url"] == "https://api.pageindex.ai/doc/pi%2F1/images"
     assert calls[-1]["params"] == {"start": 3, "end": 3}
     assert calls[-1]["headers"] == {"api_key": "secret"}
     with pytest.warns(DeprecationWarning, match=r"now page_image_url\(\)") as record:

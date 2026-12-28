@@ -205,6 +205,19 @@ class CloudAPI:
                 status_code=response.status_code)
         return response.json()
 
+    def _get_page_image(self, path: str, params: Dict[str, Any], timeout: int):
+        options = dict(headers=self._headers(), params=params, timeout=timeout)
+        response = self._http.get(f"{self.BASE_URL}/doc/{path}", **options)
+        if response.status_code == 404:
+            # Older servers lack the route. A missing document has its own detail.
+            try:
+                body = response.json()
+            except ValueError:
+                return response
+            if isinstance(body, dict) and body.get("detail") == "Not Found":
+                return self._http.get(f"{self.BASE_URL}/doc/s3/{path}", **options)
+        return response
+
     def page_image_url(self, doc_id: str, page: int) -> str:
         """Presigned URL for a rendered page image.
 
@@ -215,9 +228,8 @@ class CloudAPI:
         Returns:
             str: A presigned URL to the page image (JPEG).
         """
-        response = self._http.get(
-            f"{self.BASE_URL}/doc/s3/{_enc(doc_id)}/images",
-            headers=self._headers(),
+        response = self._get_page_image(
+            f"{_enc(doc_id)}/images",
             params={"start": page, "end": page},
             timeout=30
         )
@@ -246,9 +258,8 @@ class CloudAPI:
             # a presigned URL: the API key stays off it
             response = self._http.get(self.page_image_url(doc_id, page), timeout=60)
         else:
-            response = self._http.get(
-                f"{self.BASE_URL}/doc/s3/{_enc(doc_id)}/images/region",
-                headers=self._headers(),
+            response = self._get_page_image(
+                f"{_enc(doc_id)}/images/region",
                 params={"page": page, "box": ",".join(str(v) for v in box)},
                 timeout=60
             )
