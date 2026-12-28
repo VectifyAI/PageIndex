@@ -2911,8 +2911,8 @@ class PageIndexClient:
         Look up a document's ID by its name or path, like
         ``"Research/Papers/attention.pdf"``. A path is matched whole:
         with collections, several documents may have one file name.
-        ``collection_id`` looks in that collection alone; without it, in the
-        library and every collection.
+        ``collection_id`` looks in that collection alone; without it, in what
+        ``list_documents()`` lists.
 
         Raises PageIndexAPIError if no document has that name or path, or
         several do, with their IDs.
@@ -2982,8 +2982,9 @@ class PageIndexClient:
                 where it may be one document's path too. ``"/"`` is the top. Whole parts are compared, as written:
                 ``"2024"`` takes none of ``"2024-old"``.
 
-        With neither ``path``, ``folder_id`` nor ``collection_id``, every
-        document is listed, those in collections too.
+        With neither ``path``, ``folder_id`` nor ``collection_id``: local, the
+        documents submitted without a collection, in every folder; cloud, every
+        document, those in collections too.
 
         Returns:
             dict: {'documents': [...], 'total', 'limit', 'offset'}.
@@ -3681,6 +3682,9 @@ class PageIndexClient:
         else:
             from .agent_tools import _all_documents
             docs = _all_documents(self)
+            if not cloud:  # that is without those in collections
+                for collection in self.list_collections()["collections"]:
+                    docs += _all_documents(self, collection_id=collection["id"])
         names: dict[str, list[str]] = {}
         paths: dict[str, list[str]] = {}
         for doc in docs:
@@ -4018,7 +4022,9 @@ class PageIndexClient:
         Create a collection: a flat set of documents beside the folders, with
         metadata fields of its own. A document is stored in a folder or in one
         collection (``submit_document(collection_id=...)``). A name another of
-        your collections has raises PageIndexAPIError (HTTP 409).
+        your collections has raises PageIndexAPIError (HTTP 409), as does
+        "default" locally: that is the collection of the documents submitted
+        without one.
 
         Args:
             name (str): The collection's name.

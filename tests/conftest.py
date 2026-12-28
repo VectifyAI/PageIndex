@@ -109,7 +109,7 @@ def keep_document(storage_path, meta, tree, page_texts):
     from pageindex.local_api import library_at
     library = library_at(storage_path)
     db = pagedb.PageDB(library)
-    own = db.create_collection("PageIndex library", id=library.name, exist_ok=True)
+    own = db.create_collection("default", id="default", exist_ok=True)
     (db.get_collection(meta["collectionId"]) if meta.get("collectionId") else own).add_document(
         build_pdf(page_texts), id=meta["id"], outline=tree,
         path=meta.get("path") or "/".join(filter(None, (meta.get("folderId"), meta["name"]))),

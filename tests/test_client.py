@@ -1729,7 +1729,7 @@ def test_list_documents_large_page_local(local_client, monkeypatch, limit):
                                "collectionId")),
               "id": f"doc-{i:05d}", "name": f"{i}.pdf", "path": f"{i}.pdf", "folder": "",
               "createdAt": "2026-01-01"} for i in range(limit + 2)]
-    monkeypatch.setattr(local_client._api, "_listed", lambda: metas)
+    monkeypatch.setattr(local_client._api, "_listed", lambda *_: metas)
 
     listing = local_client.list_documents(limit=limit, offset=1)
 

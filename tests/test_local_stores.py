@@ -2,6 +2,7 @@
 import base64
 import functools
 import json
+import shutil
 import sqlite3
 import sys
 import threading
@@ -396,9 +397,12 @@ def test_the_collections_another_program_made(tmp_path):
     assert theirs.metadata["owner"] == "Li" and theirs.metadata["description"] == "What we read"
 
 
-def test_a_collection_named_as_the_librarys_folder_is_not_the_library(client, submit):
-    """PageDB has the library's own documents in a collection too, known by that folder."""
-    named = client.create_collection("documents")["collection"]["id"]
+def test_the_default_collection_is_known_wherever_its_folder_is(client, submit, tmp_path):
+    """And no other is taken for it, whatever its name."""
+    for name in ("default", "Default"):
+        with pytest.raises(PageIndexAPIError, match="already exists"):
+            client.create_collection(name)
+    named = client.create_collection("documents")["collection"]["id"]  # as the folder is
     ours, theirs = submit("a.pdf"), submit("b.pdf", collection_id=named)
     client.create_folder("2024")
     listed, = client.list_collections()["collections"]
@@ -406,6 +410,9 @@ def test_a_collection_named_as_the_librarys_folder_is_not_the_library(client, su
     assert [row["id"] for row in client.list_documents(folder_id="root")["documents"]] == [ours]
     assert [row["id"] for row in client.list_documents(collection_id=named)["documents"]] == [
         theirs]
+    copy = LocalAPI("", library=shutil.copytree(client._api._library, tmp_path / "copy"))
+    assert [[row["id"] for row in copy.list_documents(collection_id=place)["documents"]]
+            for place in (None, named)] == [[ours], [theirs]]
     client.delete_collection(named)
     assert [row["id"] for row in client.list_documents()["documents"]] == [ours]
     assert _folder_ids(client)["2024"]
@@ -479,13 +486,14 @@ def test_a_file_that_is_there_already_is_not_stored_again(client, submit):
         assert submit(name, same, metadata={"year": 2024}, **scope) == first
         assert submit(name, same, **scope) == first
         assert client.get_document(first) == {**before, "metadata": {"year": 2024}}
-    assert client.list_documents()["total"] == 5
+    assert client.list_documents()["total"] == 2
+    assert client.list_documents(collection_id=papers)["total"] == 3
 
     # In another place it is another document, and so is another file of its name.
     elsewhere = submit("a.pdf", same, path="2024/")
     with pytest.warns(UserWarning, match='stored as "a_1.pdf"'):
         other = submit("a.pdf", ("another", CHART))
-    assert client.list_documents()["total"] == 7
+    assert client.list_documents()["total"] == 4
     with pytest.warns(UserWarning, match='stored as "a_1.pdf"'):
         assert submit("a.pdf", ("another", CHART)) == other != elsewhere
 
@@ -528,7 +536,7 @@ def test_the_folders_of_a_collection(client, submit):
 
     other = client.create_collection("Other")["collection"]["id"]
     there = submit("a.pdf", ("elsewhere", CHART), collection_id=other, path="2024/a.pdf")
-    with pytest.raises(PageIndexAPIError, match=there):
+    with pytest.raises(PageIndexAPIError, match="No document named"):
         client.get_document_id("2024/a.pdf")
     assert client.get_document_id("2024/a.pdf", collection_id=other) == there
     assert client.get_document_id("2024/a.pdf", collection_id=papers) == ids["2024/a.pdf"]
@@ -576,8 +584,8 @@ def test_collections(client, submit):
         assert inside not in {d["id"] for d in client.list_documents(**scope)["documents"]}
     listed, = client.list_documents(collection_id=filings["id"])["documents"]
     assert (listed["id"], listed["path"], listed["folderId"]) == (inside, "inside.pdf", None)
-    assert client.list_documents()["total"] == 2
-    assert client.get_document_id("inside.pdf") == inside
+    assert [d["id"] for d in client.list_documents()["documents"]] == [outside]
+    assert client.get_document_id("inside.pdf", collection_id=filings["id"]) == inside
     assert client._api.get_tree(inside) and client.get_page_image(inside, 1)
 
     assert [(c["name"], c["document_count"]) for c in client.list_collections()[
@@ -703,10 +711,11 @@ def test_a_document_has_a_path_in_its_collection(client, submit):
 
     # A folder is there while a document is in it: once empty, its path is free.
     client.delete_document(old)
-    client.delete_document(client.get_document_id("bundle.pdf/part.pdf"))
+    client.delete_document(client.get_document_id(
+        "bundle.pdf/part.pdf", collection_id=filings))
     assert client.get_document(add("new", path="bundle.pdf"))["path"] == "bundle.pdf"
     assert client.delete_collection(filings)["deleted_documents"] == 6
-    assert client.list_documents()["total"] == 1
+    assert client.list_documents(collection_id=other)["total"] == 1
 
 
 def test_a_document_is_moved_to_any_place(client, submit):
@@ -952,21 +961,22 @@ def test_a_collections_document_is_found_by_its_path(client, submit):
         citation, = client.get_citations(f'It rose <cite doc="{path}" page="1"/>.', **scope)
         return citation["doc_id"]
     for doc_id, path in zip(ids, ("report.pdf", "2024/Q3/report.pdf", "2024/Q4/report.pdf")):
-        assert client.get_document_id(path) == doc_id
+        assert client.get_document_id(path, collection) == doc_id
         assert cited(path) == cited(path, doc_id=ids) == doc_id
-    assert client.get_document_id("alone.pdf") == cited("alone.pdf") == alone
+    assert client.get_document_id("alone.pdf", collection) == cited("alone.pdf") == alone
     for path in ("2023/alone.pdf", "2023/report.pdf"):
         with pytest.raises(PageIndexAPIError, match="No document") as raised:
-            client.get_document_id(path)
+            client.get_document_id(path, collection)
         assert raised.value.status_code == 404
 
     client.delete_document(top)
     with pytest.raises(PageIndexAPIError, match="names 2 documents"):
-        client.get_document_id("report.pdf")
+        client.get_document_id("report.pdf", collection)
     again = submit("again.pdf", ["again", CHART], collection_id=other,
                    path="2024/Q3/report.pdf")
+    assert client.get_document_id("2024/Q3/report.pdf", other) == again
     with pytest.raises(PageIndexAPIError, match="names 2 documents"):
-        client.get_document_id("2024/Q3/report.pdf")
+        cited("2024/Q3/report.pdf")
     assert cited("2024/Q3/report.pdf", doc_id=[q4, again]) == again
 
 
@@ -1028,18 +1038,18 @@ def test_documents_by_metadata(client, submit):
         assert listing["total"] == len(listing["documents"])
         return "".join(sorted(d["name"][0] for d in listing["documents"]))
     for filter, names in (
-            ({}, "abcd"), ({"year": 2024}, "ad"), ({"year": 2024.0, "by": "Li"}, "a"),
-            ({"year": {"$gte": 2019}}, "abd"), ({"year": {"$gt": 2019}}, "ad"),
+            ({}, "abc"), ({"year": 2024}, "a"), ({"year": 2024.0, "by": "Li"}, "a"),
+            ({"year": {"$gte": 2019}}, "ab"), ({"year": {"$gt": 2019}}, "a"),
             ({"year": {"$lt": 2024}}, "b"), ({"by": {"$lte": "Ada"}}, "b"),
             ({"year": {"$gte": "2019"}}, ""),  # a text is no year
             ({"by": {"$in": ["Li", "Ada"]}}, "ab"),
             ({"year": {"$ne": 2024}}, "bc"),  # one without the key too
             ({"open": True}, "a"), ({"open": 1}, ""),
             ({"year": {"$gte": 2019, "$lt": 2024}}, "b"),
-            ({"year": {"$gte": 2019, "$ne": 2019}}, "ad"),
+            ({"year": {"$gte": 2019, "$ne": 2019}}, "a"),
             # A list meets a condition when one of its items does.
             ({"tags": "x"}, "a"), ({"tags": "z"}, ""), ({"tags": {"$in": ["z", "y"]}}, "a"),
-            ({"tags": {"$ne": "x"}}, "bcd"), ({"tags": {"$gt": "x"}}, "a"),
+            ({"tags": {"$ne": "x"}}, "bc"), ({"tags": {"$gt": "x"}}, "a"),
             ({"$or": [{"by": "Ada"}, {"open": True}]}, "ab"),
             ({"$and": [{"year": {"$gte": 2019}}, {"year": {"$lt": 2024}}]}, "b")):
         assert found(filter) == names, filter
@@ -1198,6 +1208,23 @@ Its folders, each with how many documents are in it and under it:
         '- "year" (number, in 2): 2019 to 2024']
 
 
+def test_no_collection_is_the_default_one(client, submit):
+    papers = client.create_collection("Papers")["collection"]["id"]
+    client.create_folder("2024")
+    ours = submit("a.pdf", path="2024/")
+    theirs = submit("a.pdf", collection_id=papers, path="2024/a.pdf")
+    only = submit("only.pdf", collection_id=papers)
+    assert [row["id"] for row in client.list_documents()["documents"]] == [ours]
+    assert client.list_documents(collection_id=papers)["total"] == 2
+    assert client.get_document_id("2024/a.pdf") == ours
+    assert client.get_document_id("2024/a.pdf", collection_id=papers) == theirs
+    with pytest.raises(PageIndexAPIError, match="No document named"):
+        client.get_document_id("only.pdf")
+    # An answer does not say which collection it is from: a citation may be of any.
+    citation, = client.get_citations('Rice.<cite doc="only.pdf" page="1"/>')
+    assert citation["doc_id"] == only
+
+
 def test_the_tools_in_a_collection(client, submit):
     """They read the collection that what gives them to the agent names, by default the
     documents submitted without one, and tell of no other."""
@@ -1242,7 +1269,8 @@ def test_the_tools_in_a_collection(client, submit):
     removed = _run(client, "remove_document", filings,
                    paths=["harvest.pdf", "outside.pdf"])["results"]
     assert [row["status"] for row in removed] == ["deleted", "not_found"]
-    assert client.list_documents()["total"] == 2
+    assert [client.list_documents(collection_id=place)["total"]
+            for place in (None, filings, papers)] == [1, 0, 1]
 
 
 def test_the_tools_in_the_folders_of_a_collection(client, submit):

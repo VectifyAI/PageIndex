@@ -45,9 +45,9 @@ _JUDGED_DOCUMENT_PAGES = 50
 _OURS = "pageindex"
 # The stage in which a program that builds outlines records how far it is.
 _OUTLINE_STAGE = "outline"
-# The name of the PageDB collection that the library's own documents are in, those in
-# none of its collections: PageDB has every document in one.
-_LIBRARY = "PageIndex library"
+# The PageDB collection, by ID and name, of the documents submitted without one: PageDB
+# has every document in a collection. The client has None for its ID.
+_DEFAULT = "default"
 
 
 def installed() -> bool:
@@ -167,19 +167,19 @@ class LocalAPI:
         return pagedb.PageDB(self._library)
 
     def _places(self) -> dict:
-        """PageDB's collections by ID, oldest first, and by None the one of the library's
-        own documents. That one has the folder's name: as its ID, when it was made here,
-        or as its name, which PageDB gives it in a library older than 0.1.0a7."""
-        places: dict = {}
-        for place in self._db().list_collections() if is_library(self._library) else []:
-            own = None not in places and self._library.name in (place.id, place.name)
-            places[None if own else place.id] = place
-        return places
+        """PageDB's collections by ID, oldest first, and by None the default one. In a
+        library that was not made here, that is the one with the folder's name."""
+        places = {place.id: place for place in (
+            self._db().list_collections() if is_library(self._library) else [])}
+        own = _DEFAULT if _DEFAULT in places else next(
+            (key for key, place in places.items()
+             if self._library.name in (key, place.name)), None)
+        return {None if key == own else key: place for key, place in places.items()}
 
     def _own(self):
-        """The collection of the library's own documents, made if need be."""
+        """The default collection, made if need be."""
         return self._places().get(None) or self._db().create_collection(
-            _LIBRARY, id=self._library.name, exist_ok=True)
+            _DEFAULT, id=_DEFAULT, exist_ok=True)
 
     def _collection(self, collection_id: str, error_prefix: str):
         place = self._places().get(collection_id) if collection_id is not None else None
@@ -208,13 +208,12 @@ class LocalAPI:
                 f"{error_prefix}: Document not found", status_code=404)
         return document, collection_id
 
-    def _listed(self, places: dict | None = None, folder: str = "",
+    def _listed(self, places: dict, folder: str = "",
                 recursive: bool = True) -> list[dict]:
-        """The documents in ``folder`` of these of the ``_places()``, by default all, last
-        added first: another program's may have been added in the same second."""
+        """The documents in ``folder`` of these of the ``_places()``, last added first:
+        another program's may have been added in the same second."""
         return [_meta(document, collection_id)
-                for collection_id, place in (
-                    self._places() if places is None else places).items()
+                for collection_id, place in places.items()
                 for document in reversed(
                     place.list_documents(folder=folder, recursive=recursive))
                 if document.metadata.get(_OURS) != {}]
@@ -741,11 +740,9 @@ class LocalAPI:
                 metas = self._documents_in(collection_id, prefix, place, recursive) or [
                     meta for meta in self._documents_in(collection_id, prefix)
                     if meta["path"] == place]
-        elif folder_id is not None:
-            own = {key: place for key, place in self._places().items() if key is None}
-            metas = self._listed(own, folder, recursive)
         else:
-            metas = self._listed()
+            own = {key: place for key, place in self._places().items() if key is None}
+            metas = self._listed(own, folder, recursive or folder_id is None)
         if name is not None:
             metas = [m for m in metas if m["name"] == name]
         if meets is not None:
@@ -941,9 +938,9 @@ class LocalAPI:
         prefix = "Failed to create collection"
         _check_declaration(fields or {}, prefix)
         with self._lock():
+            self._own()  # first, or one of the folder's name would be taken for it
             collection_id = "col-" + uuid.uuid4().hex
             name = self._collection_name(name, collection_id, prefix)
-            self._own()  # the older of the two, should this one have the folder's name
             self._db().create_collection(name, id=collection_id, metadata=_encodable({
                 "description": description, "createdAt": _now_iso(),
                 **({} if fields is None else {"fields": fields})}))
@@ -969,16 +966,12 @@ class LocalAPI:
         if not 1 <= len(name) <= 255:
             raise PageIndexAPIError(
                 f"{error_prefix}: name must be 1-255 characters.", status_code=400)
-        if any(other.casefold() == name.casefold()
-               for key, other in self.collection_names().items() if key != collection_id):
+        if any(place.name.casefold() == name.casefold()
+               for key, place in self._places().items() if key != collection_id):
             raise PageIndexAPIError(
                 f"{error_prefix}: A collection with this name already exists.",
                 status_code=409)
         return name
-
-    def collection_names(self) -> dict[str, str]:
-        """Each collection's name, by its id."""
-        return {key: place.name for key, place in self._places().items() if key}
 
     def list_collections(self) -> dict[str, Any]:
         collections = [{
