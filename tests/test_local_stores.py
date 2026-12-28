@@ -177,6 +177,38 @@ def test_a_document_is_not_listed_until_it_is_indexed(client, submit, monkeypatc
     assert seen == [(0, 0)] and client.list_documents()["total"] == 1
 
 
+def test_a_file_sent_twice_at_once_is_submitted_one_after_the_other(
+        client, submit, monkeypatch):
+    both, indexed, came = threading.Barrier(2), [], []
+
+    def index(self, *args):
+        indexed.append(None)
+        fails = len(indexed) == 1
+        try:
+            both.wait(timeout=1)  # for the other to be here too, which it is not to be
+        except threading.BrokenBarrierError:
+            pass
+        if fails:
+            raise RuntimeError("no outline")
+        return json.loads(json.dumps(TREE)), None
+    monkeypatch.setattr(LocalAPI, "_index_flash", index)
+
+    def send():
+        try:
+            came.append(submit("a.pdf"))
+        except PageIndexAPIError as e:
+            came.append(str(e))
+    threads = [threading.Thread(target=send) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    failed, doc_id = came
+    assert failed.endswith("no outline")
+    assert [d["id"] for d in client.list_documents()["documents"]] == [doc_id]
+    assert submit("a.pdf") == doc_id and len(indexed) == 2
+
+
 def test_what_is_kept_of_a_document(client, submit):
     doc_id = submit(metadata={"year": 2026, "bad": "a\udcffb"})
     document = client.get_document(doc_id)
@@ -1122,6 +1154,16 @@ def test_a_field_whose_lists_are_all_empty_is_one_to_filter_by(client, submit):
     submit("a.pdf", metadata={"tags": []})
     without = _run(client, "list_documents", filter='{"tags": {"$ne": "archived"}}')
     assert _paths(without) == ["a.pdf"]
+
+
+def test_a_document_of_a_collection_is_in_no_folder_of_the_library(client, submit):
+    folder = client.create_folder("Research")["folder"]["id"]
+    papers = client.create_collection("Papers")["collection"]["id"]
+    inside = submit("a.pdf", collection_id=papers, path="Research/")
+    assert client.get_document(inside)["folderId"] is None
+    assert [(d["path"], d["folderId"]) for d in client.list_documents(
+        collection_id=papers)["documents"]] == [("Research/a.pdf", None)]
+    assert client.get_document(submit("b.pdf", folder_id=folder))["folderId"] == folder
 
 
 def test_folder_context_takes_a_folder_as_chat_does(client, submit):

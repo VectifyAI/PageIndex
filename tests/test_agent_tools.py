@@ -2586,7 +2586,9 @@ def test_live_cloud_envelope_field_parity(tmp_path):
 
     store = str(tmp_path / "store")
     local_client = PageIndexLocalClient(storage_path=store)
-    seed_doc(store, "pi-parity", "parity.pdf")
+    # Pages of text: one of a few words is served with its picture.
+    seed_doc(store, "pi-parity", "parity.pdf", pages=[
+        {"markdown": "The orchard grows apples and pears. " * 12}] * 2)
     local = {
         "browse_documents": run(local_client, "list_documents")[0],
         "get_document": run(local_client, "get_document",

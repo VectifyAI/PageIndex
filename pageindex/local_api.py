@@ -224,7 +224,7 @@ class LocalAPI:
         """Every change is made under it, for what is checked first to hold still. One that
         PageDB refuses, as a folder where a document is, is an error of this package."""
         import pagedb
-        with _locked(self._library.parent):
+        with _locked(self._library.parent / ".lock"):
             try:
                 yield
             except pagedb.ConflictError as e:
@@ -300,28 +300,40 @@ class LocalAPI:
         self._check_fields(metadata, collection_id, "Failed to submit document")
         if collection_id is None:
             path = f"{folder}/"
-        document = self._add(file_path, doc_name, path, collection_id)
-        if document.metadata.get(_OURS) != {}:  # that very file is there already
-            from .client import _serves
-            usage, ours = _usage(), _ours(document)
-            if metadata is not None:
-                with self._lock():
-                    self._check_fields(metadata, collection_id, "Failed to submit document")
-                    _keep(document, **{**document.metadata.get(_OURS, {}),
-                                       "metadata": metadata})
-            if cloud_outline is not None and not (ours.get("tier") and _serves(
-                    ours, tier or ("standard" if outline_structure else None),
-                    outline_structure)):
-                self._replace_outline(document, cloud_outline, usage)
-            return {"doc_id": document.id, "name": document.name, "usage": usage}
-        try:
-            return self._index(document, file_path, mode, metadata, collection_id,
-                               cloud_outline)
-        except BaseException:
-            unfinished, _ = self._find(document.id)
-            if unfinished is not None and unfinished.metadata.get(_OURS) == {}:
-                self._remove(document.id)
-            raise
+        with self._added(file_path, doc_name, path, collection_id) as document:
+            if document.metadata.get(_OURS) != {}:  # that very file is there already
+                from .client import _serves
+                usage, ours = _usage(), _ours(document)
+                if metadata is not None:
+                    with self._lock():
+                        self._check_fields(metadata, collection_id, "Failed to submit document")
+                        _keep(document, **{**document.metadata.get(_OURS, {}),
+                                           "metadata": metadata})
+                if cloud_outline is not None and not (ours.get("tier") and _serves(
+                        ours, tier or ("standard" if outline_structure else None),
+                        outline_structure)):
+                    self._replace_outline(document, cloud_outline, usage)
+                return {"doc_id": document.id, "name": document.name, "usage": usage}
+            try:
+                return self._index(document, file_path, mode, metadata, collection_id,
+                                   cloud_outline)
+            except BaseException:
+                unfinished, _ = self._find(document.id)
+                if unfinished is not None and unfinished.metadata.get(_OURS) == {}:
+                    self._remove(document.id)
+                raise
+
+    @contextmanager
+    def _added(self, *args):
+        """``_add``'s document, for one submission of its file at a time: a second one
+        waits for the first, and goes by what came of it."""
+        while True:
+            document = self._add(*args)
+            with _locked(Path(document.file_path), "rb"):
+                document, _ = self._find(document.id)
+                if document is not None:  # else the first failed, and removed it
+                    yield document
+                    return
 
     def _add(self, file_path: str, doc_name: str, path: str | None,
              collection_id: str | None):
@@ -516,7 +528,9 @@ class LocalAPI:
         return [{**{key: meta[key] for key in
                     ("id", "name", "description", "status", "createdAt", "pageNum",
                      "collectionId", "metadata")},
-                 "folderId": id_of(meta["folder"]), "path": meta["path"],
+                 # A collection's folders have no ID, and may be named as the library's.
+                 "folderId": None if meta["collectionId"] else id_of(meta["folder"]),
+                 "path": meta["path"],
                  # Of a document whose processing, by another program, failed.
                  **({"error": meta["error"]} if meta["error"] else {})} for meta in metas]
 
@@ -1040,17 +1054,18 @@ def _usage() -> dict[str, Any]:
 
 
 @contextmanager
-def _locked(folder: Path):
-    """Cross-process mutex for check-then-write sequences (name
-    uniquing before save). fcntl is absent on Windows, where the
-    pre-existing best-effort behavior stays."""
+def _locked(file: Path, mode: str = "w"):
+    """Cross-process mutex on ``file`` for check-then-write sequences. fcntl
+    is absent on Windows, where the pre-existing best-effort behavior stays,
+    as it does without the file, when ``mode`` does not make it."""
     try:
         import fcntl
-    except ImportError:
+        file.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(file, mode)
+    except (ImportError, FileNotFoundError):
         yield
         return
-    folder.mkdir(parents=True, exist_ok=True)
-    with open(folder / ".lock", "w") as handle:
+    with handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         try:
             yield
