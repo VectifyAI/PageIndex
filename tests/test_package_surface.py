@@ -42,6 +42,20 @@ def test_create_node_mapping_page_ranges():
     assert mapping["0002"] == {"node": TREE[1], "start_index": 5, "end_index": 9}
 
 
+def test_create_node_mapping_cloud_page_with_explicit_end():
+    node = {"node_id": "0000", "page_index": 2, "end_index": 6}
+    mapping = create_node_mapping([node], include_page_ranges=True, max_page=9)
+    assert mapping["0000"] == {"node": node, "start_index": 2, "end_index": 6}
+
+
+def test_create_node_mapping_infers_missing_ends_from_either_start_field():
+    tree = [{"node_id": "a", "page_index": 1},
+            {"node_id": "b", "start_index": 3},
+            {"node_id": "c", "page_index": 7, "end_index": None}]
+    mapping = create_node_mapping(tree, include_page_ranges=True, max_page=9)
+    assert [m["end_index"] for m in mapping.values()] == [3, 7, 9]
+
+
 def test_print_tree_exclude_fields(capsys):
     print_tree(TREE, exclude_fields=["text"])
     out = capsys.readouterr().out
