@@ -2108,8 +2108,8 @@ def create_node_mapping(tree, include_page_ranges=False, max_page=None):
 
 def _require_node_tree(tree):
     if not (isinstance(tree, list) or (isinstance(tree, dict) and 'node_id' in tree)):
-        raise TypeError("tree must be a node list such as get_document_structure(doc_id) "
-                        "or get_tree(doc_id)['result'], not the whole get_tree response; "
+        raise TypeError("tree must be a node list such as get_tree(doc_id)['result'], "
+                        "not the whole get_tree response; "
                         f"got {type(tree).__name__}")
 
 def get_node_path(tree, node_id):

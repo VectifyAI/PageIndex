@@ -26,8 +26,7 @@ def _add(arguments) -> int:
 def _mcp(arguments) -> int:
     from .client import _env_search_key
     from .library_mcp import serve
-    from .local_store import open_store
-    from .pagedb_store import open_library
+    from .local_api import is_library, library_at, library_in
     api_key = None if arguments.search == "keyword" else _env_search_key()
     if arguments.search == "relevance" and api_key is None:
         raise PageIndexAPIError(
@@ -37,15 +36,15 @@ def _mcp(arguments) -> int:
         if arguments.manage:
             raise PageIndexAPIError("--manage is for --storage-path: the documents of a "
                                     "--library are deleted by the program that keeps it.")
-        store = open_library(arguments.library)
+        library = library_in(arguments.library)
     else:
-        store = open_store(arguments.storage_path)
-        if not store.exists():
+        library = library_at(arguments.storage_path)
+        if not is_library(library):
             raise PageIndexAPIError(
                 f"No documents at {arguments.storage_path}. Submit one first, as with "
                 "`pageindex add`, or pass --storage-path with the full path of the "
                 "client's storage_path.")
-    serve(store, arguments.manage, api_key)
+    serve(library, arguments.manage, api_key, arguments.collection)
     return 0
 
 
@@ -79,6 +78,9 @@ def main(argv: "list[str] | None" = None) -> int:
                             "(default: %(default)s)")
     where.add_argument("--library", metavar="DIR",
                        help="the folder of a PageDB database that another program keeps")
+    mcp.add_argument("--collection", metavar="NAME",
+                     help="the collection to serve (default: the documents that were "
+                          "submitted without one; of another program's library, name one)")
     mcp.add_argument("--search", choices=("keyword", "relevance"),
                      help="keyword: Keyword Search, on this machine and free. relevance: "
                           "Relevance Search, with the PageIndex API: each search sends it "

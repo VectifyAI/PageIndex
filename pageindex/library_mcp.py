@@ -1,6 +1,6 @@
-"""An MCP server over stdio for a local library: `pageindex mcp`. Its tools are the
-ones a local chat has (agent_tools): those that only read, and with `--manage` the
-one that deletes."""
+"""An MCP server over stdio for a collection of a local library: `pageindex mcp`. Its
+tools are the ones a local chat has (agent_tools): those that only read, and with
+`--manage` the one that deletes."""
 from __future__ import annotations
 
 import json
@@ -9,17 +9,18 @@ from typing import Any
 from ._version import sdk_version
 from .agent_tools import AGENT_INSTRUCTIONS, _tool_specs
 from .client import PageIndexLocalClient
+from .errors import PageIndexAPIError
 
 
 class _Reader(PageIndexLocalClient):
-    """A client to serve a store with: without the settings of the models that
+    """A client to serve a library with, given its folder: without the settings of the models that
     index and answer, whose libraries a server need not load."""
 
     _keyword_search = "--search keyword"
 
-    def __init__(self, store, api_key: "str | None" = None):
+    def __init__(self, library, api_key: "str | None" = None):
         from .local_api import LocalAPI, search_api
-        self._api = LocalAPI("", store=store,
+        self._api = LocalAPI("", library=library,
                              search_api=search_api(api_key, self.BASE_URL))
 
 
@@ -36,15 +37,23 @@ def definitions(client=None, include_management: bool = False) -> "list[dict[str
                 client, include_management, annotations=annotations)]
 
 
-def server(store, include_management: bool = False, api_key: "str | None" = None):
-    """The store's tools as a server of the installed mcp, 1.x or 2.x: the two
-    take their handlers differently."""
+def server(library, include_management: bool = False, api_key: "str | None" = None,
+           collection: "str | None" = None):
+    """The tools of the collection of this name, by default the default one, as a
+    server of the installed mcp, 1.x or 2.x: the two take their handlers
+    differently."""
     import anyio.to_thread
     from mcp import types
     from mcp.server.lowlevel import Server
 
-    reader = _Reader(store, api_key)
-    invoke = {name: call for name, _, _, call in _tool_specs(reader, include_management)}
+    reader = _Reader(library, api_key)
+    collection_id = None if collection is None else reader.get_collection_id(collection)
+    names = [row["name"] for row in reader.list_collections()["collections"]]
+    if collection is None and names and None not in reader._api._places():
+        raise PageIndexAPIError("This library has no default collection. Name with "
+                                f"--collection one of its collections: {', '.join(names)}")
+    invoke = {name: call for name, _, _, call in _tool_specs(
+        reader, include_management, collection=collection_id)}
     tools = types.ListToolsResult.model_validate(
         {"tools": definitions(reader, include_management)})
 
@@ -80,13 +89,14 @@ def server(store, include_management: bool = False, api_key: "str | None" = None
     return Server("pageindex", on_list_tools=list_v2, on_call_tool=call_v2, **about)
 
 
-def serve(store, include_management: bool = False, api_key: "str | None" = None) -> None:
-    """Serves the store on stdin and stdout until stdin closes."""
+def serve(library, include_management: bool = False, api_key: "str | None" = None,
+          collection: "str | None" = None) -> None:
+    """Serves the library in this folder on stdin and stdout until stdin closes."""
     import anyio
     from mcp.server.stdio import stdio_server
 
     async def run():
-        made = server(store, include_management, api_key)
+        made = server(library, include_management, api_key, collection)
         async with stdio_server() as (read, write):
             await made.run(read, write, made.create_initialization_options())
     anyio.run(run)

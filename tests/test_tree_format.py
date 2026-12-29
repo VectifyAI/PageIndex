@@ -8,14 +8,11 @@ from types import SimpleNamespace
 
 import pytest
 
-import pageindex.flash
 import pageindex.tree_optimize as tree_optimize
 import pageindex.utils as utils
 from conftest import build_pdf
-from pageindex import PageIndexClient
 
 classic = importlib.import_module("pageindex.page_index_classic")
-pytestmark = pytest.mark.usefixtures("without_pagedb")
 
 
 def shape(nodes):
@@ -658,27 +655,12 @@ def test_summarize_tree_parent_falls_back_to_its_subsection_titles(monkeypatch):
     assert [n["summary"] for n in utils._subtree(out)] == ["A; B", "ok", "ok"]
 
 
-def test_get_tree_parent_text_shares_its_first_childs_page_unless_an_intro_holds_it(
-        tmp_path, monkeypatch):
-    pdf = tmp_path / "report.pdf"
-    pdf.write_bytes(build_pdf(["Opening words", "Alpha body", "Beta body"]))
-    structure = [{"title": "Report", "node_id": "0000", "start_index": 1, "end_index": 3,
-                  "summary": "report", "nodes": [
-                      {"title": "Report (intro)", "node_id": "0001", "start_index": 1,
-                       "end_index": 1, "summary": "opening"},
-                      {"title": "Alpha", "node_id": "0002", "start_index": 2,
-                       "end_index": 3, "summary": "alpha", "nodes": [
-                           {"title": "Alpha one", "node_id": "0003", "start_index": 2,
-                            "end_index": 2, "summary": "one"},
-                           {"title": "Alpha two", "node_id": "0004", "start_index": 3,
-                            "end_index": 3, "summary": "two"}]}]}]
-    monkeypatch.setattr(pageindex.flash, "page_index_flash", lambda pdf, **kw: {
-        "doc_name": "report.pdf", "structure": structure})
-    monkeypatch.setattr(utils, "llm_completion", lambda model, prompt, **kw: "d")
-    client = PageIndexClient(storage_path=str(tmp_path / "store"))
-    doc_id = client.submit_document(str(pdf), mode="flash")["doc_id"]
-
-    root = client.get_tree(doc_id)["result"][0]
-
-    assert [n["text"] for n in utils._subtree([root])] == [
+def test_a_parents_text_shares_its_first_childs_page_unless_an_intro_holds_it():
+    structure = [{"title": "Report", "start_index": 1, "end_index": 3, "nodes": [
+        {"title": "Report (intro)", "start_index": 1, "end_index": 1},
+        {"title": "Alpha", "start_index": 2, "end_index": 3, "nodes": [
+            {"title": "Alpha one", "start_index": 2, "end_index": 2},
+            {"title": "Alpha two", "start_index": 3, "end_index": 3}]}]}]
+    utils.add_node_text(structure, [("Opening words", 0), ("Alpha body", 0), ("Beta body", 0)])
+    assert [n["text"] for n in utils._subtree(structure)] == [
         "", "Opening words", "Alpha body", "Alpha body", "Beta body"]

@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+from conftest import keep_document
+
 import pageindex.agent_tools as agent_tools_module
 import pageindex.client as client_module
 from pageindex import PageIndexAPIError, PageIndexCloudClient, PageIndexLocalClient
@@ -21,10 +23,6 @@ from pageindex.agent_tools import (
     call_tool,
     tool_names,
 )
-from pageindex.local_store import DocStore
-
-# seed_doc writes JSON documents; test_local_stores.py runs the tools on both stores.
-pytestmark = pytest.mark.usefixtures("without_pagedb")
 
 
 def seed_doc(storage_path, doc_id, name, *, created_at="2026-08-01T10:00:00.123000",
@@ -50,7 +48,7 @@ def seed_doc(storage_path, doc_id, name, *, created_at="2026-08-01T10:00:00.1230
         "pageNum": page_num if page_num is not None else len(pages),
         "folderId": None, "metadata": metadata, "mode": "standard",
     }
-    DocStore(storage_path).save_document(doc_id, meta, tree, pages)
+    keep_document(storage_path, meta, tree, [page["markdown"] for page in pages])
     return doc_id
 
 
@@ -65,7 +63,7 @@ def client(store_path):
 
 
 def run(client, name, **arguments):
-    text, is_error = call_tool(client, name, arguments)
+    text, is_error = call_tool(client, None, name, arguments)
     return json.loads(text), is_error
 
 
@@ -196,8 +194,7 @@ def test_list_documents_scopes_that_are_not_here_are_refused(client, store_path)
     seed_doc(store_path, "pi-a", "attention.pdf")
     for scope, code in (({"path": "Research"}, "NOT_FOUND"),
                         ({"folder_id": "folder-123"}, "NOT_FOUND"),
-                        ({"collection": "papers"}, "NOT_FOUND"),
-                        ({"collection": "papers", "path": "Research"}, "NOT_FOUND")):
+                        ({"collection": "papers"}, "INVALID_INPUT")):
         payload, is_error = run(client, "list_documents", **scope)
         assert is_error and payload["errorCode"] == code, scope
     bad_sort, is_error = run(client, "list_documents", sort="relevance")
@@ -221,7 +218,7 @@ def test_list_documents_empty(client):
     payload, is_error = run(client, "list_documents")
     assert not is_error
     assert payload["documents"] == []
-    assert "library is empty" in json.dumps(payload)
+    assert payload["next_steps"]["options"] == ["There are no documents here."]
 
 
 # ── get_document ──
@@ -248,15 +245,6 @@ def test_get_document_not_found_suggests_similar(client, store_path):
     assert payload["errorCode"] == "NOT_FOUND"
     assert "annual-report.pdf" in payload["similar_files"]
     assert "Did you mean" in payload["error"]
-
-
-def test_get_document_duplicate_names_resolve_newest(client, store_path):
-    seed_doc(store_path, "pi-old", "same.pdf", description="old copy",
-             created_at="2026-08-01T10:00:00.000000")
-    seed_doc(store_path, "pi-new", "same.pdf", description="new copy",
-             created_at="2026-08-02T10:00:00.000000")
-    payload, _ = run(client, "get_document", path="same.pdf")
-    assert payload["description"] == "new copy"
 
 
 # ── get_outline ──
@@ -329,7 +317,7 @@ def test_a_long_outline_comes_in_parts(client, store_path):
         "part": 1, "total_parts": first["total_parts"], "has_more": True}
     lines = []
     for part in range(1, first["total_parts"] + 1):
-        text, _ = call_tool(client, "get_outline", {"path": "big.pdf", "part": part})
+        text, _ = call_tool(client, None, "get_outline", {"path": "big.pdf", "part": part})
         assert len(text) <= 100_000
         payload = json.loads(text)
         lines.extend(payload["structure"].split("\n"))
@@ -429,14 +417,15 @@ def test_created_at_accepts_z_suffixed_input(client, store_path):
     assert payload["documents"][0]["created_at"] == "2026-08-01T10:00:00.123Z"
 
 
-def test_page_content_char_budget(client, store_path):
+def test_page_content_char_budget(client, store_path, monkeypatch):
     # Escape-dense pages: raw length fits the budget, JSON-serialized
     # length does not — the budget must count emitted characters.
     pages = [
         {"page_index": 1, "markdown": '"' * 30_000},
         {"page_index": 2, "markdown": '"' * 20_000},
     ]
-    seed_doc(store_path, "pi-a", "huge.pdf", pages=pages)
+    seed_doc(store_path, "pi-a", "huge.pdf")
+    monkeypatch.setattr(client._api, "get_ocr", lambda *a, **k: {"result": pages})
     payload, is_error = run(client, "read_pages", mode="text", path="huge.pdf",
                             pages="1-2")
     assert not is_error
@@ -527,24 +516,24 @@ def test_call_tool_doc_scope_limits_every_lookup(client, store_path):
     seed_doc(store_path, "pi-b", "payroll.pdf",
              created_at="2026-08-02T10:00:00.123000")
 
-    text, is_error = call_tool(client, "list_documents", {},
+    text, is_error = call_tool(client, None, "list_documents", {},
                                doc_ids=["pi-a"])
     browse = json.loads(text)
     assert not is_error
     assert [doc["name"] for doc in browse["documents"]] == ["report.pdf"]
     assert browse["has_more"] is False
 
-    text, is_error = call_tool(client, "read_pages",
+    text, is_error = call_tool(client, None, "read_pages",
                                {"path": "payroll.pdf", "pages": "1"},
                                doc_ids="pi-a")
     assert is_error and json.loads(text)["errorCode"] == "NOT_FOUND"
 
-    text, is_error = call_tool(client, "get_document",
+    text, is_error = call_tool(client, None, "get_document",
                                {"path": "report.pdf"}, doc_ids="pi-a")
     assert not is_error
 
     # An empty allowlist scopes to nothing — it must not read as "unscoped".
-    text, is_error = call_tool(client, "list_documents", {}, doc_ids=[])
+    text, is_error = call_tool(client, None, "list_documents", {}, doc_ids=[])
     assert not is_error and json.loads(text)["documents"] == []
 
 
@@ -552,7 +541,7 @@ def test_call_tool_scope_channel_not_injectable(client, store_path):
     """Model arguments cannot smuggle an allowlist: underscore keys are
     stripped before binding."""
     seed_doc(store_path, "pi-a", "report.pdf")
-    text, is_error = call_tool(client, "list_documents",
+    text, is_error = call_tool(client, None, "list_documents",
                                {"_allowed_ids": ["pi-none"]})
     assert not is_error
     assert json.loads(text)["documents"]
@@ -562,7 +551,7 @@ def test_call_tool_scope_channel_not_injectable(client, store_path):
 
 def test_tools_never_raise(client, store_path, monkeypatch):
     seed_doc(store_path, "pi-a", "report.pdf")
-    monkeypatch.setattr(client._api._store, "get_tree",
+    monkeypatch.setattr(client._api, "get_tree",
                         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
     payload, is_error = run(client, "get_outline", path="report.pdf")
     assert is_error
@@ -575,16 +564,13 @@ def test_unknown_argument_is_refused(client, store_path):
     for name, arguments, wrong in (
             ("list_documents", {"metadata_filter": '{"year": 2024}'}, "metadata_filter"),
             ("get_document", {"path": "report.pdf", "bogus": True}, "bogus"),
-            ("get_document", {"doc_name": "report.pdf"}, "doc_name without collection"),
+            ("get_document", {"doc_name": "report.pdf"}, "doc_name"),
             ("get_metadata_schema", {"path": "Research"}, "path")):
         payload, is_error = run(client, name, **arguments)
         assert is_error and payload["errorCode"] == "INVALID_INPUT"
         assert payload["error"] == f"{name}() does not take {wrong}"
     payload, is_error = run(client, "list_documents", folder_id="root", sort="time")
     assert not is_error  # what the cloud's tools still take
-    scoped, is_error = run(client, "read_pages", mode="text", pages="1",
-                           collection="papers")
-    assert is_error and "name the document by its `path`" in scoped["error"]
 
 
 def test_execution_type_error_is_internal_not_invalid_input(client, store_path,
@@ -592,7 +578,7 @@ def test_execution_type_error_is_internal_not_invalid_input(client, store_path,
     """Only bind-time TypeErrors are argument errors; a TypeError raised
     mid-execution must not masquerade as an input rejection."""
     seed_doc(store_path, "pi-a", "report.pdf")
-    monkeypatch.setattr(client._api._store, "get_tree",
+    monkeypatch.setattr(client._api, "get_tree",
                         lambda *a, **k: (_ for _ in ()).throw(
                             TypeError("wrong shape")))
     payload, is_error = run(client, "get_outline", path="report.pdf")
@@ -601,7 +587,7 @@ def test_execution_type_error_is_internal_not_invalid_input(client, store_path,
 
 
 def test_unknown_tool_envelope_uses_standard_formatting(client):
-    text, is_error = call_tool(client, "nope", {})
+    text, is_error = call_tool(client, None, "nope", {})
     assert is_error
     assert text == json.dumps(json.loads(text), ensure_ascii=False)
 
@@ -2596,7 +2582,9 @@ def test_live_cloud_envelope_field_parity(tmp_path):
 
     store = str(tmp_path / "store")
     local_client = PageIndexLocalClient(storage_path=store)
-    seed_doc(store, "pi-parity", "parity.pdf")
+    # Pages of text: one of a few words is served with its picture.
+    seed_doc(store, "pi-parity", "parity.pdf", pages=[
+        {"markdown": "The orchard grows apples and pears. " * 12}] * 2)
     local = {
         "browse_documents": run(local_client, "list_documents")[0],
         "get_document": run(local_client, "get_document",
@@ -3093,7 +3081,7 @@ def test_doc_targeting_is_one_lookup_per_document():
         def get_document(self, doc_id):
             calls.append(doc_id)
             return {"id": doc_id, "name": f"{doc_id}.pdf", "path": f"{doc_id}.pdf",
-                    "status": "completed",
+                    "status": "completed", "collectionId": None,
                     "metadata": {"quarter": "Q3", "nested": {"x": 1}}}
 
     single = agent_tools_module.doc_targeting_block(Client(), "pi-a")
@@ -3128,7 +3116,7 @@ def test_call_tool_rejects_non_object_arguments(client):
     """A non-dict arguments value must come back as the guided envelope,
     never raise into the agent loop."""
     for bad in ([1, 2], "doc_name=a.pdf"):
-        text, is_error = call_tool(client, "list_documents", bad)
+        text, is_error = call_tool(client, None, "list_documents", bad)
         payload = json.loads(text)
         assert is_error and payload["errorCode"] == "INVALID_INPUT"
 

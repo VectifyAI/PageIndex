@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import numbers
+import os
+import threading
 from io import BytesIO
 from pathlib import Path
 from typing import BinaryIO, Iterator
@@ -10,8 +12,13 @@ from typing import BinaryIO, Iterator
 import pypdfium2 as pdfium
 
 from ..naming import sanitize_filename
-from ..pdf_pages import PDFIUM_LOCK
 from .main import extract_toc
+
+#: PDFium is not thread-safe, not even across documents: hold this in any call to it.
+PDFIUM_LOCK = threading.RLock()
+if hasattr(os, "register_at_fork"):
+    # a forked child lacks the thread that would release it
+    os.register_at_fork(after_in_child=PDFIUM_LOCK._at_fork_reinit)
 
 # Largest page-node fallback the managed pipelines accept as an index.
 FLAT_TREE_MAX_NODES = 10
@@ -253,7 +260,7 @@ def _refuse_effort(model, effort):
 
 def _extract(pdf, use_embedded_toc) -> dict:
     """extract_toc's result, its structure one that every page can be reached in."""
-    with PDFIUM_LOCK:  # against another thread that draws a page, or indexes too
+    with PDFIUM_LOCK:  # against another thread that indexes too
         result = extract_toc(_validate_pdf(pdf), use_embedded_toc=use_embedded_toc)
     structure = result.get("structure", [])
     if not structure:

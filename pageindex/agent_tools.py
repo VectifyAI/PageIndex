@@ -62,12 +62,10 @@ _CLOUD = json.loads(
     (Path(__file__).parent / "cloud_mcp.json").read_text(encoding="utf-8"))
 TOOL_CONTRACT: dict[str, dict[str, Any]] = _CLOUD["tools"]
 
-_READ_TOOLS = ("list_documents", "list_collections", "search_documents",
-               "get_folder_structure", "get_metadata_schema", "get_document",
-               "get_outline", "search_pages", "read_pages", "zoom_in")
+_READ_TOOLS = ("list_documents", "search_documents", "get_folder_structure",
+               "get_metadata_schema", "get_document", "get_outline",
+               "search_pages", "read_pages", "zoom_in")
 _MANAGEMENT_TOOLS = ("remove_document",)
-#: Those that show where documents are: not for a chat held to some of them.
-_WHOLE_LIBRARY_TOOLS = ("list_collections", "get_folder_structure")
 
 _MAX_PAGES_VIEWED = 5
 _MAX_QUESTIONS = TOOL_CONTRACT["search_pages"]["schema"]["properties"][
@@ -109,14 +107,12 @@ _LOCAL_PARAMS: dict[str, dict[str, Any]] = {
     },
 }
 _LOCAL_PARAMS["search_documents"] = {"filter": _LOCAL_PARAMS["list_documents"]["filter"]}
-# How a document is named, in the cloud's texts and in the local: a local collection's
-# documents have paths.
+# How a document is named, in the cloud's texts and in the local: here every document
+# has a path, and the tools are given one collection's.
 _CLOUD_NAMED_BY = (
     "Name the document by its `path`, copied from a listing or a search result; a "
     "collection document, which has no path, by `collection` and `doc_name`.")
-_NAMED_BY = (
-    "Name the document by its `path`, copied from a listing or a search result, and by "
-    "its `collection` too when it is listed with one.")
+_NAMED_BY = "Name the document by its `path`, copied from a listing or a search result."
 _LOCAL_TOOLS: dict[str, dict[str, Any]] = {
     "get_metadata_schema": {
         "description": (
@@ -126,10 +122,7 @@ _LOCAL_TOOLS: dict[str, dict[str, Any]] = {
             "the question picks documents by such a field (a company, a year, a type "
             "of report), then pass a `filter` to `list_documents()` or "
             "`search_documents()`."),
-        "schema": {"type": "object", "properties": {
-            "collection": {"type": "string", "description": (
-                "A collection's `name`, from a list_collections() response, for the "
-                "fields of its documents. Left out, those of every document.")}}},
+        "schema": {"type": "object", "properties": {}},
         "annotations": {"readOnlyHint": True, "openWorldHint": False},
     },
     "list_documents": TOOL_CONTRACT["browse_documents"],
@@ -149,9 +142,7 @@ _LOCAL_TOOLS: dict[str, dict[str, Any]] = {
             "small print or figures are hard to read in a page's picture, see that part "
             f"larger with `zoom_in()`. {_NAMED_BY}"),
         "schema": {"type": "object", "properties": {
-            **{param: spec for param, spec in
-               TOOL_CONTRACT["get_page_content"]["schema"]["properties"].items()
-               if param != "folder_id"},
+            **TOOL_CONTRACT["get_page_content"]["schema"]["properties"],
             "mode": {"type": "string", "enum": ["image", "text"], "default": "image",
                      "description": 'How to read them: "image" (default) or "text".'},
         }, "required": ["pages"]},
@@ -164,8 +155,7 @@ _LOCAL_TOOLS: dict[str, dict[str, Any]] = {
             "not there, zoom in on another part before concluding it is not on the page. "
             + _NAMED_BY),
         "schema": {"type": "object", "properties": {
-            **{param: TOOL_CONTRACT["view_pages"]["schema"]["properties"][param]
-               for param in ("path", "doc_name")},
+            "path": TOOL_CONTRACT["view_pages"]["schema"]["properties"]["path"],
             "page_number": {"type": "integer", "minimum": 1,
                             "description": "The page, from 1."},
             "bbox": {
@@ -176,7 +166,6 @@ _LOCAL_TOOLS: dict[str, dict[str, Any]] = {
                     "60% of the way down. No larger than about a third of the page. On a "
                     "large page with small print, such as a map or a drawing, take parts "
                     "at most a fifth of the page wide and high, one after another.")},
-            "collection": TOOL_CONTRACT["view_pages"]["schema"]["properties"]["collection"],
         }, "required": ["page_number", "bbox"]},
         "annotations": {"readOnlyHint": True, "openWorldHint": False},
     },
@@ -294,56 +283,23 @@ def _did_you_mean(similar: list[str]) -> str:
 
 
 def _resolve_document(
-    client, path: str,
+    client, collection_id: Optional[str], path: str,
     documents: Optional[list[dict[str, Any]]] = None,
     allowed_ids: Optional[frozenset] = None,
-    collection: Optional[str] = None,
 ) -> "tuple[Optional[dict[str, Any]], Optional[_ToolResult]]":
-    """Resolve path, the one in the collection when one is given, to a list entry.
-    Same-path duplicates resolve to the newest match, and a file name alone to
-    the one document in a folder, or in the collection, that has it. Returns
-    (entry, None) or (None, error_payload_pair)."""
+    """Resolve path to a list entry of the collection. Returns (entry, None) or
+    (None, error_payload_pair)."""
+    from .local_api import _collection_path
     if documents is None:
-        scope, error = _resolve_scope(client, "", True, collection)
-        if error is not None:
-            return None, error
-        documents = _all_documents(client, **scope)
+        documents = _all_documents(client, **_scope(collection_id))
     documents = _scope_documents(documents, allowed_ids)
-    if collection is not None:
-        from .local_api import _collection_path
-        try:
-            path = _collection_path(path, "path")
-        except PageIndexAPIError:
-            pass  # no document has such a path
-        found = ([doc for doc in documents if doc["path"] == path]
-                 or [doc for doc in documents if doc["name"] == path])
-        if len(found) == 1:
-            return found[0], None
-        similar = [doc["path"] for doc in found] or _similar_paths(documents, path)
-        return None, _failure(
-            f'{len(found)} documents in collection "{collection}" are named "{path}"'
-            if found else f'Document not found in collection "{collection}": "{path}"'
-            + (f". {_did_you_mean(similar)}" if similar else ""),
-            {"collection": collection, "doc_name": path,
-             **({"similar_files": similar} if similar else {})},
-            {
-                "summary": ("Several documents of this collection have this file name."
-                            if found else
-                            "This collection holds no document at this path."),
-                "options": [
-                    "Pass the whole `path` of the one you mean" if found else
-                    f'See what it holds with list_documents(collection="{collection}", '
-                    "recursive=true), then copy a document's `path`"],
-            },
-            "NOT_FOUND",
-        )
-    documents = [doc for doc in documents if not doc.get("collectionId")]
-    matches = [doc for doc in documents if doc["path"] == path]
-    if matches:
-        return max(matches, key=lambda d: d.get("createdAt") or ""), None
-    named = [doc for doc in documents if doc.get("name") == path]
-    if len(named) == 1:
-        return named[0], None
+    try:
+        path = _collection_path(path, "path")
+    except PageIndexAPIError:
+        pass  # no document has such a path
+    entry = next((doc for doc in documents if doc["path"] == path), None)
+    if entry is not None:
+        return entry, None
     similar = _similar_paths(documents, path)
     message = (
         f"Document not found. {_did_you_mean(similar)}"
@@ -364,29 +320,20 @@ def _resolve_document(
     )
 
 
-def _resolve_folder(client, path, allowed_ids: Optional[frozenset] = None,
-                    collection: Optional[str] = None,
-                    scope: Optional[dict[str, Any]] = None,
+def _resolve_folder(client, collection_id: Optional[str], path: str,
+                    allowed_ids: Optional[frozenset] = None,
                     ) -> "tuple[str, Optional[_ToolResult]]":
-    """The folder at path, "" for the library root, or an error naming the folders
-    nearest to it, which a chat held to some documents is not told of. With
-    ``collection``, the folder of the collection that list_documents takes ``scope``
-    for, "" for its top."""
-    if collection is None:
-        folder = str(path).strip("/")
-        if folder in ("", "root"):
-            return "", None
-    else:
-        from .local_api import _collection_path
-        folder = _collection_path(path, "path")
-        if not folder:
-            return "", None
-    rows = client.list_folders(**(scope or {}))["folders"]
+    """The folder of the collection at path, "" for its top, or an error naming the
+    folders nearest to it, which a chat held to some documents is not told of."""
+    from .local_api import _collection_path
+    folder = _collection_path(path, "path")
+    if not folder or folder == "root" and collection_id is None:
+        return "", None
+    rows = client.list_folders(collection_id=collection_id)["folders"]
     paths = [row["path"] for row in rows]
     folder = next((row["path"] for row in rows if row.get("id") == folder), folder)
     if folder in paths:
         return folder, None
-    inside = f'collection="{collection}"' if collection is not None else ""
     lowered = {one.lower(): one for one in paths} if allowed_ids is None else {}
     near = [lowered[one] for one in difflib.get_close_matches(
         folder.lower(), lowered, n=_SIMILAR_NAMES_LIMIT, cutoff=0.8)]
@@ -401,7 +348,7 @@ def _resolve_folder(client, path, allowed_ids: Optional[frozenset] = None,
                     f'Retry now with path="{near[0]}". Reading a folder changes '
                     "nothing, so do not ask the user first",
                     "If what you find there does not fit the request, use "
-                    f"get_folder_structure({inside}) to see the folder hierarchy",
+                    "get_folder_structure() to see the folder hierarchy",
                 ],
                 "auto_retry": f'Retry the same call with path="{near[0]}"',
             },
@@ -411,51 +358,38 @@ def _resolve_folder(client, path, allowed_ids: Optional[frozenset] = None,
         f'Folder not found at path "{path}"', {"path": path},
         {
             "summary": "No folder has this path.",
-            "options": [f"Copy a folder's `path` from a list_documents({inside}) "
-                        "response: without a path, it lists the "
-                        + ("collection's top" if inside else "library root"),
+            "options": ["Copy a folder's `path` from a list_documents() "
+                        "response: without a path, it lists the library root",
                         "A document's path names a file, not a folder"],
         },
         "NOT_FOUND",
     )
 
 
-def _resolve_scope(client, path: str, recursive: bool, collection: Optional[str] = None,
+def _scope(collection_id: Optional[str], folder: str = "",
+           recursive: bool = True) -> dict[str, Any]:
+    """What list_documents takes for the documents of a collection, None the default
+    one, or of a folder of it."""
+    return {"path": folder or "/", "recursive": recursive,
+            **({} if collection_id is None else {"collection_id": collection_id})}
+
+
+def _resolve_scope(client, collection_id: Optional[str], path: str, recursive: bool,
                    allowed_ids: Optional[frozenset] = None,
                    ) -> "tuple[dict[str, Any], Optional[_ToolResult]]":
-    """What list_documents takes for a folder, for a collection by its name or for a
-    folder of one, or for the whole library, collections included, or an error."""
-    if collection is not None:
-        collection_id = next(
-            (one_id for one_id, name in client._api.collection_names().items()
-             if name.casefold() == collection.casefold()), None)
-        if collection_id is None:
-            return {}, _failure(
-                f'Collection not found: "{collection}"', {"collection": collection},
-                {
-                    "summary": "No collection has this name.",
-                    "options": ["Copy `collection` verbatim from the `collections` a "
-                                "list_collections() call returns"],
-                },
-                "NOT_FOUND",
-            )
-        scope = {"collection_id": collection_id}
-        folder, error = _resolve_folder(client, path, allowed_ids, collection, scope)
-        if folder or not recursive:
-            scope.update(path=folder or "/", recursive=recursive)
-        return scope, error
-    folder, error = _resolve_folder(client, path, allowed_ids)
-    if not folder and (recursive or allowed_ids is not None):
-        return {}, error
-    return {"path": folder or "/", "recursive": recursive}, error
+    """``_scope`` of the folder at path, or an error. The top is all of it for a chat
+    held to some documents."""
+    folder, error = _resolve_folder(client, collection_id, path, allowed_ids)
+    return _scope(collection_id, folder, recursive or (
+        allowed_ids is not None and not folder)), error
 
 
 def _in_a_folder(scope: dict[str, Any]) -> bool:
-    """Whether the scope is one folder, not the top of the library or a collection."""
-    return scope.get("path", "/") != "/"
+    """Whether the scope is one folder, not the top."""
+    return scope["path"] != "/"
 
 
-def _as_filter(client, text: Any, collection: Optional[str],
+def _as_filter(client, collection_id: Optional[str], text: Any,
                allowed_ids: Optional[frozenset]) -> Any:
     """A filter from its JSON; what is none is left for list_documents to refuse. One on
     a field no document has is refused here: none would meet it, or with $ne every one,
@@ -466,8 +400,8 @@ def _as_filter(client, text: Any, collection: Optional[str],
         return text
     if wanted is None:  # "null", which list_documents would take for no filter
         return text
-    scope, _ = _resolve_scope(client, "", True, collection, allowed_ids)
-    documents = _scope_documents(_all_documents(client, **scope), allowed_ids)
+    documents = _scope_documents(
+        _all_documents(client, **_scope(collection_id)), allowed_ids)
     fields = dict.fromkeys(
         name for document in documents for name in document.get("metadata") or {})
     for field in _filter_fields(wanted):
@@ -491,16 +425,14 @@ def _filter_fields(wanted: Any) -> Iterator[str]:
                 yield key
 
 
-def _no_match_option(collection: Optional[str]) -> str:
-    return ("No document here meets the filter. See the fields and their values with "
-            "get_metadata_schema("
-            + (f'collection="{collection}")' if collection is not None else ")"))
+_NO_MATCH = ("No document here meets the filter. See the fields and their values with "
+             "get_metadata_schema()")
 
 
-def _ordered(client, documents: list[dict[str, Any]], order_by: str,
-             allowed_ids: Optional[frozenset]) -> list[dict[str, Any]]:
+def _ordered(client, collection_id: Optional[str], documents: list[dict[str, Any]],
+             order_by: str, allowed_ids: Optional[frozenset]) -> list[dict[str, Any]]:
     """Documents by one of their fields, those without it last: all of them, where
-    only documents elsewhere in the library have it."""
+    only documents in other folders have it."""
     from .local_api import _type
     field = order_by.removeprefix("-")
     own = {"name": "name", "created_at": "createdAt", "page_count": "pageNum"}
@@ -511,7 +443,8 @@ def _ordered(client, documents: list[dict[str, Any]], order_by: str,
         return _type(value), value.casefold() if isinstance(value, str) else value
     having = [doc for doc in documents if key(doc)[0]]
     if documents and not having and not any(
-            key(doc)[0] for doc in _scope_documents(_all_documents(client), allowed_ids)):
+            key(doc)[0] for doc in _scope_documents(
+                _all_documents(client, **_scope(collection_id)), allowed_ids)):
         raise PageIndexAPIError(
             f'order_by: no document has a "{field}" to sort by: it is "name", '
             '"created_at", "page_count" or a field get_metadata_schema() gives',
@@ -528,33 +461,9 @@ def _beginning(client, doc: dict[str, Any]) -> dict[str, str]:
     return {"preview": text} if text else {}
 
 
-def _place(client, doc: dict[str, Any]) -> dict[str, str]:
-    """What the tools take a listed document by: its path, and in a collection the
-    collection's name with it."""
-    if not doc.get("collectionId"):
-        return {"path": doc["path"]}
-    return {"collection": client._api.collection_names()[doc["collectionId"]],
-            "path": doc["path"]}
-
-
-def _reference(path: str, collection: Optional[str]) -> dict[str, str]:
+def _reference(path: str) -> dict[str, str]:
     """The fields that name a document in the answer about it."""
-    return {"doc_name": path, "path": path,
-            **({} if collection is None else {"collection": collection})}
-
-
-def _collections(client) -> list[dict[str, Any]]:
-    return sorted(({"name": row["name"], "description": row["description"],
-                    "document_count": row["document_count"]}
-                   for row in client.list_collections()["collections"]),
-                  key=lambda row: row["name"].casefold())
-
-
-def _collection_option(collection: str) -> str:
-    return (f"A `path` here is one inside the collection: read a document by this "
-            f'collection and its `path`, e.g. get_document(collection: "{collection}", '
-            "path: <its path>), and the same two parameters with the other "
-            "document tools")
+    return {"doc_name": path, "path": path}
 
 
 def _refetch_entry(client, doc_id: str) -> Optional[dict[str, Any]]:
@@ -839,17 +748,15 @@ def _outline_parts(tree: Any, budget: int) -> list[str]:
 
 # ── tool implementations (client-backed; mode-blind) ──
 
-def _list_documents(client, path: str = "", folder_id: str = "root",
-                    recursive: bool = False, sort: str = "time",
-                    offset: int = 0, limit: int = 10,
-                    collection: Optional[str] = None,
+def _list_documents(client, collection_id: Optional[str], path: str = "",
+                    folder_id: str = "", recursive: bool = False,
+                    sort: str = "time", offset: int = 0, limit: int = 10,
                     filter: Any = None, order_by: str = "",
                     _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
     if _allowed_ids is not None:
         recursive = True  # a chat held to some documents lists them flat
-    scope, error = _resolve_scope(
-        client, path if collection is not None else path or folder_id, recursive,
-        collection, _allowed_ids)
+    scope, error = _resolve_scope(client, collection_id, path or folder_id, recursive,
+                                  _allowed_ids)
     if error is not None:
         return error
     if sort != "time":
@@ -868,26 +775,23 @@ def _list_documents(client, path: str = "", folder_id: str = "root",
                          "options": ["Pass integer offset and limit values"]},
                         "INVALID_INPUT")
 
-    folders, collections = [], []
+    folders = []
     if filter not in (None, ""):
-        scope["filter"] = _as_filter(client, filter, collection, _allowed_ids)
+        scope["filter"] = _as_filter(client, collection_id, filter, _allowed_ids)
     # The folder's path, "" for the top.
-    here = scope.get("path", "").strip("/")
+    here = scope["path"].strip("/")
     if _allowed_ids is None and not order_by:
         listing = client.list_documents(limit=limit, offset=offset, **scope)
         window, total = listing["documents"], listing["total"]
     else:
         documents = _scope_documents(_all_documents(client, **scope), _allowed_ids)
         if order_by:
-            documents = _ordered(client, documents, order_by, _allowed_ids)
+            documents = _ordered(client, collection_id, documents, order_by, _allowed_ids)
         window, total = documents[offset:offset + limit], len(documents)
     if not recursive and not offset:  # the cloud gives them with every page
         folders = [{"path": row["path"], "document_count": row["document_count"]}
-                   for row in client.list_folders(
-                       collection_id=scope.get("collection_id"))["folders"]
+                   for row in client.list_folders(collection_id=collection_id)["folders"]
                    if row["path"].rpartition("/")[0] == here]
-        if collection is None and not here:
-            collections = _collections(client)
     window_end = offset + len(window)
     has_more = bool(window) and window_end < total
     next_offset = window_end if has_more else None
@@ -897,7 +801,7 @@ def _list_documents(client, path: str = "", folder_id: str = "root",
         status = doc.get("status") or "unknown"
         item = {
             "name": doc.get("name") or "Unknown Document",
-            **_place(client, doc),
+            "path": doc["path"],
             **({"description": doc["description"]} if doc.get("description") else {}),
             **({"status": status} if status != "completed" else {}),
             "created_at": _normalize_created_at(doc.get("createdAt")),
@@ -911,7 +815,6 @@ def _list_documents(client, path: str = "", folder_id: str = "root",
         items.append(item)
 
     data: dict[str, Any] = {
-        **({"collection": collection} if collection is not None else {}),
         "documents": items,
         "total": total,
         "sort": order_by or sort,
@@ -920,90 +823,51 @@ def _list_documents(client, path: str = "", folder_id: str = "root",
     }
     if not recursive and not offset:
         data["folders"] = folders
-    if collections:
-        data["collections"] = collections
 
-    if not items and not folders and not collections and offset == 0:
+    if not items and not folders and offset == 0:
         if filter:
-            empty = _no_match_option(collection)
-        elif collection is not None:
-            empty = ("This collection is empty. See the other collections with "
-                     "list_collections(), or the folder tree with list_documents()"
-                     if not here else
-                     "No document is in this folder of the collection. List the "
-                     f'collection\'s top with list_documents(collection="{collection}")')
+            empty = _NO_MATCH
         elif here:
             empty = ("This folder is empty. List another folder, or the library "
                      "root with list_documents()")
         else:
-            empty = "The library is empty: no document has been added to it yet."
+            empty = "There are no documents here."
         return _success(data, {"summary": "Nothing to show", "options": [empty]})
 
     options = []
     if filter and not items and not offset:
-        options.append(_no_match_option(collection) + ", or look in the folders below "
+        options.append(_NO_MATCH + ", or look in the folders below "
                        "this one too with recursive: true")
-    if items and collection is not None:
-        options.append(_collection_option(collection))
     if folders:
         options.append("Documents inside the sub-folders are not listed here: "
-                       "list a sub-folder with list_documents("
-                       + (f'collection="{collection}", ' if collection is not None else "")
-                       + "path=…), or every document under this folder with "
-                       "recursive=true")
-    if collections:
-        options.append("The documents of the collections are not listed here: list a "
-                       'collection with list_documents(collection="<name>"), or every '
-                       "document of the library with recursive=true")
+                       "list a sub-folder with list_documents(path=…), or every "
+                       "document under this folder with recursive=true")
     if has_more:
         options.append("Repeat this call with the same arguments and "
                        "`offset: next_offset` to load more documents")
     summary = ("Showing "
-               + "".join(f"{len(rows)} {kind}(s) and " for kind, rows in
-                         (("folder", folders), ("collection", collections))
-                         if rows)
+               + (f"{len(folders)} folder(s) and " if folders else "")
                + f"{len(items)} document(s)"
-               + (f' in collection "{collection}"' if collection is not None else "")
                + (" (more available)" if has_more else "")
-               if items or folders or collections else "Nothing to show")
+               if items or folders else "Nothing to show")
     return _success(data, {"summary": summary, "options": options})
 
 
-def _list_collections(client) -> tuple[dict, bool]:
-    collections = _collections(client)
-    if not collections:
-        return _success({"collections": []}, {
-            "summary": "No collections to show",
-            "options": ["Documents outside collections are in the folder tree: browse "
-                        "it with list_documents()"]})
-    return _success({"collections": collections}, {
-        "summary": f"{len(collections)} collection(s)",
-        "options": ['List a collection\'s documents with '
-                    'list_documents(collection="<name>")',
-                    "Find the documents that answer a question with "
-                    'search_documents(questions=[…], collection="<name>")']})
-
-
-def _get_folder_structure(client, path: str = "", depth: Optional[int] = None,
-                          collection: Optional[str] = None) -> tuple[dict, bool]:
-    """The library's folders, or those the paths of a collection's documents name: the
-    folder as its `path` ("" for the top) and `document_count`, its count at any depth,
-    with its `folders` nested the same way, ``depth`` levels of them or all. A folder is
+def _get_folder_structure(client, collection_id: Optional[str], path: str = "",
+                          depth: Optional[int] = None) -> tuple[dict, bool]:
+    """The collection's folders: the folder as its `path` ("" for the top) and
+    `document_count`, its count at any depth, with its `folders` nested the same way,
+    ``depth`` levels of them or all. A folder is
     `truncated` when not all of its folders are shown."""
     try:
         levels = math.inf if depth is None else max(int(depth), 1)
     except (TypeError, ValueError):
         levels = math.inf
-    scope: dict[str, Any] = {}
-    if collection is None:
-        folder, error = _resolve_folder(client, path)
-    else:
-        scope, error = _resolve_scope(client, path, True, collection)
-        folder = scope.get("path", "")
+    folder, error = _resolve_folder(client, collection_id, path)
     if error is not None:
         return error
     children: dict[str, list] = {}
-    for row in client.list_folders(collection_id=scope.get("collection_id"))["folders"]:
+    for row in client.list_folders(collection_id=collection_id)["folders"]:
         children.setdefault(row["path"].rpartition("/")[0], []).append(row)
     shown: list[dict] = []
     truncated = False
@@ -1022,42 +886,26 @@ def _get_folder_structure(client, path: str = "", depth: Optional[int] = None,
             out["folders"] = folders
         return out
 
-    files = client.list_documents(limit=1, **(scope or {
-        "path": folder or "/", "recursive": True}))["total"]
+    files = client.list_documents(limit=1, **_scope(collection_id, folder))["total"]
     tree = node(folder, files, levels)
-    # What a call that looks into one of these folders takes.
-    place = ("" if collection is None else f'collection="{collection}", ') + "path=…"
-    options = [f"List a folder's documents with list_documents({place}), or search them "
-               f"with search_documents(questions=…, {place})"]
+    options = ["List a folder's documents with list_documents(path=…), or search them "
+               "with search_documents(questions=…, path=…)"]
     if truncated:
         options.append(
             "A folder marked `truncated` has folders not shown here, below `depth` or "
             f"past the {_MAX_STRUCTURE_FOLDERS} one answer shows: see them with "
-            f"get_folder_structure({place}) on that folder.")
-    if not folder and collection is None:
-        # Unsaid, the tree's counts are taken for the whole library's.
-        filled = [row["document_count"] for row in _collections(client)
-                  if row["document_count"]]
-        if filled:
-            options.append(
-                f"The library holds {files + sum(filled)} document(s): {files} in this "
-                f"tree, and {sum(filled)} in {len(filled)} collection(s), which it does "
-                "not show. See those with list_collections(), and a collection's own "
-                "folders with get_folder_structure(collection=…).")
-    return _success({**({} if collection is None else {"collection": collection}), **tree},
-                    {"summary": f"{len(shown)} folder(s), {files} document(s)",
-                     "options": options})
+            "get_folder_structure(path=…) on that folder.")
+    return _success(tree, {"summary": f"{len(shown)} folder(s), {files} document(s)",
+                           "options": options})
 
 
-def _get_metadata_schema(client, collection: Optional[str] = None,
+def _get_metadata_schema(client, collection_id: Optional[str],
                          _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
     from .local_api import _fields
-    scope, error = _resolve_scope(client, "", True, collection, _allowed_ids)
-    if error is not None:
-        return error
-    documents = _scope_documents(_all_documents(client, **scope), _allowed_ids)
+    documents = _scope_documents(
+        _all_documents(client, **_scope(collection_id)), _allowed_ids)
     fields = _fields(documents, None, "document_count")
-    said = client._api.field_descriptions(scope.get("collection_id"))
+    said = client._api.field_descriptions(collection_id)
     for key, field in fields.items():
         if key in said:
             field["description"] = said[key]
@@ -1080,17 +928,12 @@ def _get_metadata_schema(client, collection: Optional[str] = None,
         options.append("`not_listed_count` counts a field's other values: a `filter` finds the "
                        "documents of those too")
     return _success({
-        **({"collection": collection} if collection is not None else {}),
         "document_count": len(documents), "fields": fields,
     }, {"summary": f"{len(fields)} metadata field(s) in {len(documents)} document(s)",
         "options": options})
 
 
-_WIDER = ("Widen the scope: drop `path` to search the whole library, or the whole "
-          "collection when `collection` is passed")
-_IN_COLLECTION_OPTION = (
-    "The `path` of a document with a `collection` is one inside that collection: read "
-    "it by this `collection` and its `path`, with every document tool")
+_WIDER = "Widen the scope: drop `path` to search the whole library"
 
 
 def _parse_questions(questions, top_k) -> "tuple[list[str], int, Optional[_ToolResult]]":
@@ -1115,32 +958,32 @@ def _parse_questions(questions, top_k) -> "tuple[list[str], int, Optional[_ToolR
         "INVALID_INPUT")
 
 
-def _search_documents(client, questions: list[str], top_k: Optional[int] = None,
-                      path: str = "", folder_id: str = "root", recursive: bool = True,
-                      collection: Optional[str] = None, filter: Any = None,
+def _search_documents(client, collection_id: Optional[str], questions: list[str],
+                      top_k: Optional[int] = None, path: str = "",
+                      folder_id: str = "", recursive: bool = True,
+                      filter: Any = None,
                       _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
     asked, wanted, error = _parse_questions(questions, top_k)
     if error is not None:
         return error
-    scope, error = _resolve_scope(
-        client, path if collection is not None else path or folder_id, recursive,
-        collection, _allowed_ids)
+    scope, error = _resolve_scope(client, collection_id, path or folder_id, recursive,
+                                  _allowed_ids)
     if error is not None:
         return error
     if filter not in (None, ""):
-        scope["filter"] = _as_filter(client, filter, collection, _allowed_ids)
+        scope["filter"] = _as_filter(client, collection_id, filter, _allowed_ids)
     documents = _scope_documents(_all_documents(client, **scope), _allowed_ids)
     ready = {doc["id"]: doc for doc in documents if doc["status"] == "completed"}
     processing = sum(doc["status"] not in ("completed", "failed") for doc in documents)
     if client._api.relevance_search and ready:
         return _judged_documents(client, asked, None if top_k is None else wanted, ready,
-                                     processing, scope, collection)
+                                 processing, scope)
 
     def listed(doc_id: str, hits: list, about: bool) -> dict[str, Any]:
         doc = ready[doc_id]
         metadata = _flat_metadata(doc.get("metadata"))
         described = {"description": doc["description"]} if doc.get("description") else {}
-        return {"name": doc["name"], **_place(client, doc), "page_count": doc["pageNum"],
+        return {"name": doc["name"], "path": doc["path"], "page_count": doc["pageNum"],
                 # Not in the cloud's results, these two: where this search found the
                 # words, and when the document was added.
                 "matching_pages": [page for page, _ in hits[:_SEARCH_RESULTS]],
@@ -1151,8 +994,9 @@ def _search_documents(client, questions: list[str], top_k: Optional[int] = None,
 
     results = []
     left_out = False
-    for question, hits, named in zip(asked, client._api.search(asked, list(ready)),
-                                     client._api.search_names(asked, list(ready))):
+    for question, hits, named in zip(
+            asked, client._api.search(collection_id, asked, list(ready)),
+            client._api.search_names(collection_id, asked, list(ready))):
         found: dict[str, list] = {doc_id: [] for doc_id in named}
         for doc_id, page, score in hits:
             found.setdefault(doc_id, []).append((page, score))
@@ -1182,10 +1026,6 @@ def _search_documents(client, questions: list[str], top_k: Optional[int] = None,
 
     options = []
     if any(result["documents"] for result in results):
-        if collection is not None:
-            options.append(_collection_option(collection))
-        elif any("collection" in row for result in results for row in result["documents"]):
-            options.append(_IN_COLLECTION_OPTION)
         options.append("Read the matching pages of the best documents with "
                        "read_pages(), or search inside one with search_pages()")
         if any("more_documents" in result for result in results):
@@ -1201,12 +1041,11 @@ def _search_documents(client, questions: list[str], top_k: Optional[int] = None,
         options += ["Ask in other words: the ones a document would use, as this search "
                     "matches words, not meaning",
                     *([_WIDER] if _in_a_folder(scope) else []),
-                    "List what is here with list_documents("
-                    + (f'collection="{collection}")' if collection is not None else ")")]
+                    "List what is here with list_documents()"]
         summary = (f"Searched {len(ready)} document(s): none has these words in its text, "
                    "file name or description.")
     else:
-        options.append(_no_match_option(collection) if filter and not documents else
+        options.append(_NO_MATCH if filter and not documents else
                        "List the library with list_documents()")
         summary = "There are no documents here to search."
     if ready and not all(result["documents"] for result in results):
@@ -1224,14 +1063,14 @@ def _search_documents(client, questions: list[str], top_k: Optional[int] = None,
 
 def _judged_documents(client, asked: list[str], top_k: Optional[int],
                           ready: dict[str, dict[str, Any]], processing: int,
-                          scope: dict[str, Any], collection: Optional[str]) -> _ToolResult:
+                          scope: dict[str, Any]) -> _ToolResult:
     """What the cloud's search_documents answers, over the local documents ``ready``."""
     from .local_relevance_search import MAX_DOCUMENTS, listed
     if len(ready) > MAX_DOCUMENTS:
         message = (f"This search covers {len(ready)} documents, and one search looks at "
                    f"{MAX_DOCUMENTS} at most.")
         return _failure(message, None, {"summary": message, "options": [
-            "Narrow it with `path` to one folder, `collection`, `filter`, or "
+            "Narrow it with `path` to one folder, `filter`, or "
             "`recursive=false` to the documents at the library root",
             "When a listing alone picks the documents, list them with list_documents(), "
             "which has no such limit"]}, "INVALID_INPUT")
@@ -1244,7 +1083,7 @@ def _judged_documents(client, asked: list[str], top_k: Optional[int],
     def row(doc_id: str, relevance: float) -> dict[str, Any]:
         doc = ready[doc_id]
         metadata = _flat_metadata(doc.get("metadata"))
-        return {"name": doc["name"], **_place(client, doc), "page_count": doc["pageNum"],
+        return {"name": doc["name"], "path": doc["path"], "page_count": doc["pageNum"],
                 **({"metadata": metadata} if metadata is not None else {}),
                 "relevance": round(relevance, 1)}
 
@@ -1261,11 +1100,6 @@ def _judged_documents(client, asked: list[str], top_k: Optional[int],
     options = []
     if any(result["documents"] for result in results):
         summary = f"Searched {len(ready)} document(s)."
-        if collection is not None:
-            options.append(_collection_option(collection))
-        elif any("collection" in found for result in results
-                 for found in result["documents"] + result.get("more_documents", [])):
-            options.append(_IN_COLLECTION_OPTION)
         if any("more_documents" in result for result in results):
             options.append("If those listed do not answer, read the more_documents before "
                            "searching again")
@@ -1296,15 +1130,15 @@ def _search_failure(client, exc: Exception, instead: str) -> _ToolResult:
                     "Search again only if the error looks temporary"]}, "INTERNAL_ERROR")
 
 
-def _search_pages(client, path: str, questions: list[str], top_k: Optional[int] = None,
+def _search_pages(client, collection_id: Optional[str], path: str,
+                  questions: list[str], top_k: Optional[int] = None,
                   start_page: Optional[int] = None, end_page: Optional[int] = None,
-                  collection: Optional[str] = None,
                   _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
     asked, wanted, error = _parse_questions(questions, top_k)
     if error is not None:
         return error
-    entry, error = _resolve_document(client, path, allowed_ids=_allowed_ids,
-                                     collection=collection)
+    entry, error = _resolve_document(client, collection_id, path,
+                                     allowed_ids=_allowed_ids)
     if error is not None:
         return error
     assert entry is not None
@@ -1325,9 +1159,9 @@ def _search_pages(client, path: str, questions: list[str], top_k: Optional[int] 
     pictured = set(client._api.picture_pages(entry["id"]))
     if client._api.relevance_search:
         return _judged_pages(client, entry, asked, None if top_k is None else wanted,
-                                 first, last, pictured, _reference(path, collection))
+                                 first, last, pictured, _reference(path))
     results = []
-    for question, hits in zip(asked, client._api.search(asked, [entry["id"]])):
+    for question, hits in zip(asked, client._api.search(collection_id, asked, [entry["id"]])):
         found = [page for _, page, _ in hits if first <= page <= last]
         listing = wanted + (_SEARCH_RESULTS if top_k is None else 0)
         more = found[wanted:listing]
@@ -1360,7 +1194,7 @@ def _search_pages(client, path: str, questions: list[str], top_k: Optional[int] 
                        "Look at the likely ones with read_pages() before you say that "
                        "the document does not have something")
     return _success(
-        {**_reference(path, collection), "doc_name": entry["name"], "results": results},
+        {**_reference(path), "doc_name": entry["name"], "results": results},
         {"summary": summary, "options": options})
 
 
@@ -1400,11 +1234,11 @@ def _judged_pages(client, entry: dict[str, Any], asked: list[str],
              "get_outline()"]})
 
 
-def _get_document(client, path: str, wait_for_completion: bool = False,
-                  collection: Optional[str] = None,
+def _get_document(client, collection_id: Optional[str], path: str,
+                  wait_for_completion: bool = False,
                   _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
-    entry, error = _resolve_document(client, path, allowed_ids=_allowed_ids,
-                                     collection=collection)
+    entry, error = _resolve_document(client, collection_id, path,
+                                     allowed_ids=_allowed_ids)
     if error is not None:
         return error
     assert entry is not None
@@ -1417,11 +1251,9 @@ def _get_document(client, path: str, wait_for_completion: bool = False,
     page_num = entry.get("pageNum") or 0
     outline = None
     if is_ready:
-        tree = client.get_tree(entry["id"], include_text=False).get("result")
-        outline = ("ready" if _headings(tree) else
+        outline = ("ready" if _headings(client._api.get_tree(entry["id"])) else
                    "building" if client._api.outline_building(entry["id"]) else "none")
-    address = (f'path: "{path}"' if collection is None else
-               f'collection: "{collection}", path: "{path}"')
+    address = f'path: "{path}"'
 
     suggestions: list[str] = []
     if is_processing:
@@ -1446,7 +1278,7 @@ def _get_document(client, path: str, wait_for_completion: bool = False,
 
     data: dict[str, Any] = {
         "name": entry.get("name") or "Unknown Document",
-        **({} if collection is None else {"collection": collection}), "path": path,
+        "path": path,
         **({"description": entry["description"]} if entry.get("description") else {}),
         "status": status,
         **({"error": entry["error"]} if entry.get("error") else {}),
@@ -1469,11 +1301,11 @@ def _get_document(client, path: str, wait_for_completion: bool = False,
     })
 
 
-def _get_outline(client, path: str, part: int = 1, wait_for_completion: bool = False,
-                 collection: Optional[str] = None,
+def _get_outline(client, collection_id: Optional[str], path: str, part: int = 1,
+                 wait_for_completion: bool = False,
                  _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
-    entry, error = _resolve_document(client, path, allowed_ids=_allowed_ids,
-                                     collection=collection)
+    entry, error = _resolve_document(client, collection_id, path,
+                                     allowed_ids=_allowed_ids)
     if error is not None:
         return error
     assert entry is not None
@@ -1490,9 +1322,7 @@ def _get_outline(client, path: str, part: int = 1, wait_for_completion: bool = F
         while True:
             # Asked before the outline is read: one finished in between is read.
             building = client._api.outline_building(entry["id"])
-            parts = _outline_parts(client.get_tree(
-                entry["id"], node_summary=True, include_text=False).get("result"),
-                _CHAR_BUDGET)
+            parts = _outline_parts(client._api.get_tree(entry["id"]), _CHAR_BUDGET)
             if (parts or not (building and wait_for_completion)
                     or time.monotonic() >= deadline):
                 break
@@ -1511,7 +1341,7 @@ def _get_outline(client, path: str, part: int = 1, wait_for_completion: bool = F
             },
             "INTERNAL_ERROR",
         )
-    data = {**_reference(path, collection), "page_count": entry.get("pageNum")}
+    data = {**_reference(path), "page_count": entry.get("pageNum")}
     if not parts:
         return _success(
             {**data, "structure": "", "outline_status": "building" if building else "none"},
@@ -1544,12 +1374,12 @@ def _get_outline(client, path: str, part: int = 1, wait_for_completion: bool = F
     )
 
 
-def _read_text(client, path: str, pages: str, wait_for_completion: bool = False,
-               collection: Optional[str] = None,
+def _read_text(client, collection_id: Optional[str], path: str, pages: str,
+               wait_for_completion: bool = False,
                _allowed_ids: Optional[frozenset] = None,
                _pictures: bool = True) -> tuple[dict, bool]:
-    entry, error = _resolve_document(client, path, allowed_ids=_allowed_ids,
-                                     collection=collection)
+    entry, error = _resolve_document(client, collection_id, path,
+                                     allowed_ids=_allowed_ids)
     if error is not None:
         return error
     assert entry is not None
@@ -1568,7 +1398,7 @@ def _read_text(client, path: str, pages: str, wait_for_completion: bool = False,
 
     doc_id = entry["id"]
     try:
-        page_data = client.get_ocr(doc_id, format="page").get("result") or []
+        page_data = client._ocr(doc_id).get("result") or []
     except PageIndexAPIError as exc:
         return _failure(
             f"Failed to retrieve page content: {exc}",
@@ -1670,7 +1500,7 @@ def _read_text(client, path: str, pages: str, wait_for_completion: bool = False,
                    f"page{'' if len(content) == 1 else 's'}.")
     return _success(
         {
-            **_reference(path, collection),
+            **_reference(path),
             "total_pages": max_page,
             "requested_pages": _format_page_spec(requested),
             "returned_pages": _format_page_spec(included),
@@ -1727,17 +1557,17 @@ def _picture_option(pictured: list[int], attached: list[int],
             'read_pages(mode="image") before answering from them.')
 
 
-def _read_pictures(client, path: str, pages: str, wait_for_completion: bool = False,
-                   collection: Optional[str] = None,
+def _read_pictures(client, collection_id: Optional[str], path: str, pages: str,
+                   wait_for_completion: bool = False,
                    _allowed_ids: Optional[frozenset] = None,
                    _region: Optional[tuple] = None) -> tuple[dict, bool]:
     payload, is_error = _read_text(
-        client, path, pages, wait_for_completion=wait_for_completion,
-        collection=collection, _pictures=False, _allowed_ids=_allowed_ids)
+        client, collection_id, path, pages, wait_for_completion=wait_for_completion,
+        _pictures=False, _allowed_ids=_allowed_ids)
     if is_error:
         return payload, is_error
-    entry, error = _resolve_document(client, path, allowed_ids=_allowed_ids,
-                                     collection=collection)
+    entry, error = _resolve_document(client, collection_id, path,
+                                     allowed_ids=_allowed_ids)
     if error is not None:
         return error
     assert entry is not None
@@ -1750,7 +1580,7 @@ def _read_pictures(client, path: str, pages: str, wait_for_completion: bool = Fa
         if _region is None:  # a failure here must not cost the caller the text
             if isinstance(exc, PageIndexAPIError):  # a document without pictures
                 payload, is_error = _read_text(
-                    client, path, pages, collection=collection, _allowed_ids=_allowed_ids)
+                    client, collection_id, path, pages, _allowed_ids=_allowed_ids)
                 if is_error:
                     return payload, is_error
             else:
@@ -1768,8 +1598,8 @@ def _read_pictures(client, path: str, pages: str, wait_for_completion: bool = Fa
     return payload, False
 
 
-def _read_pages(client, path: str, pages: str, mode: str = "image",
-                wait_for_completion: bool = False, collection: Optional[str] = None,
+def _read_pages(client, collection_id: Optional[str], path: str, pages: str,
+                mode: str = "image", wait_for_completion: bool = False,
                 _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
     read = {"image": _read_pictures, "text": _read_text}.get(str(mode))
     if read is None:
@@ -1779,12 +1609,12 @@ def _read_pages(client, path: str, pages: str, mode: str = "image",
              "options": ['Pass mode: "text" for the text alone, or "image" for the '
                          "pages' pictures too"]},
             "INVALID_INPUT")
-    return read(client, path, pages, wait_for_completion=wait_for_completion,
-                collection=collection, _allowed_ids=_allowed_ids)
+    return read(client, collection_id, path, pages,
+                wait_for_completion=wait_for_completion, _allowed_ids=_allowed_ids)
 
 
-def _zoom_in(client, path: str, page_number: int, bbox: list,
-             collection: Optional[str] = None,
+def _zoom_in(client, collection_id: Optional[str], path: str, page_number: int,
+             bbox: list,
              _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
     if not str(page_number).isdecimal():
         return _failure(
@@ -1806,19 +1636,19 @@ def _zoom_in(client, path: str, page_number: int, bbox: list,
             {"summary": "Invalid bbox", "options": ["e.g. [0, 0.3, 1, 0.6]"]},
             "INVALID_INPUT")
     payload, is_error = _read_pictures(
-        client, path, str(page_number), collection=collection,
+        client, collection_id, path, str(page_number),
         _allowed_ids=_allowed_ids, _region=region)
     if is_error:
         return payload, is_error
     return _success(
-        {**_reference(payload["doc_name"], collection), "page_number": int(page_number),
+        {**_reference(payload["doc_name"]), "page_number": int(page_number),
          "bbox": list(region), "_pictures": payload["_pictures"]},
         {"summary": f"Part of page {page_number}.",
          "options": ["If what you need is not in this picture, zoom in on another "
                      "part of the page"]})
 
 
-def _remove_document(client, paths: list[str], collection: Optional[str] = None,
+def _remove_document(client, collection_id: Optional[str], paths: list[str],
                      _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
     if not isinstance(paths, list) or not paths:
         return _failure("At least one document path is required", None,
@@ -1841,18 +1671,13 @@ def _remove_document(client, paths: list[str], collection: Optional[str] = None,
                         {"summary": "Too many documents in one call",
                          "options": ["Delete at most 10 documents per call"]},
                         "INVALID_INPUT")
-    scope, error = _resolve_scope(client, "", True, collection)
-    if error is not None:
-        return error
-    documents = _all_documents(client, **scope)
+    documents = _all_documents(client, **_scope(collection_id))
     results = []
     for path in paths:
-        entry, error = _resolve_document(client, path, documents=documents,
-                                         allowed_ids=_allowed_ids, collection=collection)
-        named = _reference(path, collection)
-        # Only by the full path: once a.pdf is deleted, its name alone would name
-        # the a.pdf of a folder.
-        if error is not None or entry is None or (entry["path"] or path) != path:
+        entry, error = _resolve_document(client, collection_id, path, documents,
+                                         _allowed_ids)
+        named = _reference(path)
+        if error is not None or entry is None:
             results.append({**named, "status": "not_found"})
             continue
         try:
@@ -1874,7 +1699,6 @@ def _remove_document(client, paths: list[str], collection: Optional[str] = None,
 
 _IMPLEMENTATIONS: dict[str, Callable[..., tuple[dict, bool]]] = {
     "list_documents": _list_documents,
-    "list_collections": _list_collections,
     "search_documents": _search_documents,
     "get_folder_structure": _get_folder_structure,
     "get_metadata_schema": _get_metadata_schema,
@@ -1902,30 +1726,12 @@ def _coerce_bool_args(schema: dict, kwargs: dict[str, Any]) -> None:
             kwargs[key] = value.strip().lower() not in ("false", "no", "0", "")
 
 
-def _name_in_collection(name: str, kwargs: dict[str, Any]) -> Optional[_ToolResult]:
-    """Puts the `doc_name` the cloud's tools name a document in a collection by where
-    the tool takes its path. The error, when the call names the document by two that
-    differ or by neither."""
-    properties = _contract(name)["schema"]["properties"]
-    place, named = (("paths", "doc_names") if "doc_names" in properties
-                    else ("path", "doc_name"))
-    if named not in properties:
-        return None  # of a tool that takes a folder
-    by_name = kwargs.pop(named, None)
-    path = kwargs.setdefault(place, by_name)
-    if path and by_name in (None, path):
-        return None
-    return _failure(
-        f"With `collection`, name the document by its `{place}` in the collection", None,
-        {"summary": "Invalid tool arguments",
-         "options": [f"Copy `{place}` from the `path` that "
-                     "list_documents(collection=…) or search_documents() gives"]},
-        "INVALID_INPUT")
-
-
-def call_tool(client, name: str, arguments: dict[str, Any],
-              doc_ids=None, pictures: Optional[list] = None) -> tuple[str, bool]:
-    """Run one contract tool; returns (envelope_json, is_error). Never raises
+def call_tool(client, collection_id: Optional[str], name: str,
+              arguments: dict[str, Any], doc_ids=None,
+              pictures: Optional[list] = None) -> tuple[str, bool]:
+    """Run one contract tool on a collection's documents, None the default one's;
+    returns (envelope_json, is_error). The model is not asked which collection:
+    whoever gives it the tools says. Never raises
     for tool-level failures — unexpected exceptions become error envelopes.
     ``pictures`` receives the content blocks that follow the envelope.
     ``doc_ids`` restricts every document lookup to that allowlist (the local
@@ -1956,16 +1762,11 @@ def call_tool(client, name: str, arguments: dict[str, Any],
     # "omit if ..." semantics, same as the cloud bridge invoker).
     kwargs = {key: value for key, value in (arguments or {}).items()
               if not key.startswith("_") and value is not None}
-    if "collection" in kwargs:
-        error = _name_in_collection(name, kwargs)
-        if error is not None:
-            return _dumps(error[0]), True
     # Refused, not passed over: it may be what the answer was to be held to.
     unknown = kwargs.keys() - inspect.signature(implementation).parameters.keys()
     if unknown:
         payload, is_error = _failure(
-            f"{name}() does not take {', '.join(sorted(unknown))}"
-            + (" without collection" if unknown <= {"doc_name", "doc_names"} else ""), None,
+            f"{name}() does not take {', '.join(sorted(unknown))}", None,
             {"summary": "Invalid tool arguments",
              "options": [f"Its parameters: {', '.join(_local_schema(name)['properties'])}"]},
             "INVALID_INPUT",
@@ -1976,7 +1777,7 @@ def call_tool(client, name: str, arguments: dict[str, Any],
         if doc_ids is not None:
             ids = [doc_ids] if isinstance(doc_ids, str) else doc_ids
             kwargs["_allowed_ids"] = frozenset(str(one_id) for one_id in ids)
-        bound = inspect.signature(implementation).bind(client, **kwargs)
+        bound = inspect.signature(implementation).bind(client, collection_id, **kwargs)
     except TypeError as exc:
         payload, is_error = _failure(
             f"Invalid arguments for {name}: {exc}", None,
@@ -2022,30 +1823,12 @@ def _tool_docstring(description: str, properties: dict[str, Any]) -> str:
 _DOCUMENT_TOOLS = ("get_document", "get_outline", "search_pages", "read_pages",
                    "zoom_in")
 _LOCAL_HIDDEN_PARAMS: dict[str, tuple[str, ...]] = {
-    "list_documents": ("folder_id", "sort"),
-    "search_documents": ("query", "limit", "folder_id"),
+    "list_documents": ("folder_id", "sort", "collection"),
+    "search_documents": ("query", "limit", "folder_id", "collection"),
     "get_folder_structure": ("folder_id", "include_counts"),
-    # doc_name(s): the cloud names a collection's document by it, having no path for one.
-    "remove_document": ("folder_id", "doc_names"),
-    **{tool: ("folder_id", "doc_name") for tool in _DOCUMENT_TOOLS},
+    "remove_document": ("folder_id", "doc_names", "collection"),
+    **{tool: ("folder_id", "doc_name", "collection") for tool in _DOCUMENT_TOOLS},
 }
-# A local collection's documents have paths, and so folders, which the cloud's do not.
-_LOCAL_PARAMS.update({tool: {**_LOCAL_PARAMS.get(tool, {}), "collection": {
-    "type": "string", "minLength": 1, "description": (
-        "A collection's `name`, copied verbatim from a list_collections() response. A "
-        "collection is a set of documents beside the folder tree, with folders of its "
-        "own, which get_folder_structure(collection=…) shows. With it, `path` is a "
-        "folder inside the collection, and left out the collection's top.")}}
-    for tool in ("list_documents", "search_documents", "get_folder_structure")})
-_LOCAL_PARAMS.update({tool: {"collection": {
-    "description": (
-        "The collection the document is in: the `collection` a listing or a search "
-        "result gives beside the document's `path`. With it, `path` is the document's "
-        "path inside that collection.")}} for tool in _DOCUMENT_TOOLS})
-_LOCAL_PARAMS["remove_document"] = {"collection": {
-    "description": (
-        "The collection the documents are in, by its `name` from list_collections(). "
-        "With it, `paths` are their paths inside that collection.")}}
 # The cloud requires none because its deprecated `query` stands for them.
 _LOCAL_REQUIRED: dict[str, list[str]] = {"search_documents": ["questions"]}
 
@@ -2066,9 +1849,9 @@ _LOCAL_DESCRIPTIONS: dict[str, str] = {
         "matched): read them with "
         "`read_pages()`, or search further inside the document with "
         "`search_pages()`. `more_documents` lists the next best: read them only when "
-        "the first did not answer. It looks in the whole library, collections included. "
-        "When a folder narrows the documents, pass it here as `path`, and a collection "
-        "as `collection`; when a folder listing alone picks them, "
+        "the first did not answer. "
+        "When a folder narrows the documents, pass it here as `path`; when a folder "
+        "listing alone picks them, "
         "use `list_documents()`."
     ),
     "search_pages": (
@@ -2089,9 +1872,6 @@ _LOCAL_DESCRIPTIONS: dict[str, str] = {
 # (cloud text, local text) pairs: the cloud's sentences about prices and
 # get_document_image(), which a local library does not have.
 _LOCAL_REWRITES: dict[str, tuple[tuple[str, str], ...]] = {
-    "list_documents": ((
-        "the bare call lists the library root,",
-        "the bare call lists the library root, with its collections beside its folders,"),),
     "search_pages": ((
         "A document listed with `page_search: false` has no page records to search: read "
         "it with `get_document_structure()` and `get_page_content()` instead. ", ""), (
@@ -2099,25 +1879,11 @@ _LOCAL_REWRITES: dict[str, tuple[tuple[str, str], ...]] = {
         "`get_page_content()`", "`read_pages()`"),
         ("look at it with `view_pages()`", "look at it with `read_pages(mode=\"image\")`"),
         (_CLOUD_NAMED_BY, _NAMED_BY)),
-    "list_collections": ((
-        "flat sets of documents kept beside the folder tree.",
-        "sets of documents kept beside the folder tree, each with folders of its own."), (
-        "The folder listing of `browse_documents()` and `get_folder_structure()` never "
-        "show a collection or its documents, so when the question names a collection, "
-        "find it here, then pass its",
-        "When the question names a collection, pass its"), (
-        "Its documents have no `path`: read one with the document tools by `collection` "
-        "and the document's `name` as `doc_name`.",
-        "`get_folder_structure(collection=…)` shows its folders. Read one of its "
-        "documents with the document tools by `collection` and the document's `path`.")),
     "get_document": ((_CLOUD_NAMED_BY, _NAMED_BY),),
     "get_folder_structure": ((
         "each folder with its `path`.",
         "each folder with its `path` and `document_count`, which counts the documents of "
-        "the folders under it too."), (
-        "for a folder path, returns that subtree only.",
-        "for a folder path, returns that subtree only. With `collection`, the tree is of "
-        "the folders inside that collection: pass one's `path` with the `collection`."),),
+        "the folders under it too."),),
     "get_outline": ((_CLOUD_NAMED_BY, _NAMED_BY),),
     "remove_document": ((
         " A document still processing (e.g. just uploaded) cannot be deleted until "
@@ -2135,17 +1901,7 @@ _LOCAL_PARAM_REWRITES: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
     **{(tool, "path"): ((
         ', and "Shared with me" / "Following" are the read-only shared folders '
         "there. Takes precedence over folder_id.", "."),) for tool in _FOLDER_TOOLS},
-    **{(tool, "path"): ((
-        "A document at the library root is just its file name.",
-        "A document at the library root is just its file name. One listed with a "
-        "`collection` is named by its `path` and that `collection`."),)
-       for tool in _DOCUMENT_TOOLS},
-    ("list_documents", "recursive"): ((
-        "omits sub-folders.",
-        "omits sub-folders; at the library root these are all its documents, those in "
-        "collections too."),),
     ("search_documents", "recursive"): (
-        ("the whole library", "the whole library, its collections too"),
         (', including the read-only "Shared with me" and "Following" folders', ""),
         (", directly-shared documents for the read-only folders", "")),
 }
@@ -2516,11 +2272,12 @@ def _tool_specs(client, include_management: bool = False, doc_ids=None,
     ``doc_ids`` is the local chat scope, already validated and dropped on
     cloud by ``_local_doc_scope``. A dict passed as ``annotations``
     receives each annotated tool's MCP annotations by name: the server's
-    on cloud, the contract's locally. ``collection`` is the chat's
-    collection, by name: every tool that takes one is held to it, and the
-    others that show where documents are are left out: on cloud the
-    folder-tree tools, locally list_collections. ``seen`` records the pages
-    the cloud tools picture."""
+    on cloud, the contract's locally. ``collection`` is the one the tools
+    are held to. Locally its ID, None the default one's: a tool reads one
+    collection, and the model is not told which. On cloud its name, which
+    every tool that takes one is given, the folder-tree tools left out;
+    None leaves it to the model. ``seen`` records the pages the cloud
+    tools picture."""
     if getattr(client, "api_key", None):
         bridge = _cloud_bridge(client, gated=not include_management)
         tools_meta = bridge.list_tools()
@@ -2545,17 +2302,14 @@ def _tool_specs(client, include_management: bool = False, doc_ids=None,
                                  seen))
                 for meta in tools_meta]
 
-    # A collection's chat keeps get_folder_structure(), held to the collection's folders.
-    names = [name for name in tool_names(include_management) if not (
-        name in _WHOLE_LIBRARY_TOOLS and (
-            doc_ids or collection and name != "get_folder_structure"))]
+    # It shows where documents are: not for a chat held to some of them.
+    names = [name for name in tool_names(include_management)
+             if not (doc_ids and name == "get_folder_structure")]
 
     def local_invoke(name: str) -> "Callable[[dict], tuple[list, bool]]":
         def invoke(arguments: dict) -> tuple[list, bool]:
             pictures: list = []
-            if collection is not None:
-                arguments = {**arguments, "collection": collection}
-            text, is_error = call_tool(client, name, arguments,
+            text, is_error = call_tool(client, collection, name, arguments,
                                        doc_ids=doc_ids, pictures=pictures)
             return [{"type": "text", "text": text}, *pictures], is_error
         return invoke
@@ -2570,7 +2324,7 @@ def _tool_specs(client, include_management: bool = False, doc_ids=None,
 
 
 def build_agent_tools(client, include_management: bool = False,
-                      ) -> list[Callable[..., str]]:
+                      collection: Optional[str] = None) -> list[Callable[..., str]]:
     """Plain synchronous functions bound to `client`.
 
     Cloud: one function per tool of the live cloud MCP tool set, signatures
@@ -2586,7 +2340,7 @@ def build_agent_tools(client, include_management: bool = False,
     """
     return [_make_tool_function(name, description, schema, invoke)
             for name, description, schema, invoke
-            in _tool_specs(client, include_management)]
+            in _tool_specs(client, include_management, collection=collection)]
 
 
 # ── agent instructions ──
@@ -2682,23 +2436,17 @@ def doc_targeting_block(client, doc_id) -> Optional[str]:
     if missing:
         raise PageIndexAPIError(
             "Documents not found or access denied: " + ", ".join(missing))
-    # The local tools find a document by its path, in a collection with the
-    # collection's name.
+    # The local tools find a document by its path in the one collection they read.
     # The cloud's text names no tool: a server may serve the older names.
     one, many, readers = "name", "names", ""
     names = ", ".join(str(item.get("name")) for item in details)
     if not getattr(client, "api_key", None):
-        readers = " with get_outline() and read_pages()"
-        inside = sum(bool(item.get("collectionId")) for item in details)
-        collections = client._api.collection_names() if inside else {}
-        names = ", ".join(
-            item["path"] + (f' (collection "{collections[item["collectionId"]]}")'
-                            if item.get("collectionId") else "")
-            for item in details)
-        one, many = (
-            ("path", "paths") if not inside else ("collection and path",) * 2
-            if inside == len(details) else ("", "paths, with its collection for one in a "
-                                                "collection,"))
+        if len({item["collectionId"] for item in details}) > 1:
+            raise PageIndexAPIError(
+                "These documents are in different collections, and an agent reads one "
+                "collection: pass documents of the same one.", status_code=400)
+        one, many, readers = "path", "paths", " with get_outline() and read_pages()"
+        names = ", ".join(item["path"] for item in details)
     if len(details) == 1:
         return (
             f"The user has specified document: {names}\n"
@@ -2710,45 +2458,6 @@ def doc_targeting_block(client, doc_id) -> Optional[str]:
         f"Documents metadata: {json.dumps(details, ensure_ascii=False)}\n"
         f"Use these documents' {many} to retrieve their content{readers}."
     )
-
-
-def library_block(client) -> str:
-    """What get_folder_structure(), list_collections() and get_metadata_schema() tell
-    of a local library, as text for an agent's prompt."""
-    from .local_api import _fields
-    documents = _all_documents(client)
-    folders = client.list_folders()["folders"]
-    lines = [f"The library holds {len(documents)} document(s)."]
-
-    def section(title: str, rows: list[str]) -> None:
-        if rows:
-            lines.extend([title, *rows[:_CONTEXT_ROWS]])
-        if len(rows) > _CONTEXT_ROWS:
-            lines.append(f"- and {len(rows) - _CONTEXT_ROWS} more")
-
-    section("Its folders, each with how many documents are in it and under it:",
-            [f"- {row['path']} ({row['document_count']})"
-             + (f": {row['description']}" if row["description"] else "")
-             for row in folders])
-    section("Its collections, each with how many documents it has:",
-            [f"- {row['name']} ({row['document_count']})"
-             + (f": {row['description']}" if row["description"] else "")
-             for row in _collections(client)])
-    rows = []
-    said = client._api.field_descriptions()
-    for key, field in _fields(documents).items():
-        known = [json.dumps(row["value"], ensure_ascii=False)
-                 for row in field.get("values", ())
-                 if len(row["value"]) <= _VALUE_CHARACTERS]
-        kind = f"list of {field['items']['type']}" if "items" in field else field["type"]
-        rows.append(
-            f"- {json.dumps(key, ensure_ascii=False)} ({kind}, in {field['documents']}"
-            + (f"; {said[key]}" if key in said else "") + ")"
-            + (f": {field['min']} to {field['max']}" if "min" in field else
-               f": {', '.join(known[:5])}{', …' if len(known) > 5 else ''}" if known
-               else ""))
-    section("The metadata of its documents, for `filter` and `order_by`:", rows)
-    return "\n".join(lines)
 
 
 def folder_targeting_block(client, folder_id) -> Optional[str]:
@@ -2772,7 +2481,7 @@ def folder_targeting_block(client, folder_id) -> Optional[str]:
         described = {key: folder[key] for key in ("description",) if folder[key]}
         return (
             f"The user has specified folder: {folder['path']}\n"
-            + (f"Folder metadata: {json.dumps(described, ensure_ascii=False)}\n"
+            + (f"Folder info: {json.dumps(described, ensure_ascii=False)}\n"
                if described else "") +
             f"Discover its documents with list_documents(path={path}, "
             f"recursive=true) or search_documents(questions, path={path})."
@@ -2781,7 +2490,7 @@ def folder_targeting_block(client, folder_id) -> Optional[str]:
                 if folder.get(key)}
     return (
         f"The user has specified folder: {folder.get('name')}\n"
-        f"Folder metadata: {json.dumps(metadata, ensure_ascii=False)}\n"
+        f"Folder info: {json.dumps(metadata, ensure_ascii=False)}\n"
         "Discover its documents by listing or searching with "
         f'folder_id="{folder_id}", recursive=true.'
     )
@@ -2790,8 +2499,8 @@ def folder_targeting_block(client, folder_id) -> Optional[str]:
 def collection_targeting_block(client, collection_id, path=None,
                                ) -> tuple[Optional[str], Optional[str]]:
     """The collection_id targeting text, in the folder block's shape, for its folder
-    at path when one is given, and the collection's name, which the tools address
-    it by."""
+    at path when one is given, and what holds the tools to the collection: its name
+    on cloud, its ID locally."""
     if collection_id is None:
         return None, None
     if not isinstance(collection_id, str) or not collection_id:
@@ -2804,32 +2513,72 @@ def collection_targeting_block(client, collection_id, path=None,
             f"Collection not found or access denied: {collection_id}")
     metadata = {key: collection[key] for key in ("id", "name", "description")
                 if collection.get(key)}
-    name = json.dumps(collection.get("name"), ensure_ascii=False)
     from .local_api import _collection_path
     folder = _collection_path(path or "", "path")
-    said, place, all_of_it = f"collection: {collection.get('name')}", f"collection={name}", ""
+    said, place = f"collection: {collection.get('name')}", []
+    if getattr(client, "api_key", None):
+        held = collection.get("name")
+        place.append(f"collection={json.dumps(held, ensure_ascii=False)}")
+    else:
+        held = collection_id
     if folder:
         if folder not in [row["path"] for row in client.list_folders(
                 collection_id=collection_id)["folders"]]:
             raise PageIndexAPIError(
                 f"Folder not found in this collection: {folder}", status_code=404)
         said = f"folder: {folder}, in " + said
-        place += f", path={json.dumps(folder, ensure_ascii=False)}"
-        all_of_it = ", recursive=true"
+        place.append(f"path={json.dumps(folder, ensure_ascii=False)}")
     return (
         f"The user has specified {said}\n"
-        f"Collection metadata: {json.dumps(metadata, ensure_ascii=False)}\n"
-        f"Discover its documents with list_documents({place}{all_of_it}) "
-        f"or search_documents(questions, {place})."
-    ), collection.get("name")
+        f"Collection info: {json.dumps(metadata, ensure_ascii=False)}\n"
+        "Discover its documents with list_documents("
+        + ", ".join([*place, *(["recursive=true"] if folder else [])]) + ") "
+        f"or search_documents({', '.join(['questions', *place])})."
+    ), held
+
+
+def collection_block(client, collection_id) -> str:
+    """The collection_id targeting text, and what get_folder_structure() and
+    get_metadata_schema() tell of the collection, None locally the default one."""
+    block = collection_targeting_block(client, collection_id)[0] or (
+        "The user has a library of documents.\n"
+        "Discover its documents with list_documents() or search_documents(questions).")
+    held = client.get_metadata_schema(collection_id=collection_id)
+    lines = [block, f"It holds {held['documents']} document(s)."]
+
+    def section(title: str, rows: list[str]) -> None:
+        if rows:
+            lines.extend([title, *rows[:_CONTEXT_ROWS]])
+        if len(rows) > _CONTEXT_ROWS:
+            lines.append(f"- and {len(rows) - _CONTEXT_ROWS} more")
+
+    section("Its folders, each with how many documents are in it and under it:",
+            [f"- {row['path']} ({row['document_count']})"
+             for row in client.list_folders(collection_id=collection_id)["folders"]])
+    rows = []
+    for key, field in ((held["schema"] or {}).get("fields") or {}).items():
+        known = [json.dumps(row["value"], ensure_ascii=False)
+                 for row in field.get("values") or ()
+                 if len(row["value"]) <= _VALUE_CHARACTERS]
+        least, most = field.get("min"), field.get("max")
+        rows.append(
+            f"- {json.dumps(key, ensure_ascii=False)} "
+            f"({field['type']}, in {field['documents']}"
+            + (f"; {field['description']}" if field.get("description") else "") + ")"
+            + (f": {least}" + (f" to {most}" if most != least else "")
+               if least is not None else
+               f": {', '.join(known[:5])}{', …' if len(known) > 5 else ''}" if known
+               else ""))
+    section("The metadata of its documents, for `filter` and `order_by`:", rows)
+    return "\n".join(lines)
 
 
 def targeting_block(client, doc_id, folder_id=None, collection_id=None, path=None,
                     ) -> tuple[Optional[str], Optional[str]]:
     """The chat lanes' leading user message: the folder or collection
     block, then the document block, joined as the managed chat joins them,
-    None when there is nothing to place; and the collection's name, for
-    the tools to be held to."""
+    None when there is nothing to place; and what holds the tools to the
+    collection: locally the documents' own, when they are what is given."""
     if collection_id is not None and (
             doc_id is not None or folder_id not in (None, "", "root")):
         raise PageIndexAPIError(
@@ -2839,4 +2588,11 @@ def targeting_block(client, doc_id, folder_id=None, collection_id=None, path=Non
         client, collection_id, path)
     blocks = [folder_targeting_block(client, folder_id), collection_block,
               doc_targeting_block(client, doc_id)]
+    if doc_id is not None and not getattr(client, "api_key", None):
+        collection = client.get_document(
+            doc_id if isinstance(doc_id, str) else doc_id[0])["collectionId"]
+        if collection is not None and blocks[0]:
+            raise PageIndexAPIError(
+                "The documents are in a collection, and folder_id is a folder outside "
+                "it: pass one of them.", status_code=400)
     return "\n\n".join(block for block in blocks if block) or None, collection
