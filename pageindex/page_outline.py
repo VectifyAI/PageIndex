@@ -243,7 +243,8 @@ class PageOutlineClient:
 
 def _local_outline(pdf: str, tier: Optional[str],
                    outline_structure: Optional[str], format: str) -> dict:
-    """Lite's outline, made by Flash on this machine."""
+    """Lite's outline, made by Flash on this machine: the headings printed on
+    the pages, not the PDF's bookmarks."""
     if tier not in (None, "lite"):
         raise PageIndexAPIError(
             f'tier="{tier}" is cloud-only: locally Flash makes the outline, '
@@ -258,7 +259,8 @@ def _local_outline(pdf: str, tier: Optional[str],
 
     from .flash import page_index_flash
     from .utils import outline_headings, outline_text
-    tree = page_index_flash(pdf, summary=False, optimize=False, flat=True)
+    tree = page_index_flash(pdf, summary=False, optimize=False,
+                            use_embedded_toc=False, flat=True, intros=False)
     # Finding no structure, Flash titles each page "Page N": no headings
     outline = [] if tree.get("toc_source") == "pages" else [
         {"title": h["title"], "page": h["page"]}

@@ -1497,6 +1497,24 @@ def test_toc_source_is_always_present(tmp_path):
         "Preface", "Budget", "Team"]
 
 
+def test_intros_false_gives_a_parent_no_intro_child():
+    from pageindex.flash import page_index_flash
+    from pageindex.tree_optimize import flatten
+
+    pdf = Path(__file__).parent.parent / "examples" / "documents" / "attention-residuals.pdf"
+
+    def nodes(**asked):
+        tree = page_index_flash(pdf, summary=False, optimize=False, **asked)
+        return [node for node, _ in flatten(tree["structure"])]
+
+    titles = [node["title"] for node in nodes()]
+    assert "Infrastructure Design (intro)" in titles
+    bare = nodes(intros=False)
+    assert [node["title"] for node in bare] == [
+        title for title in titles if not title.endswith("(intro)")]
+    assert all("node_id" in node for node in bare)
+
+
 def test_no_hierarchy_falls_back_to_page_nodes(tmp_path):
     """Two pages leave one heading after the title claims the other; with no
     hierarchy to infer, the pages themselves are the tree, labelled as such."""

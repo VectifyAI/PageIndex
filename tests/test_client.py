@@ -2708,6 +2708,20 @@ def test_a_local_outline_is_lites_made_by_flash(sample_pdf, tmp_path, monkeypatc
         client.outline(tmp_path / "missing.pdf")
 
 
+def test_a_local_outline_leaves_the_pdfs_bookmarks_out(monkeypatch):
+    """The bookmark on page 2 reads "Introduction"; the page prints "1 Introduction".
+    No intro is worked out either: a list of headings has no use for one."""
+    from pageindex import tree_optimize
+    intros = []
+    monkeypatch.setattr(tree_optimize, "add_intro_nodes", lambda *given: intros.append(given))
+    monkeypatch.delenv("PAGEINDEX_API_KEY", raising=False)
+    pdf = Path(__file__).parent.parent / "examples" / "documents" / "attention-residuals.pdf"
+    outline = PageOutlineClient(mode="local").outline(pdf, format="json")["result"]["outline"]
+    assert {"title": "1 Introduction", "page": 2} in outline
+    assert {"title": "Introduction", "page": 2} not in outline
+    assert not intros
+
+
 def test_an_outline_client_works_through_one_client_or_key(monkeypatch):
     with pytest.raises(PageIndexAPIError, match="not both"):
         PageOutlineClient("secret", client=PageIndexClient(api_key="secret"))
