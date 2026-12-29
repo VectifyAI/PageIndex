@@ -540,6 +540,25 @@ def test_no_garbage_collection_while_a_document_is_outlined(monkeypatch):
     assert during == [False] and gc.isenabled()
 
 
+def test_tokens_a_worker_packs_are_built_back_the_same():
+    from pageindex.flash.parser_pdfium_parallel import build_pages
+    from pageindex.flash.tokens.tokenizer import pack_tokens, tokenize_block
+
+    def told(block):
+        return [(token.type, token.str, token.boundary_slot, token.primary_slot, token.secondary_slot,
+                 [(id(anchor.line), id(anchor.anchor_span), anchor.start_offset, anchor.primary_slot)
+                  for anchor in token.anchor_ranges])
+                for token in tokenize_block(block).primary_slot]
+
+    pages, _ = build_pages(str(PDF), workers=1)
+    blocks = [block for page in pages for block in page.blocks]
+    cut = [told(block) for block in blocks]
+    for block in blocks:
+        pack_tokens(block)
+    assert all(type(block.tokens_cache) is list for block in blocks)
+    assert [told(block) for block in blocks] == cut and any(cut)
+
+
 @pytest.mark.parametrize("method", _worker_methods())
 def test_workers_give_the_sequential_result(method, monkeypatch, either_read):
     from pageindex.flash import parser_pdfium_parallel as mod

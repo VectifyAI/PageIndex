@@ -55,6 +55,7 @@ from .parser_pdfium_charlevel import (
 )
 from .phases import PageView, assign_reading_order, process_page
 from .stats import DocStats, compute_doc_stats
+from .tokens.tokenizer import pack_tokens
 
 # Page counts from which workers pay, by what their start costs.
 _LOADED_PAGES = 5    # workers that start with this package loaded
@@ -233,6 +234,8 @@ def _work(conn, origin: str, kind: str, payload, coarse: bool, page_ids, inherit
         doc_stats = conn.recv()
         for page_idx, page in views.items():
             _cluster(page, doc_stats)
+            for block in page.blocks:
+                pack_tokens(block)
             conn.send((page_idx, page))
     except Exception as exc:
         try:
