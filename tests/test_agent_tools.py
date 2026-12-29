@@ -2748,9 +2748,9 @@ def test_citation_prompt_empty_raises(monkeypatch):
 
 
 @pytest.mark.parametrize("served, allowed", [
-    (["markdown", "cite", "cite_with_boxes"], ["markdown", "page", "box"]),
-    (["markdown", "cite"], ["markdown", "page"]),
-    (None, ["markdown", "page"]),
+    (["markdown", "cite", "cite_with_boxes", "footnote"],
+     ["markdown", "page", "box", "footnote"]),
+    (None, ["markdown", "page", "box"]),
 ])
 def test_citation_prompt_cloud_takes_the_servers_formats(monkeypatch, served,
                                                          allowed):
@@ -2777,7 +2777,7 @@ def test_citation_prompt_cloud_takes_the_servers_formats(monkeypatch, served,
     for fmt in allowed:
         assert (cloud.citation_prompt(format=fmt)
                 == f"CITATIONS — {by_server.get(fmt, fmt)}")
-    for fmt in {"box", "bogus"} - set(allowed):
+    for fmt in {"footnote", "bogus"} - set(allowed):
         with pytest.raises(PageIndexAPIError,
                            match=f"{fmt}' is not one of {', '.join(allowed)}"):
             cloud.citation_prompt(format=fmt)
@@ -2790,10 +2790,11 @@ def test_citation_prompt_local_frozen_copy(client):
     only local tools named. "cite", the earlier name of "page", still
     works and warns."""
     from pageindex.agent_tools import LOCAL_CITATION_PROMPTS
-    assert set(LOCAL_CITATION_PROMPTS) == {"markdown", "cite"}
+    assert set(LOCAL_CITATION_PROMPTS) == {"markdown", "cite", "cite_with_boxes"}
     assert client.citation_prompt() == LOCAL_CITATION_PROMPTS["cite"]
     assert client.citation_prompt(format="") == LOCAL_CITATION_PROMPTS["cite"]
-    for fmt, frozen in (("markdown", "markdown"), ("page", "cite")):
+    for fmt, frozen in (("markdown", "markdown"), ("page", "cite"),
+                        ("box", "cite_with_boxes")):
         text = client.citation_prompt(format=fmt)
         assert text == LOCAL_CITATION_PROMPTS[frozen]
         assert "CITATIONS" in text and "get_document_image" not in text
@@ -2813,8 +2814,8 @@ def test_live_local_citation_prompts_match_cloud():
     from pageindex.agent_tools import _CLOUD
     cloud = PageIndexCloudClient(api_key=LIVE_KEY)
     for fmt, copied in _CLOUD["citation_prompts"].items():
-        assert cloud.citation_prompt(
-            format="page" if fmt == "cite" else fmt) == copied, fmt
+        name = {"cite": "page", "cite_with_boxes": "box"}.get(fmt, fmt)
+        assert cloud.citation_prompt(format=name) == copied, fmt
 
 
 @pytest.mark.skipif(not LIVE_KEY, reason="PAGEINDEX_API_KEY not set")
@@ -3630,6 +3631,11 @@ def test_seen_pages_keep_only_boxes_on_pictured_pages():
     seen.record("zoom_in", _pictured({"doc_name": "i.pdf", "page": 7,
                                       "box": [0, 0, 1, 0.3],
                                       "returned_pages": "7"}))
+    # More picture pages than one call attaches.
+    seen.record("read_pages", _pictured({"doc_name": "j.pdf",
+                                         "returned_pages": "1-9",
+                                         "picture_pages": "2-7",
+                                         "attached_picture_pages": "2-6"}))
 
     def cite(doc, page):
         return f'<cite doc="{doc}" page="{page}" box="0.1,0.2,0.3,0.4"/>'
@@ -3637,11 +3643,12 @@ def test_seen_pages_keep_only_boxes_on_pictured_pages():
     kept = [cite("Reports/a.pdf", 2), cite("a.pdf", 1), cite("b.pdf", 5),
             cite("d.pdf", 4), cite("Q&amp;A&apos;s.pdf", 7),
             cite("Release&notes.pdf", 8), cite("g.pdf", 2), cite("h.pdf", 4),
-            cite("i.pdf", 7), '<cite doc="x.pdf" page="1"/>']
+            cite("i.pdf", 7), cite("j.pdf", 6), '<cite doc="x.pdf" page="1"/>']
     for tag in kept:
         assert seen.strip(tag) == tag
     for doc, page in (("a.pdf", 3), ("Other/a.pdf", 1), ("c.pdf", 9),
-                      ("e.pdf", 3), ("b.pdf", 6), ("h.pdf", 5)):
+                      ("e.pdf", 3), ("b.pdf", 6), ("h.pdf", 5),
+                      ("j.pdf", 7)):
         assert seen.strip(cite(doc, page)) == f'<cite doc="{doc}" page="{page}"/>'
     text = ("x < y " + cite("a.pdf", 1) + " then " + cite("a.pdf", 3)
             + "<cite doc='f.pdf' page='2' box = '0,0,1,1'>z</cite> <ci")

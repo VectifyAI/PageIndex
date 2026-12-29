@@ -7393,8 +7393,7 @@ def test_chat_citations_managed(monkeypatch):
 
 def test_chat_citations_local_documents_use_the_frozen_copy(client, monkeypatch):
     """Local documents: the frozen copy joins the system prompt the same
-    way (pages are all local content has), by format name too; a format
-    the copy lacks raises."""
+    way, by format name too; a format the copy lacks raises."""
     from pageindex.agent_tools import LOCAL_CITATION_PROMPTS
     seen = []
     monkeypatch.setattr(
@@ -7403,14 +7402,42 @@ def test_chat_citations_local_documents_use_the_frozen_copy(client, monkeypatch)
             "choices": [{"message": {"content": "ok"}}]})
     assert client.chat("q", citations=True, instructions="analyst") == "ok"
     assert seen[-1][0] == {"role": "system", "content":
-                           LOCAL_CITATION_PROMPTS["cite"] + "\n\nanalyst"}
+                           LOCAL_CITATION_PROMPTS["cite_with_boxes"] + "\n\nanalyst"}
+    client.chat("q", citations=True, model="deepseek/deepseek-chat")  # sees no pictures
+    assert seen[-1][0]["content"] == LOCAL_CITATION_PROMPTS["cite"]
+    client.chat("q", citations="page")
+    assert seen[-1][0]["content"] == LOCAL_CITATION_PROMPTS["cite"]
     client.chat("q")
     assert seen[-1][0]["role"] == "user"
     client.chat("q", citations="markdown")
     assert seen[-1][0] == {"role": "system", "content":
                            LOCAL_CITATION_PROMPTS["markdown"]}
-    with pytest.raises(PageIndexAPIError, match="not one of markdown, page"):
-        client.chat("q", citations="box")
+    with pytest.raises(PageIndexAPIError, match="not one of markdown, page, box"):
+        client.chat("q", citations="bogus")
+
+
+@needs_agents
+@pytest.mark.parametrize("model, kept", [("gpt-5.6", (1, 2)),
+                                         ("deepseek/deepseek-chat", ())])
+def test_a_local_chat_keeps_boxes_on_the_pages_the_model_saw(
+        client, tmp_path, fake_model, model, kept):
+    """Read as a picture, zoomed into, read as text, not read; and a model that
+    takes no pictures saw none."""
+    from conftest import build_pdf
+    path = tmp_path / "report.pdf"
+    path.write_bytes(build_pdf(["A page of words, not a scan. " * 9] * 4))
+    client.submit_document(str(path))
+    fake_model([[
+        _call_item("read_pages", {"path": "report.pdf", "pages": "1"}),
+        _call_item("zoom_in", {"path": "report.pdf", "page_number": 2,
+                               "bbox": [0, 0, 1, 0.5]}, "call_2"),
+        _call_item("read_pages", {"path": "report.pdf", "pages": "3", "mode": "text"},
+                   "call_3")],
+        [_msg_item("".join(f'<cite doc="report.pdf" page="{n}" box="0,0,1,1"/>'
+                           for n in range(1, 5)))]])
+    answer = client.chat("q", citations="box", model=model)
+    assert [(cited["page"], "box" in cited) for cited in client.get_citations(answer)
+            ] == [(n, n in kept) for n in range(1, 5)]
 
 
 def test_chat_answer_lane_forwards_the_promoted_knobs(client, monkeypatch):

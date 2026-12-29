@@ -45,8 +45,9 @@ def build_mcp_server(client, include_management: bool = False, doc_ids=None,
     from mcp import types as mcp_types
     from ..agent_tools import _tool_specs
 
-    specs = _tool_specs(client, include_management, doc_ids,
-                        collection=collection, seen=seen)
+    cloud = bool(getattr(client, "api_key", None))
+    specs = _tool_specs(client, include_management, doc_ids, collection=collection,
+                        seen=seen if cloud or pictures else None)
 
     class _ToolServer(MCPServer):
         def __init__(self):
@@ -71,7 +72,6 @@ def build_mcp_server(client, include_management: bool = False, doc_ids=None,
 
         async def call_tool(self, tool_name: str, arguments, meta=None):
             arguments = arguments or {}
-            cloud = bool(getattr(client, "api_key", None))
             if cloud and not pictures and tool_name == "read_pages":
                 arguments = {"mode": "text", **arguments}
             blocks, is_error = await asyncio.to_thread(self._invoke[tool_name], arguments)

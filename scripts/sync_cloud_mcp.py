@@ -18,7 +18,7 @@ from pageindex.mcp_bridge import McpBridge, render_prompt_text  # noqa: E402
 TOOLS = ("browse_documents", "list_collections", "search_documents",
          "get_folder_structure", "get_document", "get_document_structure",
          "search_pages", "get_page_content", "view_pages", "remove_document")
-CITATION_FORMATS = ("markdown", "cite")
+CITATION_FORMATS = ("markdown", "cite", "cite_with_boxes")
 
 bridge = McpBridge("https://api.pageindex.ai/mcp",
                    {"Authorization": f"Bearer {os.environ['PAGEINDEX_API_KEY']}"})
