@@ -3118,7 +3118,7 @@ class PageIndexClient:
                 library. Local: adds ``remove_document``. Cloud: the URL
                 is the gate — the default serves what the read-only
                 endpoint (``?tools=read``) registers; True connects to
-                the full ``/mcp`` list (upload, delete, ...).
+                the full ``/mcp`` list, with ``remove_document``.
             collection_id (str, optional): Local: the collection the tools
                 read, as in ``chat(collection_id=...)``; without it the
                 default one, of the documents submitted without a
@@ -3165,7 +3165,7 @@ class PageIndexClient:
 
         Args:
             include_management (bool): Also expose tools that modify the
-                library (delete, upload). Default off: on cloud the URL
+                library: ``remove_document``. Default off: on cloud the URL
                 is the gate — in-process and ``hosted=True`` alike
                 connect to the read-only endpoint (``/mcp?tools=read``);
                 True switches to the full ``/mcp`` list.
@@ -3319,7 +3319,7 @@ class PageIndexClient:
                 library. Local: adds ``remove_document``. Cloud: the URL
                 is the gate — the default serves what the read-only
                 endpoint (``?tools=read``) registers; True connects to
-                the full ``/mcp`` list (upload, delete, ...).
+                the full ``/mcp`` list, with ``remove_document``.
             asynchronous (bool): Build ``beta_async_tool`` runnables for
                 ``AsyncAnthropic`` (each tool call runs in a worker
                 thread, keeping blocking I/O off your event loop). The
@@ -3728,7 +3728,7 @@ class PageIndexClient:
             if cloud or not ids:
                 ids = ids + names.get(cited, [])
             if not ids and doc_id is not None:
-                # Cloud document metadata carries no path: a cited path matches
+                # A path none of them has, as when it was moved since, matches
                 # by its file name within the scoped documents.
                 ids = names.get(cited.rsplit("/", 1)[-1], [])
             ids = list(dict.fromkeys(ids))

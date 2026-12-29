@@ -1624,6 +1624,24 @@ def test_search_pages(client, submit):
                 start_page=3, end_page=2)["errorCode"] == "INVALID_INPUT"
 
 
+def test_an_argument_of_the_wrong_type_is_named_and_not_called_temporary(client, submit):
+    submit(pages=[TEXT, CHART, TEXT])
+    asked = {"path": "report.pdf", "questions": ["cost"]}
+    for tool, wrong, more in (
+            ("list_documents", {"recursive": 3}, {}), ("list_documents", {"order_by": ["name"]}, {}),
+            ("search_documents", {"recursive": [True]}, {"questions": ["cost"]}),
+            ("get_document", {"wait_for_completion": 1}, {"path": "report.pdf"}),
+            ("search_pages", {"start_page": "abc"}, asked), ("search_pages", {"end_page": [3]}, asked)):
+        refused = _run(client, tool, **wrong, **more)
+        assert refused.get("errorCode") == "INVALID_INPUT", (tool, wrong)
+        assert next(iter(wrong)) in refused["error"], (tool, wrong)
+        assert "auto_retry" not in refused["next_steps"], (tool, wrong)
+    # What can be read as the right type is.
+    assert _paths(_run(client, "list_documents", recursive="true")) == ["report.pdf"]
+    found = _run(client, "search_pages", start_page="2", end_page="", **asked)
+    assert [page["page"] for page in found["results"][0]["pages"]] == [3]
+
+
 def test_a_name_in_capitals_is_no_common_word(client, submit):
     submit("WHO.pdf", [CHART, "Guidelines of the WHO"])
     submit("other.pdf", [CHART, TEXT])

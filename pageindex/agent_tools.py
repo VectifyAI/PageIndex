@@ -774,6 +774,11 @@ def _list_documents(client, collection_id: Optional[str], path: str = "",
                         {"summary": "Invalid pagination parameters",
                          "options": ["Pass integer offset and limit values"]},
                         "INVALID_INPUT")
+    if not isinstance(order_by, str):
+        return _failure("order_by must be the name of one field", None,
+                        {"summary": "Invalid order_by",
+                         "options": ['Pass one field, e.g. order_by: "-created_at"']},
+                        "INVALID_INPUT")
 
     folders = []
     if filter not in (None, ""):
@@ -1147,8 +1152,14 @@ def _search_pages(client, collection_id: Optional[str], path: str,
     path = entry["path"] or path
     if entry.get("status") != "completed":
         return _not_ready_error(path, entry.get("status"), "search", False)
-    first = max(int(start_page or 1), 1)
-    last = min(int(end_page or entry["pageNum"]), entry["pageNum"])
+    try:
+        first = max(int(start_page or 1), 1)
+        last = min(int(end_page or entry["pageNum"]), entry["pageNum"])
+    except (TypeError, ValueError):
+        return _failure("start_page and end_page must be numbers", {"doc_name": path},
+                        {"summary": "Invalid page range",
+                         "options": ["Pass each as one page number, or leave both out"]},
+                        "INVALID_INPUT")
     if first > last:
         return _failure(
             "start_page comes after end_page, or after the last page",
@@ -1792,7 +1803,19 @@ def call_tool(client, collection_id: Optional[str], name: str,
             "INVALID_INPUT",
         )
         return _dumps(payload), is_error
-    _coerce_bool_args(_contract(name)["schema"], kwargs)
+    schema = _contract(name)["schema"]
+    _coerce_bool_args(schema, kwargs)
+    unclear = [key for key, spec in schema["properties"].items()
+               if spec.get("type") == "boolean" and key in kwargs
+               and not isinstance(kwargs[key], bool)]
+    if unclear:
+        payload, is_error = _failure(
+            f"{', '.join(unclear)} must be true or false", None,
+            {"summary": "Invalid tool arguments",
+             "options": [f"Pass true or false, or leave {', '.join(unclear)} out"]},
+            "INVALID_INPUT",
+        )
+        return _dumps(payload), is_error
     try:
         if doc_ids is not None:
             ids = [doc_ids] if isinstance(doc_ids, str) else doc_ids
