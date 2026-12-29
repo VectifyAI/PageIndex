@@ -1474,13 +1474,16 @@ def test_update_document(client, submit):
 # ── the tools ──
 
 def test_list_documents(client, submit):
-    client.create_folder("Research")
+    client.create_folder("Research", description="What we read")
     client.create_folder("Research/2024")
     submit("top.pdf")
     submit("deep.pdf", path="Research/2024/")
     top = _run(client, "list_documents")
     assert _paths(top) == ["top.pdf"]
-    assert top["folders"] == [{"path": "Research", "document_count": 1}]
+    assert top["folders"] == [
+        {"path": "Research", "description": "What we read", "document_count": 1}]
+    assert _run(client, "list_documents", path="Research")["folders"] == [
+        {"path": "Research/2024", "document_count": 1}]
     inner = _run(client, "list_documents", path="/Research/2024/")
     assert _paths(inner) == ["Research/2024/deep.pdf"] and inner["folders"] == []
     everything = _run(client, "list_documents", recursive=True)
@@ -1607,6 +1610,7 @@ def test_search_pages(client, submit):
     found = _run(client, "search_pages", path="report.pdf", questions=["pear", "zebra"])
     pears, zebra = found["results"]
     page, = pears["pages"]
+    assert 'read_pages(mode="image")' in page.pop("note")
     assert CHART in page.pop("passage") and page == {"page": 2, "read": "image"}
     assert zebra == {"question": "zebra", "pages": []}
     ranged = _run(client, "search_pages", path="report.pdf", questions=["cost"], start_page=2)
@@ -1960,9 +1964,12 @@ def test_relevance_search_in_a_document(client, submit, judge):
     here = {"path": "report.pdf"}
     found = _run(client, "search_pages", questions=["pears", "zebra"], **here)
     pears, zebra = found["results"]
-    assert pears["pages"] == [{"page": 2, "relevance": 0.9, "read": "image"}]
+    note = pears["pages"][0]["note"]
+    assert 'read_pages(mode="image")' in note
+    assert pears["pages"] == [{"page": 2, "relevance": 0.9, "read": "image", "note": note}]
     assert [page["page"] for page in pears["more_pages"]] == [1, 3]
     assert zebra["pages"] == [] and len(zebra["more_pages"]) == 3
+    assert not any("note" in page for page in zebra["more_pages"])
     texts, chart = judge.sent[0]["pages"][::2], judge.sent[0]["pages"][1]
     assert all("harvest costs" in page["text"] and "image" not in page for page in texts)
     assert base64.b64decode(chart["image"]).startswith(b"\xff\xd8")  # a JPEG

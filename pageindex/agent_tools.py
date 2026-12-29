@@ -789,7 +789,9 @@ def _list_documents(client, collection_id: Optional[str], path: str = "",
             documents = _ordered(client, collection_id, documents, order_by, _allowed_ids)
         window, total = documents[offset:offset + limit], len(documents)
     if not recursive and not offset:  # the cloud gives them with every page
-        folders = [{"path": row["path"], "document_count": row["document_count"]}
+        folders = [{"path": row["path"],
+                    **({"description": row["description"]} if row.get("description") else {}),
+                    "document_count": row["document_count"]}
                    for row in client.list_folders(collection_id=collection_id)["folders"]
                    if row["path"].rpartition("/")[0] == here]
     window_end = offset + len(window)
@@ -1169,7 +1171,8 @@ def _search_pages(client, collection_id: Optional[str], path: str,
         results.append({
             "question": question,
             "pages": [{"page": page, "passage": passages[page],
-                       **({"read": "image"} if page in pictured else {})}
+                       **({"read": "image", "note": _PICTURE_NOT_SEEN_NOTE}
+                          if page in pictured else {})}
                       for page in found[:wanted]],
             **({"more_pages": more} if more else {}),
             **({"not_listed_count": len(found) - listing} if len(found) > listing else {})})
@@ -1216,6 +1219,9 @@ def _judged_pages(client, entry: dict[str, Any], asked: list[str],
             return [{"page": page, "relevance": round(relevance[page], 1),
                      **({"read": "image"} if page in pictured else {})} for page in pages]
         likely, more = map(rows, listed(relevance, top_k))
+        for page in likely:
+            if "read" in page:
+                page["note"] = _PICTURE_NOT_SEEN_NOTE
         results.append({"question": question, "pages": likely,
                         **({"more_pages": more} if more else {})})
     found = any(result["pages"] for result in results)
@@ -1272,6 +1278,11 @@ def _get_document(client, collection_id: Optional[str], path: str,
                                f"search_pages({address}, questions: […])")
             suggestions.append(
                 f'Read pages in order: read_pages({address}, pages: "1-3")')
+            if outline == "building":
+                suggestions.append(
+                    "Its outline is still being built, so read or search its pages now. "
+                    "If you need the outline, wait for it with "
+                    f"get_outline({address}, wait_for_completion: true)")
     elif not is_ready:
         suggestions.append("Document processing failed. To be read, the document has "
                            "to be processed again, in the program that added it.")

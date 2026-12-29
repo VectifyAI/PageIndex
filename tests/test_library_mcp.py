@@ -136,6 +136,16 @@ def test_a_document_and_its_outline_are_waited_for_3_minutes_in_all(collection, 
     assert waited[0] == 180
 
 
+def test_a_document_whose_outline_is_being_built_says_what_to_do_meanwhile(collection, call):
+    for path, stage in (("long.pdf", "pending"), ("without.pdf", "skipped")):
+        collection.add_document(build_pdf([LINES] * 6) + b"\n% " + path.encode(),
+                                path=path).set_stage("outline", stage)
+    said = call("get_document", path="long.pdf")["next_steps"]["options"][-1]
+    assert "read or search its pages now" in said
+    assert 'get_outline(path: "long.pdf", wait_for_completion: true)' in said
+    assert "get_outline" not in str(call("get_document", path="without.pdf")["next_steps"])
+
+
 def test_a_library_without_a_default_collection(tmp_path):
     """Another program's: none is taken for it, not even one of the folder's name."""
     import pagedb
