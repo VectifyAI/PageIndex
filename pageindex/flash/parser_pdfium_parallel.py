@@ -61,8 +61,8 @@ _LOADED_PAGES = 5    # workers that start with this package loaded
 _SERVER_PAGES = 24   # a fork server to start first
 _SPAWN_PAGES = 64    # workers that import this package themselves
 
-# Read pages by their text objects, not char by char.
-_COARSE = _COARSE_SUPPORTED and os.environ.get("PAGEINDEX_FLASH_COARSE") == "1"
+# Read pages by their text objects; PAGEINDEX_FLASH_COARSE=0 reads them char by char.
+_COARSE = _COARSE_SUPPORTED and os.environ.get("PAGEINDEX_FLASH_COARSE") != "0"
 
 _IMPORT_PID = os.getpid()
 # Per process: whether its fork server's workers start with this package loaded.

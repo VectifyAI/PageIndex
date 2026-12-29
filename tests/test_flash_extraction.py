@@ -76,7 +76,7 @@ def _helvetica(widths, encoding="/WinAnsiEncoding"):
             f"/Encoding {encoding} /FirstChar 32 /LastChar 126 /Widths [{' '.join(map(str, widths))}] >>")
 
 
-def test_ink_past_the_advance_does_not_split_the_word(tmp_path):
+def test_ink_past_the_advance_does_not_split_the_word(tmp_path, either_read):
     """A glyph whose ink reaches past its advance (a bold-italic 'f') must not
     open a space before the next letters: the gap is measured from the pen
     end the font's width for the char's code gives, not from the ink."""
@@ -121,7 +121,7 @@ def test_dropped_glyph_with_no_next_survivor_advances_by_its_code_width():
     assert (raw_chars[-1]["ox"], raw_chars[-1]["w_synth"]) == (102.5, 2.5)
 
 
-def test_rotated_text_ignores_code_widths(tmp_path):
+def test_rotated_text_ignores_code_widths(tmp_path, either_read):
     """A rotated pen moves along y, so a narrow glyph's code width must not
     open gaps in rotated words."""
     from conftest import build_pdf
@@ -530,7 +530,7 @@ def test_forked_workers_leave_the_shared_memory_unwritten(collecting, tmp_path, 
 
 
 @pytest.mark.parametrize("method", _worker_methods())
-def test_workers_give_the_sequential_result(method, monkeypatch):
+def test_workers_give_the_sequential_result(method, monkeypatch, either_read):
     from pageindex.flash import parser_pdfium_parallel as mod
     from pageindex.flash.main import extract_toc
     from pageindex.flash.stats import DocStats
@@ -1718,9 +1718,30 @@ def coarse(monkeypatch):
 
 
 @pytest.fixture(params=["char", "coarse"])
-def either_read(request):
+def either_read(request, monkeypatch):
+    from pageindex.flash import parser_pdfium_parallel as mod
+
     if request.param == "coarse":
         request.getfixturevalue("coarse")
+    else:
+        monkeypatch.setattr(mod, "_COARSE", False)
+
+
+@pytest.mark.parametrize("switch, on", [(None, True), ("1", True), ("0", False)])
+def test_the_coarse_read_is_on_unless_switched_off(switch, on):
+    import os
+    import subprocess
+    import sys
+
+    from pageindex.flash.coarse_read import SUPPORTED
+
+    env = {**os.environ, "PAGEINDEX_FLASH_COARSE": switch or ""}
+    if switch is None:
+        del env["PAGEINDEX_FLASH_COARSE"]
+    code = "from pageindex.flash.parser_pdfium_parallel import _COARSE; print(_COARSE)"
+    done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True,
+                          cwd=Path(__file__).parent.parent)
+    assert done.stdout.strip() == str(on and SUPPORTED), done.stderr
 
 
 @pytest.mark.parametrize("path", [PDF, FLASH_DATA / "ja_report.pdf", FLASH_DATA / "zh_body_en_headings.pdf"],
@@ -1782,6 +1803,12 @@ def _spans(content):
     from pageindex.flash.coarse_read import read_page
 
     return read_page(pdfium.PdfDocument(build_pdf([content]))[0])[0]
+
+
+def test_coarse_read_gives_a_hyphen_that_ends_a_line(coarse):
+    """PDFium marks it with U+0002."""
+    spans = _spans([(72, 720, 12, "The board met to discuss the devel-"), (72, 706, 12, "opment of the new line.")])
+    assert [span.text.strip() for span in spans] == ["The board met to discuss the devel-", "opment of the new line."]
 
 
 def test_coarse_read_cuts_an_object_at_its_wide_gaps(coarse):
