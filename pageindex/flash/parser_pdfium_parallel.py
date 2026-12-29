@@ -44,6 +44,7 @@ import pypdfium2 as pdfium
 import PyPDF2 as _pypdf2  # declared dependency (also imported by pageindex.utils/client)
 
 from .blocks import BlockClusterContext, cluster_lines_into_blocks
+from .coarse_read import SUPPORTED as _COARSE_SUPPORTED, NeedsCharRead, read_page
 from .model import Rect, Span
 from .parser_pdfium_charlevel import (
     parse_charlevel_meta,
@@ -59,6 +60,9 @@ from .stats import DocStats, compute_doc_stats
 _LOADED_PAGES = 5    # workers that start with this package loaded
 _SERVER_PAGES = 24   # a fork server to start first
 _SPAWN_PAGES = 64    # workers that import this package themselves
+
+# Read pages by their text objects, not char by char.
+_COARSE = _COARSE_SUPPORTED and os.environ.get("PAGEINDEX_FLASH_COARSE") == "1"
 
 _IMPORT_PID = os.getpid()
 # Per process: whether its fork server's workers start with this package loaded.
@@ -140,6 +144,8 @@ def _init_worker(kind: str, payload) -> None:
     else:
         _worker_pdf = pdfium.PdfDocument(BytesIO(payload))
     _worker_pdf_doc = None
+    if _COARSE:
+        return
     try:
         if kind == "path":
             _worker_pdf_doc = _PdfDoc(_pypdf2.PdfReader(payload))
@@ -151,6 +157,12 @@ def _init_worker(kind: str, payload) -> None:
 
 
 def _run_page(page_idx: int):
+    if _COARSE:
+        page = _worker_pdf[page_idx]
+        try:
+            return read_page(page)
+        finally:
+            page.close()
     type3_ext: dict = {}
     page, raw_chars, page_vb, page_rot = _page_pass1(
         _worker_pdf, _worker_pdf_doc, page_idx, type3_ext, _worker_font_maps)
@@ -283,8 +295,25 @@ def _pooled(method: str, src: tuple, n_pages: int, w: int) -> tuple[list[PageVie
             process.join()
 
 
+def _read_coarsely(doc_handle):
+    pdf = pdfium.PdfDocument(doc_handle)
+    try:
+        read = []
+        for page in pdf:
+            read.append(read_page(page))
+            page.close()
+        return zip(*read)
+    finally:
+        pdf.close()
+
+
 def _sequential(doc_handle) -> tuple[list[PageView], DocStats]:
-    parsed, page_meta = parse_charlevel_meta(doc_handle)
+    try:
+        if not _COARSE:
+            raise NeedsCharRead
+        parsed, page_meta = _read_coarsely(doc_handle)
+    except NeedsCharRead:
+        parsed, page_meta = parse_charlevel_meta(doc_handle)
     pages = [_page_view(index, spans, page_meta[index]) for index, spans in enumerate(parsed)]
     doc_stats = compute_doc_stats(pages)
     for page in pages:
