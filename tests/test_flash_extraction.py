@@ -263,6 +263,28 @@ def test_propose_children_keeps_non_latin_headings(monkeypatch):
     assert not tree_optimize.same_heading("1", "2")
 
 
+def _page_text(tmp_path, lines):
+    from conftest import build_pdf
+    from pageindex.flash.main import extract_toc
+
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(build_pdf([lines]))
+    return extract_toc(str(pdf))["page_texts"][0]
+
+
+def test_years_down_the_side_of_a_table_are_no_line_numbers(tmp_path, either_read):
+    prose = [(20, 740 - 14 * n, 10, f"Sentence {n} of the note on the leases of the company and its terms.") for n in range(20)]
+    table = [line for n in range(5) for line in ((20, 440 - 14 * n, 10, str(2024 + n)), (400, 440 - 14 * n, 10, f"{9 - n},943"))]
+    text = _page_text(tmp_path, prose + table)
+    assert all(str(year) in text for year in range(2024, 2029))
+
+
+def test_line_numbers_are_left_out(tmp_path, either_read):
+    text = _page_text(tmp_path, [line for n in range(25) for line in (
+        (20, 740 - 24 * n, 10, str(n + 1)), (72, 740 - 24 * n, 10, "The witness was sworn and then testified as follows."))])
+    assert "witness" in text and not any(char.isdigit() for char in text)
+
+
 def _worker_methods():
     import multiprocessing
     import sys
