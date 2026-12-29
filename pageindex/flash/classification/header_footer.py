@@ -445,7 +445,13 @@ def detect_header_footer(ctx: HeaderFooterContext) -> None:
                     if page_number is not None and has_adjacent_page_numbers(ctx, page.page_index, page_number, seen_page_number):
                         seen_page_number = True
                         chars += candidate_span.char_count()
-            if chars >= candidate_block.char_count():
+            if chars >= candidate_block.char_count() and not (
+                # Under a larger title of the page's own it is a heading each section repeats
+                ctx.primary_slot == 1 and any(
+                    block.type == 0 and letter_count(block.char_stats) > 0
+                    and heading_score(block) > heading_score(candidate_block) + 1
+                    for block in candidates[:candidate_index])
+            ):
                 mark_header_footer(ctx, candidate_block)
                 record_marked_block(state, candidate_index, candidate_block)
                 pk_again = normalized_block_text(candidate_block)
