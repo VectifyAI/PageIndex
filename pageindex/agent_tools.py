@@ -1609,8 +1609,14 @@ def _read_pages(client, collection_id: Optional[str], path: str, pages: str,
              "options": ['Pass mode: "text" for the text alone, or "image" for the '
                          "pages' pictures too"]},
             "INVALID_INPUT")
-    return read(client, collection_id, path, pages,
-                wait_for_completion=wait_for_completion, _allowed_ids=_allowed_ids)
+    payload, is_error = read(
+        client, collection_id, path, pages,
+        wait_for_completion=wait_for_completion, _allowed_ids=_allowed_ids)
+    if read is _read_text and not is_error and "picture_pages" not in payload:
+        payload["next_steps"]["options"].append(
+            'See a page\'s picture with read_pages(mode="image") when its text looks '
+            "incomplete or it has tables or charts")
+    return payload, is_error
 
 
 def _zoom_in(client, collection_id: Optional[str], path: str, page_number: int,
@@ -1645,7 +1651,9 @@ def _zoom_in(client, collection_id: Optional[str], path: str, page_number: int,
          "bbox": list(region), "_pictures": payload["_pictures"]},
         {"summary": f"Part of page {page_number}.",
          "options": ["If what you need is not in this picture, zoom in on another "
-                     "part of the page"]})
+                     "part of the page",
+                     "A box you cite is in fractions of the whole page, as this bbox "
+                     "is, not of this picture"]})
 
 
 def _remove_document(client, collection_id: Optional[str], paths: list[str],

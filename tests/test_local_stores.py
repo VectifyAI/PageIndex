@@ -1857,6 +1857,17 @@ def test_reading_pictures(client, submit):
                              mode="picture")["error"]
 
 
+def test_text_without_pictures_says_when_to_look_at_them(client, submit):
+    submit(pages=[TEXT, CHART])
+
+    def told(**asked):
+        result = _run(client, "read_pages", path="report.pdf", **asked)
+        return "text looks incomplete" in json.dumps(result["next_steps"])
+    assert told(pages="1", mode="text")
+    assert not told(pages="1-2", mode="text")  # page 2's picture is attached
+    assert not told(pages="1")
+
+
 def test_a_picture_that_cannot_be_drawn_leaves_the_text(client, submit, monkeypatch):
     submit()
     text = _run(client, "read_pages", mode="text", path="report.pdf", pages="1")
@@ -1890,6 +1901,7 @@ def test_zoom_in(client, submit):
             client, "zoom_in", path="report.pdf", page_number=1, bbox=list(bbox))
         assert (result["path"], result["page_number"], result["bbox"]) == (
             "report.pdf", 1, list(bbox))
+        assert "fractions of the whole page" in result["next_steps"]["options"][1]
         return label["text"], Image.open(BytesIO(base64.b64decode(picture["data"])))
     label, band = zoom(0, 0.25, 1, 0.5)
     assert label == "Page 1 of report.pdf, [0, 0.25, 1, 0.5]:"
