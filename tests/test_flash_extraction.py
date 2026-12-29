@@ -508,7 +508,8 @@ def test_forked_workers_leave_the_shared_memory_unwritten(collecting, tmp_path, 
         gc.enable()
     assert len(pages) == 12 and at_start == [False, False]
     workers = [p.read_text().split() for p in tmp_path.iterdir()]
-    assert len(workers) == 2 and all(int(n) > frozen and on == "True" for n, on in workers)
+    # Frozen, and not collecting: a worker's objects are short-lived and it ends.
+    assert len(workers) == 2 and all(int(n) > frozen and on == "False" for n, on in workers)
 
 
 @pytest.mark.parametrize("method", _worker_methods())
