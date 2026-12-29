@@ -2040,8 +2040,10 @@ class _SeenPages:
         try:
             result = json.loads(blocks[0]["text"])
             # Pages read as text name the pictured ones among them.
-            pictured = (result.get("picture_pages") or result.get("returned_pages")
-                        or result["page"])
+            # A call attaches at most five, and may name more.
+            pictured = (result.get("attached_picture_pages")
+                        or result.get("picture_pages") or result.get("returned_pages")
+                        or result.get("page_number") or result["page"])
             pages = ([pictured] if isinstance(pictured, int)
                      else _expand_pages(pictured))
         except (AttributeError, LookupError, TypeError, ValueError):
@@ -2276,8 +2278,8 @@ def _tool_specs(client, include_management: bool = False, doc_ids=None,
     are held to. Locally its ID, None the default one's: a tool reads one
     collection, and the model is not told which. On cloud its name, which
     every tool that takes one is given, the folder-tree tools left out;
-    None leaves it to the model. ``seen`` records the pages the cloud
-    tools picture."""
+    None leaves it to the model. ``seen`` records the pages the tools
+    picture."""
     if getattr(client, "api_key", None):
         bridge = _cloud_bridge(client, gated=not include_management)
         tools_meta = bridge.list_tools()
@@ -2311,7 +2313,10 @@ def _tool_specs(client, include_management: bool = False, doc_ids=None,
             pictures: list = []
             text, is_error = call_tool(client, collection, name, arguments,
                                        doc_ids=doc_ids, pictures=pictures)
-            return [{"type": "text", "text": text}, *pictures], is_error
+            blocks = [{"type": "text", "text": text}, *pictures]
+            if seen is not None:
+                seen.record(name, blocks)
+            return blocks, is_error
         return invoke
 
     if annotations is not None:
@@ -2355,7 +2360,11 @@ LOCAL_CITATION_PROMPTS: dict[str, str] = {
     format: _rewrite(text, (("(get_page_content() or view_pages())", "(read_pages())"), (
         "\n- Facts read from an image via get_document_image() are cited with "
         "that image block's block_id, listed next to img_path in the page "
-        "content.", ""),))
+        "content.", ""), *((
+            ("view_pages() takes a `box`", "zoom_in() takes its `bbox`"),
+            ("view_pages()", 'read_pages(mode="image")'),
+            ("get_page_content()", 'read_pages(mode="text")'),
+        ) if format == "cite_with_boxes" else ())))
     for format, text in _CLOUD["citation_prompts"].items()}
 
 # The SDK's names for formats the server names otherwise; any other format
@@ -2366,8 +2375,7 @@ _SERVER_CITATION_FORMATS = {"page": "cite", "box": "cite_with_boxes"}
 def fetch_citation_prompt(client, format: str) -> str:
     """The MCP server's ``cited_answer`` prompt as system-prompt text;
     ``format`` rides as its one argument, by the server's name: a frozen
-    format, or another the server completes. Local: the frozen copy,
-    page-level."""
+    format, or another the server completes. Local: the frozen copy."""
     served = _SERVER_CITATION_FORMATS.get(format, format)
     known = list(LOCAL_CITATION_PROMPTS)
     bridge = None

@@ -2163,13 +2163,14 @@ class PageIndexClient:
                 on a page whose picture the call's tools never attached is
                 dropped, leaving the page citation);
                 ``"markdown"`` writes ``[doc, p. N]``. ``True`` is
-                ``"box"``, or ``"page"`` on local documents. ``"cite"``
-                and ``"cite_with_boxes"``, the earlier names of ``"page"``
+                ``"box"``, or ``"page"`` where the documents are local and
+                the model takes no pictures. ``"cite"`` and
+                ``"cite_with_boxes"``, the earlier names of ``"page"``
                 and ``"box"``, still work and warn. A format the server
                 does not serve raises. The guidance joins the system prompt
                 after the managed prompt and before ``instructions``; local
-                documents get the SDK's copy (pages only, ``"page"`` and
-                ``"markdown"``). Managed chat: ``True`` only,
+                documents get the SDK's copy, and have no blocks.
+                Managed chat: ``True`` only,
                 ``chat_completions``'s ``enable_citations`` — the endpoint
                 cites in its own inline markup, not ``<cite>`` tags, and
                 the resolved citations it returns ride the response
@@ -2303,8 +2304,10 @@ class PageIndexClient:
         if citations:
             if self._local_chat:
                 if citations is True:
-                    # local page content has no boxes
+                    from .local_chat import _takes_pictures
+                    # A box is read off the page's picture.
                     citations = ("box" if getattr(self, "api_key", None)
+                                 or _takes_pictures(model or self.chat_model)
                                  else "page")
                 text = self.citation_prompt(_citation_format(citations))
                 if isinstance(instructions, list):
@@ -3638,8 +3641,7 @@ class PageIndexClient:
         the server does not serve raises. ``"cite"`` and
         ``"cite_with_boxes"``, the earlier names of ``"page"`` and
         ``"box"``, still work and warn. Local documents: the SDK's
-        frozen copy of the same prompt (page-level — local page
-        content has no blocks), ``"page"`` or ``"markdown"``.
+        frozen copy of the same prompt; their page content has no blocks.
         """
         from .agent_tools import fetch_citation_prompt
         return fetch_citation_prompt(self, _citation_format(format or "page"))
