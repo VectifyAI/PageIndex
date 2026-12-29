@@ -1899,9 +1899,11 @@ def test_zoom_in(client, submit):
     def zoom(*bbox):
         result, (label, picture) = _pictures(
             client, "zoom_in", path="report.pdf", page_number=1, bbox=list(bbox))
-        assert (result["path"], result["page_number"], result["bbox"]) == (
-            "report.pdf", 1, list(bbox))
-        assert "fractions of the whole page" in result["next_steps"]["options"][1]
+        steps = result.pop("next_steps")["options"]
+        assert result == {  # as the cloud's
+            "success": True, "doc_name": "report.pdf", "path": "report.pdf", "page": 1,
+            "box": dict(zip(("x0", "y0", "x1", "y1"), bbox)), "returned_pages": "1"}
+        assert "fractions of the whole page, as this box is" in steps[1]
         return label["text"], Image.open(BytesIO(base64.b64decode(picture["data"])))
     label, band = zoom(0, 0.25, 1, 0.5)
     assert label == "Page 1 of report.pdf, [0, 0.25, 1, 0.5]:"

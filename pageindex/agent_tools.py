@@ -1647,12 +1647,13 @@ def _zoom_in(client, collection_id: Optional[str], path: str, page_number: int,
     if is_error:
         return payload, is_error
     return _success(
-        {**_reference(payload["doc_name"]), "page_number": int(page_number),
-         "bbox": list(region), "_pictures": payload["_pictures"]},
+        {**_reference(payload["doc_name"]), "page": int(page_number),
+         "box": {"x0": x0, "y0": y0, "x1": x1, "y1": y1},
+         "returned_pages": payload["returned_pages"], "_pictures": payload["_pictures"]},
         {"summary": f"Part of page {page_number}.",
          "options": ["If what you need is not in this picture, zoom in on another "
                      "part of the page",
-                     "A box you cite is in fractions of the whole page, as this bbox "
+                     "A box you cite is in fractions of the whole page, as this box "
                      "is, not of this picture"]})
 
 
@@ -2051,7 +2052,7 @@ class _SeenPages:
             # A call attaches at most five, and may name more.
             pictured = (result.get("attached_picture_pages")
                         or result.get("picture_pages") or result.get("returned_pages")
-                        or result.get("page_number") or result["page"])
+                        or result["page"])
             pages = ([pictured] if isinstance(pictured, int)
                      else _expand_pages(pictured))
         except (AttributeError, LookupError, TypeError, ValueError):
