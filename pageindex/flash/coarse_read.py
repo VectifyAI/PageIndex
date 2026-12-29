@@ -139,6 +139,8 @@ def _give_text(objects: dict[int, dict], text_page) -> list[dict]:
         if 0xDC00 <= code <= 0xDFFF:
             code = ((high & 0x3FF) << 10) + (code & 0x3FF) + 0x10000 if high else 0xFFFD
         high = 0
+        if code == 2 and pdfium_c.FPDFText_IsHyphen(text_page, index) == 1:  # one that ends a line
+            code = 0x2D
         if _is_whitespace(code) and pdfium_c.FPDFText_IsGenerated(text_page, index) == 1:
             if last is not None and not _is_whitespace(ord(last["chars"][-1])):
                 last["chars"].append(" ")
