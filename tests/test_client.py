@@ -609,7 +609,7 @@ def test_a_local_library_reads_the_key_from_dotenv(tmp_path):
         "    print(PageIndexClient()._api._search_api.api_key)\n"
         "else:\n"
         "    local_api.is_library = lambda _: True\n"
-        "    library_mcp.serve = lambda library, manage, key, _collection: print(key)\n"
+        "    library_mcp.serve = lambda library, manage, key, *_collection: print(key)\n"
         "    cli.main(['mcp'])\n")
     env = {**os.environ, "PYTHONPATH": str(Path(__file__).parent.parent)}
     env.pop("PAGEINDEX_API_KEY", None)

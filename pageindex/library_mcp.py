@@ -38,18 +38,21 @@ def definitions(client=None, include_management: bool = False) -> "list[dict[str
 
 
 def server(library, include_management: bool = False, api_key: "str | None" = None,
-           collection: "str | None" = None):
-    """The tools of the collection of this name, by default the default one, as a
-    server of the installed mcp, 1.x or 2.x: the two take their handlers
+           collection: "str | None" = None, collection_id: "str | None" = None):
+    """The tools of the collection of this name or ID, by default the default one, as
+    a server of the installed mcp, 1.x or 2.x: the two take their handlers
     differently."""
     import anyio.to_thread
     from mcp import types
     from mcp.server.lowlevel import Server
 
     reader = _Reader(library, api_key)
-    collection_id = None if collection is None else reader.get_collection_id(collection)
+    if collection is not None:
+        collection_id = reader.get_collection_id(collection)
+    elif collection_id is not None:
+        collection_id = reader.get_collection(collection_id)["id"]
     names = [row["name"] for row in reader.list_collections()["collections"]]
-    if collection is None and names and None not in reader._api._places():
+    if collection_id is None and names and None not in reader._api._places():
         raise PageIndexAPIError("This library has no default collection. Name with "
                                 f"--collection one of its collections: {', '.join(names)}")
     invoke = {name: call for name, _, _, call in _tool_specs(
@@ -90,13 +93,13 @@ def server(library, include_management: bool = False, api_key: "str | None" = No
 
 
 def serve(library, include_management: bool = False, api_key: "str | None" = None,
-          collection: "str | None" = None) -> None:
+          collection: "str | None" = None, collection_id: "str | None" = None) -> None:
     """Serves the library in this folder on stdin and stdout until stdin closes."""
     import anyio
     from mcp.server.stdio import stdio_server
 
     async def run():
-        made = server(library, include_management, api_key, collection)
+        made = server(library, include_management, api_key, collection, collection_id)
         async with stdio_server() as (read, write):
             await made.run(read, write, made.create_initialization_options())
     anyio.run(run)
