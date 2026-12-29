@@ -170,7 +170,7 @@ def test_relevance_search_needs_a_key(tmp_path, capsys):
 def test_which_search_the_command_gets(monkeypatch):
     keys = []
     monkeypatch.setattr("pageindex.local_api.is_library", lambda library: True)
-    monkeypatch.setattr("pageindex.library_mcp.serve", lambda library, _manage, key, _collection: keys.append(key))
+    monkeypatch.setattr("pageindex.library_mcp.serve", lambda library, _manage, key, *_collection: keys.append(key))
     assert cli.main(["mcp"]) == cli.main(["mcp", "--search", "keyword"]) == 0
     assert keys == [None, None]
     # Without its newline: requests refuses a header with one, and its error quotes it.
@@ -242,8 +242,16 @@ def test_pageindex_mcp_of_one_collection(tmp_path, monkeypatch, capsys):
     # The first document it lists is read: there is none outside the collection.
     _, _, seen, _ = anyio.run(_talk, "--storage-path", store, "--collection", "papers")
     assert [block["type"] for block in seen["content"]] == ["text", "text", "image"]
-    assert cli.main(["mcp", "--storage-path", store, "--collection", "Notes"]) == 1
-    assert "No collection named 'Notes'" in capsys.readouterr().err
+    client.update_collection(papers, name="Articles")
+    _, _, seen, _ = anyio.run(_talk, "--storage-path", store, "--collection-id", papers)
+    assert [block["type"] for block in seen["content"]] == ["text", "text", "image"]
+    for option, said in (("--collection", "No collection named 'Notes'"),
+                         ("--collection-id", "Collection not found: Notes")):
+        assert cli.main(["mcp", "--storage-path", store, option, "Notes"]) == 1
+        assert said in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        cli.main(["mcp", "--collection", "Articles", "--collection-id", papers])
+    assert "not allowed with argument" in capsys.readouterr().err
 
 
 def test_an_mcp_client_deletes_documents_only_with_manage(tmp_path, monkeypatch):
