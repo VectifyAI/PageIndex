@@ -124,9 +124,11 @@ def _anonymous_main():
 
 
 @contextmanager
-def _collection_paused(on: bool):
-    """No garbage collection in the caller while forked workers share its memory."""
-    on = on and gc.isenabled()
+def _collection_paused():
+    """No garbage collection while a document is read and outlined: the objects it
+    makes by the million are kept to the end, and a pass would write to the memory
+    forked workers share."""
+    on = gc.isenabled()
     if on:
         gc.disable()
     try:
@@ -217,9 +219,7 @@ def _work(conn, origin: str, kind: str, payload, coarse: bool, page_ids, inherit
     NeedsCharRead that the document is to be read char by char."""
     for other in inherited:
         other.close()
-    if inherited:  # forked
-        gc.freeze()
-        gc.enable()
+    gc.disable()  # a worker ends with its document
     try:
         if os.path.realpath(origin) != os.path.realpath(__file__):
             # A fork server can have loaded another copy of this package.
@@ -369,6 +369,7 @@ def _start_methods() -> list[tuple[str, int]]:
     return methods
 
 
+@_collection_paused()
 def build_pages(
     doc_handle: Union[str, Path, BytesIO],
     workers: Optional[int] = None,
@@ -399,11 +400,10 @@ def build_pages(
         if n_pages < (pays_from if min_pages is None else min_pages):
             break
         try:
-            with _collection_paused(method == "fork"):
-                try:
-                    pages, doc_stats, loaded = _pooled(method, src, n_pages, w, _COARSE)
-                except NeedsCharRead:
-                    pages, doc_stats, loaded = _pooled(method, src, n_pages, w, False)
+            try:
+                pages, doc_stats, loaded = _pooled(method, src, n_pages, w, _COARSE)
+            except NeedsCharRead:
+                pages, doc_stats, loaded = _pooled(method, src, n_pages, w, False)
         except _NoWorkers:
             if method == "forkserver":
                 _server_loaded[os.getpid()] = False
