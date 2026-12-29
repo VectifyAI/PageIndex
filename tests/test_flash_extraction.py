@@ -540,6 +540,53 @@ def test_no_garbage_collection_while_a_document_is_outlined(monkeypatch):
     assert during == [False] and gc.isenabled()
 
 
+def test_rust_switch_hands_the_pdf_to_pageindex_lite(monkeypatch):
+    import io
+    import sys
+    import types
+
+    from pageindex.flash import main as mod
+
+    seen = []
+
+    def extract_toc(pdf, name="document.pdf"):
+        seen.append((pdf, name))
+        return {"structure": [], "page_texts": [""], "toc_source": "detected"}
+
+    monkeypatch.setitem(sys.modules, "pageindex_lite", types.SimpleNamespace(extract_toc=extract_toc))
+    monkeypatch.setattr(mod, "_detect", lambda *a: pytest.fail("the Python pipeline ran"))
+    monkeypatch.setenv("PAGEINDEX_FLASH_RUST", "1")
+    data = PDF.read_bytes()
+    assert mod.extract_toc(str(PDF))["toc_source"] == "detected"
+    mod.extract_toc(io.BytesIO(data), use_embedded_toc=False)
+    assert seen == [(data, PDF.name), (data, "document.pdf")]
+
+
+def test_rust_switch_without_pageindex_lite_is_an_error(monkeypatch):
+    import sys
+
+    from pageindex.flash.main import extract_toc
+
+    monkeypatch.setitem(sys.modules, "pageindex_lite", None)
+    monkeypatch.setenv("PAGEINDEX_FLASH_RUST", "1")
+    with pytest.raises(ImportError):
+        extract_toc(str(PDF))
+
+
+def test_rust_outline_is_the_python_one(tmp_path, monkeypatch):
+    pytest.importorskip("pageindex_lite")
+    from pageindex.flash.main import extract_toc
+
+    titles = ["Market Overview", "Search Engines", "Vector Search", "Customers"]
+    pdf = tmp_path / "report.pdf"
+    pdf.write_bytes(_layout_pdf([("Annual Report", _body("cover")), *[(title, _body(title.lower())) for title in titles]]))
+    python = extract_toc(str(pdf))
+    monkeypatch.setenv("PAGEINDEX_FLASH_RUST", "1")
+    rust = extract_toc(str(pdf))
+    assert [node["title"] for node in python["structure"]] == titles
+    assert rust == python
+
+
 def test_tokens_a_worker_packs_are_built_back_the_same():
     from pageindex.flash.parser_pdfium_parallel import build_pages
     from pageindex.flash.tokens.tokenizer import pack_tokens, tokenize_block

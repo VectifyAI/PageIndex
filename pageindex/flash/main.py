@@ -8,6 +8,7 @@ into the JSON shape that ``run_pageindex.py`` writes.
 from __future__ import annotations
 
 import json
+import os
 import re
 import unicodedata
 from io import BytesIO
@@ -125,7 +126,26 @@ def extract_toc(
     workers: Optional[int] = None,
     use_embedded_toc: bool = True,
 ) -> dict:
-    """Run the full pipeline. Returns a dict shaped like:: { "doc_name": "...", "doc_title": "...", "structure": [ {"title": "...", "start_index": 1, "end_index": 3, "nodes": [...]}, ... ], "has_abstract_or_references_section": False } ``has_abstract_or_references_section`` is True when any TOP-LEVEL outline entry is an abstract-keyword heading or carries the prominent-heading flag (a references-keyword heading, plain or numbered). The valid-outline branch reports False. ``workers`` sets the process count for the per-page parallel parser: None = auto (CPU count), 1 forces the sequential path; output is identical either way. ``use_embedded_toc`` consumes the PDF's embedded bookmarks when trustworthy: deep bookmarks become the frame with the detected sections they lack grafted back in, coarse ones become the chapter frame with detected nodes re-hung under them, garbage ones are ignored. On by default; pass False for the pure detected structure. ``toc_source`` is always present: ``"detected"``, ``"bookmarks"``, or ``"hybrid"``. """
+    """Run the full pipeline. Returns a dict shaped like:: { "doc_name": "...", "doc_title": "...", "structure": [ {"title": "...", "start_index": 1, "end_index": 3, "nodes": [...]}, ... ], "has_abstract_or_references_section": False } ``has_abstract_or_references_section`` is True when any TOP-LEVEL outline entry is an abstract-keyword heading or carries the prominent-heading flag (a references-keyword heading, plain or numbered). The valid-outline branch reports False. ``workers`` sets the process count for the per-page parallel parser: None = auto (CPU count), 1 forces the sequential path; output is identical either way. ``use_embedded_toc`` consumes the PDF's embedded bookmarks when trustworthy: deep bookmarks become the frame with the detected sections they lack grafted back in, coarse ones become the chapter frame with detected nodes re-hung under them, garbage ones are ignored. On by default; pass False for the pure detected structure. ``toc_source`` is always present: ``"detected"``, ``"bookmarks"``, or ``"hybrid"``. With ``PAGEINDEX_FLASH_RUST=1`` the PDF is read and its headings detected by ``pageindex_lite``, the Rust port, which must be installed; the bookmarks are applied here either way. """
+    if os.environ.get("PAGEINDEX_FLASH_RUST") == "1":
+        import pageindex_lite
+        if isinstance(doc_handle, (str, Path)):
+            result = pageindex_lite.extract_toc(Path(doc_handle).read_bytes(), Path(str(doc_handle)).name)
+        else:
+            result = pageindex_lite.extract_toc(doc_handle.getvalue())
+    else:
+        result = _detect(doc_handle, workers)
+    if use_embedded_toc:
+        from .embedded_toc import apply_embedded_toc
+        page_texts = result["page_texts"]
+        result["structure"], result["toc_source"] = apply_embedded_toc(
+            result["structure"], doc_handle, len(page_texts), page_texts=page_texts
+        )
+    return result
+
+
+def _detect(doc_handle: Union[str, Path, BytesIO], workers: Optional[int]) -> dict:
+    """extract_toc's result before the bookmarks: the outline detected from the pages' layout."""
     # ----- 1-4) Parse, per-page layout, document-level stats, block
     # clustering and reading order per page -----------------------------
     pages, doc_stats = build_pages(doc_handle, workers=workers)
@@ -264,7 +284,7 @@ def extract_toc(
             parts.append(block_text(block))
         page_texts.append("\n".join(parts))
 
-    result = {
+    return {
         "doc_name": doc_name,
         "doc_title": doc_title,
         "structure": structure,
@@ -272,12 +292,6 @@ def extract_toc(
         "page_texts": page_texts,
         "toc_source": "detected",
     }
-    if use_embedded_toc:
-        from .embedded_toc import apply_embedded_toc
-        result["structure"], result["toc_source"] = apply_embedded_toc(
-            structure, doc_handle, len(pages), page_texts=page_texts
-        )
-    return result
 
 
 __all__ = ["extract_toc", "DocumentState", "find_references", "mark_references"]
