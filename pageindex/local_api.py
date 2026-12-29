@@ -164,7 +164,11 @@ class LocalAPI:
         """Opened for each call, which takes under a millisecond, so a client stays
         picklable and safe to fork."""
         import pagedb
-        return pagedb.PageDB(self._library)
+        try:
+            return pagedb.PageDB(self._library)
+        except pagedb.PageDBError as e:
+            raise PageIndexAPIError(
+                f"Cannot open the library at {self._library}: {e}") from e
 
     def _places(self) -> dict:
         """PageDB's collections by ID, oldest first, and by None the default one."""

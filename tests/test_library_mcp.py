@@ -360,6 +360,41 @@ def test_pageindex_add_to_a_collection(tmp_path, monkeypatch, capsys):
     assert "name must be 1-255 characters" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("first, then", [("Caf\u00e9", "Cafe\u0301"), ("Cafe\u0301", "Caf\u00e9")])
+def test_pageindex_add_to_a_collection_in_either_unicode_form(
+        first, then, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (TREE, None))
+    path, store = tmp_path / "report.pdf", str(tmp_path / "store")
+    path.write_bytes(build_pdf([LINES, "A chart of pears"]))
+    add = ["add", str(path), "--storage-path", store, "--collection"]
+    assert cli.main([*add, first]) == 0
+    capsys.readouterr()
+    assert cli.main([*add, then]) == 0
+    assert capsys.readouterr() == ("report.pdf\n", "")
+    assert len(PageIndexClient(storage_path=store).list_collections()["collections"]) == 1
+
+
+@pytest.mark.parametrize("command", [["add", "report.pdf"], ["mcp"]])
+def test_a_library_that_does_not_open_is_one_line(command, tmp_path, capsys):
+    library = tmp_path / "pagedb" / "documents"
+    library.mkdir(parents=True)
+    (library / "collection.db").write_text("notes")
+    assert cli.main([*command, "--storage-path", str(tmp_path), "--collection", "Papers"]) == 1
+    out, err = capsys.readouterr()
+    assert (out, err.count("\n")) == ("", 1)
+    assert err.startswith(f"pageindex {command[0]}: Cannot open the library at {library}: ")
+
+
+def test_pageindex_add_where_no_folder_can_be_made_is_one_line(tmp_path, capsys):
+    taken = tmp_path / "notes.txt"
+    taken.write_text("notes")
+    assert cli.main(["add", "report.pdf", "--storage-path", str(taken),
+                     "--collection", "Papers"]) == 1
+    out, err = capsys.readouterr()
+    assert (out, err.count("\n")) == ("", 1)
+    assert err.startswith("pageindex add: ") and "notes.txt" in err
+
+
 def test_pageindex_mcp_of_another_programs_library(collection, tmp_path):
     import anyio
     for path in ("queued.pdf", "failed.pdf"):

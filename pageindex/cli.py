@@ -115,7 +115,7 @@ def main(argv: "list[str] | None" = None) -> int:
     arguments = parser.parse_args(argv)
     try:
         return arguments.run(arguments)
-    except PageIndexAPIError as e:
+    except (PageIndexAPIError, OSError) as e:
         print(f"pageindex {arguments.command}: {e}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

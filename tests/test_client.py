@@ -3663,6 +3663,11 @@ def test_get_collection(served):
     with pytest.raises(PageIndexAPIError, match="No collection named 'c' found") as raised:
         client.get_collection_id("c")
     assert raised.value.status_code == 404
+    accent, letters = "Caf\u00e9", "Cafe\u0301"
+    for kept, asked in ((accent, letters), (letters, accent), (letters, letters)):
+        answers.to = lambda method, path, kw: {
+            "collections": [{"id": "c-1", "name": kept}], "total": 1}
+        assert client.get_collection_id(asked) == "c-1"
 
 
 def test_page_image_url_is_cloud_only(local_client):

@@ -6,6 +6,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 import warnings
 from collections import Counter
 from contextlib import contextmanager, suppress
@@ -4124,9 +4125,9 @@ class PageIndexClient:
         Look up a collection's ID by its name, in any case. Raises
         PageIndexAPIError if no collection has that name.
         """
-        wanted = name.strip().casefold()
+        wanted = unicodedata.normalize("NFC", name.strip()).casefold()
         for collection in self._api.list_collections()["collections"]:
-            if collection["name"].casefold() == wanted:
+            if unicodedata.normalize("NFC", collection["name"]).casefold() == wanted:
                 return collection["id"]
         raise PageIndexAPIError(
             f"No collection named {name!r} found.", status_code=404)
