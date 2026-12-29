@@ -1,6 +1,9 @@
 """An MCP server over stdio for a collection of a local library: `pageindex mcp`. Its
 tools are the ones a local chat has (agent_tools): those that only read, and with
-`--manage` the one that deletes. Its prompt is the cloud server's `cited_answer`."""
+`--manage` the one that deletes. Its prompt is the cloud server's `cited_answer`.
+
+`tools()` gives the same tools and prompt without the server, for a program that serves
+them itself: it needs no `mcp` package, nor the `cryptography` that package needs."""
 from __future__ import annotations
 
 import json
@@ -60,15 +63,45 @@ def _prompt(name: str, arguments: "dict[str, str] | None") -> "dict[str, Any]":
         "content": {"type": "text", "text": fetch_citation_prompt(None, written)}}]}
 
 
-def server(library, include_management: bool = False, api_key: "str | None" = None,
-           collection: "str | None" = None, collection_id: "str | None" = None):
-    """The tools of the collection of this name or ID, by default the default one, as
-    a server of the installed mcp, 1.x or 2.x: the two take their handlers
-    differently."""
-    import anyio.to_thread
-    from mcp import types
-    from mcp.server.lowlevel import Server
+class LibraryTools:
+    """The tools and the prompt of a collection of a local library, as `pageindex mcp`
+    serves them, in the shapes of MCP's results. Each call runs on the thread it is made
+    on, and calls can be made on several threads at once."""
 
+    def __init__(self, reader: _Reader, include_management: bool,
+                 collection_id: "str | None"):
+        self._invoke = {name: call for name, _, _, call in _tool_specs(
+            reader, include_management, collection=collection_id)}
+        #: What `initialize` answers with: the server's name, version and instructions.
+        self.server_info = {"name": "pageindex", "version": sdk_version()}
+        self.instructions = AGENT_INSTRUCTIONS
+        #: What `tools/list` and `prompts/list` answer with.
+        self.definitions = definitions(reader, include_management)
+        self.prompts = [_CITED_ANSWER]
+
+    def call(self, name: str, arguments: "dict[str, Any] | None" = None) -> "dict[str, Any]":
+        """What `tools/call` answers with: `content` and `isError`. A tool that fails,
+        or that is not one of these, is an error result for the model to read."""
+        if name in self._invoke:
+            content, is_error = self._invoke[name](arguments or {})
+        else:
+            content, is_error = [{"type": "text", "text": json.dumps(
+                {"error": f"Unknown tool: {name}", "available_tools": list(self._invoke)})}], True
+        return {"content": content, "isError": is_error}
+
+    def prompt(self, name: str, arguments: "dict[str, str] | None" = None) -> "dict[str, Any]":
+        """What `prompts/get` answers with. A prompt or a format that is not there raises
+        PageIndexAPIError."""
+        return _prompt(name, arguments)
+
+
+def tools(library, include_management: bool = False, api_key: "str | None" = None,
+          collection: "str | None" = None,
+          collection_id: "str | None" = None) -> LibraryTools:
+    """The tools of the collection of this name or ID, by default the default one, of
+    the library in this folder (as `library_in` or `library_at` gives it), without a
+    server. A collection that is not there, or a library with collections but no
+    default one when none is named, raises PageIndexAPIError."""
     reader = _Reader(library, api_key)
     if collection is not None:
         collection_id = reader.get_collection_id(collection)
@@ -78,27 +111,32 @@ def server(library, include_management: bool = False, api_key: "str | None" = No
     if collection_id is None and names and None not in reader._api._places():
         raise PageIndexAPIError("This library has no default collection. Name with "
                                 f"--collection one of its collections: {', '.join(names)}")
-    invoke = {name: call for name, _, _, call in _tool_specs(
-        reader, include_management, collection=collection_id)}
-    tools = types.ListToolsResult.model_validate(
-        {"tools": definitions(reader, include_management)})
-    prompts = types.ListPromptsResult.model_validate({"prompts": [_CITED_ANSWER]})
+    return LibraryTools(reader, include_management, collection_id)
+
+
+def server(library, include_management: bool = False, api_key: "str | None" = None,
+           collection: "str | None" = None, collection_id: "str | None" = None):
+    """The tools of the collection of this name or ID, by default the default one, as
+    a server of the installed mcp, 1.x or 2.x: the two take their handlers
+    differently."""
+    import anyio.to_thread
+    from mcp import types
+    from mcp.server.lowlevel import Server
+
+    served = tools(library, include_management, api_key, collection, collection_id)
+    tools_listed = types.ListToolsResult.model_validate({"tools": served.definitions})
+    prompts = types.ListPromptsResult.model_validate({"prompts": served.prompts})
 
     async def call(name: str, arguments: "dict[str, Any] | None"):
-        if name in invoke:
-            content, is_error = await anyio.to_thread.run_sync(invoke[name], arguments or {})
-        else:
-            content, is_error = [{"type": "text", "text": json.dumps(
-                {"error": f"Unknown tool: {name}", "available_tools": list(invoke)})}], True
         return types.CallToolResult.model_validate(
-            {"content": content, "isError": is_error})
+            await anyio.to_thread.run_sync(served.call, name, arguments))
 
-    about = {"version": sdk_version(), "instructions": AGENT_INSTRUCTIONS}
+    about = {"version": served.server_info["version"], "instructions": served.instructions}
     if hasattr(Server, "call_tool"):  # 1.x
         made = Server("pageindex", **about)
 
         async def list_v1(_request):
-            return types.ServerResult(tools)
+            return types.ServerResult(tools_listed)
 
         async def call_v1(request):
             return types.ServerResult(
@@ -109,7 +147,7 @@ def server(library, include_management: bool = False, api_key: "str | None" = No
 
         async def prompt_v1(request):
             return types.ServerResult(types.GetPromptResult.model_validate(
-                _prompt(request.params.name, request.params.arguments)))
+                served.prompt(request.params.name, request.params.arguments)))
         # Not through its decorators, which refuse a wrong argument in words of their own.
         made.request_handlers[types.ListToolsRequest] = list_v1
         made.request_handlers[types.CallToolRequest] = call_v1
@@ -118,7 +156,7 @@ def server(library, include_management: bool = False, api_key: "str | None" = No
         return made
 
     async def list_v2(_context, _params):
-        return tools
+        return tools_listed
 
     async def call_v2(_context, params):
         return await call(params.name, params.arguments)
@@ -129,7 +167,7 @@ def server(library, include_management: bool = False, api_key: "str | None" = No
     async def prompt_v2(_context, params):
         try:
             return types.GetPromptResult.model_validate(
-                _prompt(params.name, params.arguments))
+                served.prompt(params.name, params.arguments))
         except PageIndexAPIError as e:  # any other error loses its message
             from mcp import MCPError
             raise MCPError(types.INVALID_PARAMS, str(e)) from None

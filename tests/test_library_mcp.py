@@ -10,7 +10,7 @@ import pytest
 from conftest import build_pdf
 from pageindex import PageIndexAPIError, PageIndexClient, cli
 from pageindex.agent_tools import AGENT_INSTRUCTIONS, call_tool, tool_names
-from pageindex.library_mcp import _Reader, server
+from pageindex.library_mcp import _Reader, server, tools
 from pageindex.local_api import LocalAPI, library_in
 
 TREE = [{"title": "Fruit", "node_id": "0000", "start_index": 1, "end_index": 2,
@@ -142,9 +142,10 @@ def test_a_library_without_a_default_collection(tmp_path):
     library = pagedb.PageDB(tmp_path / "lib")
     for name in ("lib", "Notes"):
         library.create_collection(name)
-    with pytest.raises(PageIndexAPIError, match="one of its collections: Notes, lib"):
-        server(tmp_path / "lib")
-    assert server(tmp_path / "lib", collection="Notes")
+    for serve in (server, tools):
+        with pytest.raises(PageIndexAPIError, match="one of its collections: Notes, lib"):
+            serve(tmp_path / "lib")
+        assert serve(tmp_path / "lib", collection="Notes")
 
 
 def test_a_library_that_is_not_there_is_not_made(tmp_path, capsys):
@@ -350,4 +351,39 @@ def test_serving_a_library_loads_no_llm_client(tmp_path):
              "'pageindex.utils') if n in sys.modules])")
     out = subprocess.run([sys.executable, "-c", probe, str(tmp_path)], capture_output=True,
                          text=True, check=True)
+    assert out.stdout.strip() == "[]"
+
+
+def test_the_tools_of_a_library_without_a_server(collection, tmp_path):
+    """What a program that serves them itself gets: the replies of `pageindex mcp`."""
+    from pageindex._version import sdk_version
+    served = tools(library_in(tmp_path / "lib" / "library"), collection="library")
+    assert served.server_info == {"name": "pageindex", "version": sdk_version()}
+    assert served.instructions == AGENT_INSTRUCTIONS
+    assert [tool["name"] for tool in served.definitions] == list(tool_names())
+    assert [prompt["name"] for prompt in served.prompts] == ["cited_answer"]
+
+    listed = served.call("list_documents")
+    assert listed["isError"] is False
+    assert "queued.pdf" in listed["content"][0]["text"]
+    unknown = served.call("delete_documents", {"paths": ["queued.pdf"]})
+    assert unknown["isError"] is True
+    assert json.loads(unknown["content"][0]["text"]) == {
+        "error": "Unknown tool: delete_documents", "available_tools": list(tool_names())}
+    assert served.prompt("cited_answer")["messages"][0]["role"] == "user"
+    with pytest.raises(PageIndexAPIError):
+        served.prompt("no_such_prompt")
+
+
+def test_the_tools_of_a_library_need_no_mcp(collection, tmp_path):
+    """Nor the cryptography that mcp loads, which has no wheel for Intel Macs."""
+    probe = ("import sys; sys.modules['mcp'] = None; "
+             "import pageindex.library_mcp as m; "
+             "from pageindex.local_api import library_in; "
+             "served = m.tools(library_in(sys.argv[1]), collection='library'); "
+             "assert not served.call('list_documents')['isError']; "
+             "print([n for n in ('mcp', 'cryptography') if sys.modules.get(n)])")
+    out = subprocess.run([sys.executable, "-c", probe, str(tmp_path / "lib" / "library")],
+                         capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "[]"
