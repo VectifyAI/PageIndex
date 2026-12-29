@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import re
 
 import pypdfium2.raw as pdfium_c
 
@@ -33,7 +34,12 @@ from .parser_pdfium_charlevel.text_normalize import (
 
 
 class NeedsCharRead(Exception):
-    """An identity-matrix Type-3 font: its size shows only char by char."""
+    """The document has what only the char-level read gets right: an identity-matrix
+    Type-3 font, right-to-left text, a line that runs off the page, or a word with a
+    letter PDFium drops."""
+
+
+_RIGHT_TO_LEFT = re.compile("[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]")
 
 
 def _address(pointer):
@@ -56,10 +62,12 @@ def read_page(page) -> tuple[list[Span], tuple]:
     objects = _objects(page)
     text_page = page.get_textpage()
     try:
-        _give_text(objects, text_page.raw)
+        pieces = _give_text(objects, text_page.raw)
     finally:
         text_page.close()
-    return _page_spans(_join(objects.values(), view)), (view, page.get_rotation())
+    if _RIGHT_TO_LEFT.search("".join(["".join(piece["chars"]) for piece in pieces])):
+        raise NeedsCharRead
+    return _page_spans(_join(pieces, view)), (view, page.get_rotation())
 
 
 def _objects(page) -> dict[int, dict]:
@@ -112,15 +120,15 @@ def _objects(page) -> dict[int, dict]:
                 # In 1/4096 pt, so that an average of equal sizes is that size exactly
                 "l": l, "r": r, "t": t, "b": u, "fs": round(em * 4096) / 4096,
                 "type3": size.value < 1.5 and scale < 1.5,
-                "font_key": font_key, "font_name": names[font_key], "chars": []}
+                "font_key": font_key, "font_name": names[font_key], "chars": [], "gaps": []}
 
     walk(pdfium_c.FPDFPage_CountObjects(page.raw), pdfium_c.FPDFPage_GetObject, page.raw, _IDENT_MTX, 0)
     return found
 
 
-def _give_text(objects: dict[int, dict], text_page) -> None:
-    """Each object's ``chars``, and where its visible ones start and end. A space PDFium
-    makes of a gap goes to the object before it."""
+def _give_text(objects: dict[int, dict], text_page) -> list[dict]:
+    """The objects with their ``chars`` and where the visible ones start and end, cut at
+    their wide gaps. A space PDFium makes of a gap goes to the object before it."""
     unicode_of, handle = pdfium_c.FPDFText_GetUnicode, _address(text_page)
     last, high = None, 0
     for index in range(pdfium_c.FPDFText_CountChars(text_page)):
@@ -137,13 +145,27 @@ def _give_text(objects: dict[int, dict], text_page) -> None:
             continue
         obj = objects.get(_object_of_char(handle, index))
         if obj is not None:
-            obj["chars"].append(chr(code))
             if not _is_whitespace(code):
-                obj.setdefault("first", index)
+                if "first" not in obj:
+                    obj["first"] = index
+                elif _is_whitespace(ord(obj["chars"][-1])):
+                    obj["gaps"].append((len(obj["chars"]), obj["last"], index))
                 obj["last"] = index
+            obj["chars"].append(chr(code))
             last = obj
     x, y, box = ctypes.c_double(), ctypes.c_double(), pdfium_c.FS_RECTF()
+    pieces: list[dict] = []
     for obj in objects.values():
+        start = 0
+        for at, before, after in obj["gaps"] if not obj["rot"] else ():
+            if (pdfium_c.FPDFText_GetLooseCharBox(text_page, before, box)
+                    and pdfium_c.FPDFText_GetCharOrigin(text_page, after, x, y)
+                    and x.value - box.right > SPACE_IN_FLOW_MAX_FACTOR * obj["fs"]):
+                pieces.append({**obj, "chars": obj["chars"][start:at], "last": before})
+                start, obj["first"] = at, after
+        obj["chars"] = obj["chars"][start:]
+        pieces.append(obj)
+    for obj in pieces:
         if "last" not in obj or obj["rot"]:
             continue
         # The glyph's advance cell, as the char-level read has it, not its ink
@@ -157,11 +179,25 @@ def _give_text(objects: dict[int, dict], text_page) -> None:
         # Not where the object starts: PDFium leaves out some of the spaces it starts with
         if pdfium_c.FPDFText_GetCharOrigin(text_page, obj["first"], x, y):
             obj["x"] = x.value
+        if obj["last"] != obj["first"] and pdfium_c.FPDFText_GetCharOrigin(text_page, obj["last"], x, y):
+            obj["last_x"] = x.value
+    return pieces
+
+
+def _is_letter_between(dropped: dict, before: dict, after: dict) -> bool:
+    """Whether ``dropped`` stands in a word, after ``before`` and ahead of ``after``."""
+    em = dropped["fs"]
+    return (before["x"] < dropped["x"] < after["x"]
+            and dropped["x"] - before["r"] < 0.3 * em and after["x"] - dropped["r"] < 0.3 * em
+            and all(obj["font_key"] == dropped["font_key"] and abs(obj["y"] - dropped["y"]) <= 0.1 * em
+                    for obj in (before, after)))
 
 
 def _join(objects, view) -> list[dict]:
     items: list[dict] = []
     current: dict | None = None
+    last: dict | None = None     # the last object with a visible glyph
+    dropped: dict | None = None  # one since then that has ink, and no char from PDFium
     spaced = False  # whitespace since the last visible glyph
     for obj in objects:
         text = obj["chars"]
@@ -172,11 +208,17 @@ def _join(objects, view) -> list[dict]:
             end -= 1
         if start == end:
             spaced = spaced or bool(text)
+            if not text and obj["r"] > obj["l"] and obj["t"] > obj["b"]:
+                dropped = obj
             continue
-        if obj["type3"]:
+        if obj["type3"] or (dropped and last and _is_letter_between(dropped, last, obj)):
             raise NeedsCharRead
+        last, dropped = obj, None
         em, x, y = obj["fs"], obj["x"], obj["y"]
-        if _off_page({"ox": x, "oy": y}, view):
+        off = _off_page({"ox": x, "oy": y}, view)
+        if off != _off_page({"ox": obj.get("last_x", x), "oy": y}, view):
+            raise NeedsCharRead
+        if off:
             continue
         item = {"str": text[start:end], "obj": obj, "font_name": obj["font_name"], "fs": em}
         if obj["rot"] or obj.get("vertical"):

@@ -82,6 +82,7 @@ class _NoWorkers(Exception):
 _worker_pdf = None
 _worker_pdf_doc = None
 _worker_font_maps: dict = {}
+_worker_coarse = False
 
 
 _window_lock = threading.Lock()
@@ -135,8 +136,8 @@ def _collection_paused(on: bool):
             gc.enable()
 
 
-def _init_worker(kind: str, payload) -> None:
-    global _worker_pdf, _worker_pdf_doc, _worker_font_maps
+def _init_worker(kind: str, payload, coarse: bool) -> None:
+    global _worker_pdf, _worker_pdf_doc, _worker_font_maps, _worker_coarse
     # Open the document exactly as parse_charlevel_meta does, including
     # the guarded PyPDF2 open and its separate bytes copy.
     if kind == "path":
@@ -144,7 +145,8 @@ def _init_worker(kind: str, payload) -> None:
     else:
         _worker_pdf = pdfium.PdfDocument(BytesIO(payload))
     _worker_pdf_doc = None
-    if _COARSE:
+    _worker_coarse = coarse
+    if coarse:
         return
     try:
         if kind == "path":
@@ -157,7 +159,7 @@ def _init_worker(kind: str, payload) -> None:
 
 
 def _run_page(page_idx: int):
-    if _COARSE:
+    if _worker_coarse:
         page = _worker_pdf[page_idx]
         try:
             return read_page(page)
@@ -210,8 +212,9 @@ class _StatsView:
         return [SimpleNamespace(text=text) for text in self.texts]
 
 
-def _work(conn, origin: str, kind: str, payload, page_ids, inherited=()) -> None:
-    """A worker's two rounds over its pages; None tells the driver it failed."""
+def _work(conn, origin: str, kind: str, payload, coarse: bool, page_ids, inherited=()) -> None:
+    """A worker's two rounds over its pages; None tells the driver it failed,
+    NeedsCharRead that the document is to be read char by char."""
     for other in inherited:
         other.close()
     if inherited:  # forked
@@ -222,7 +225,7 @@ def _work(conn, origin: str, kind: str, payload, page_ids, inherited=()) -> None
             # A fork server can have loaded another copy of this package.
             raise RuntimeError("not the driver's code")
         conn.send(_IMPORT_PID != os.getpid())
-        _init_worker(kind, payload)
+        _init_worker(kind, payload, coarse)
         views = {}
         for page_idx in page_ids:
             views[page_idx] = _page_view(page_idx, *_run_page(page_idx))
@@ -231,9 +234,9 @@ def _work(conn, origin: str, kind: str, payload, page_ids, inherited=()) -> None
         for page_idx, page in views.items():
             _cluster(page, doc_stats)
             conn.send((page_idx, page))
-    except Exception:
+    except Exception as exc:
         try:
-            conn.send(None)
+            conn.send(NeedsCharRead if isinstance(exc, NeedsCharRead) else None)
         except OSError:
             pass
 
@@ -247,6 +250,8 @@ def _gather(conns: list, counts: list[int]) -> list:
             message = conn.recv()
             if message is None:
                 raise RuntimeError("a worker failed")
+            if message is NeedsCharRead:
+                raise NeedsCharRead
             got.append(message)
             left[conn] -= 1
             if not left[conn]:
@@ -254,7 +259,7 @@ def _gather(conns: list, counts: list[int]) -> list:
     return got
 
 
-def _pooled(method: str, src: tuple, n_pages: int, w: int) -> tuple[list[PageView], DocStats, bool]:
+def _pooled(method: str, src: tuple, n_pages: int, w: int, coarse: bool) -> tuple[list[PageView], DocStats, bool]:
     ctx = multiprocessing.get_context(method)
     if method == "forkserver":
         from multiprocessing import forkserver
@@ -270,7 +275,7 @@ def _pooled(method: str, src: tuple, n_pages: int, w: int) -> tuple[list[PageVie
                     inherited = [c for _, c in started] + [conn] if method == "fork" else ()
                     process = ctx.Process(
                         target=_work, daemon=True,
-                        args=(child, __file__, *src, range(k, n_pages, w), inherited))
+                        args=(child, __file__, *src, coarse, range(k, n_pages, w), inherited))
                     process.start()
                     child.close()
                     started.append((process, conn))
@@ -309,7 +314,7 @@ def _read_coarsely(doc_handle):
 
 def _sequential(doc_handle) -> tuple[list[PageView], DocStats]:
     try:
-        if not _COARSE:
+        if not _COARSE or isinstance(doc_handle, pdfium.PdfDocument):
             raise NeedsCharRead
         parsed, page_meta = _read_coarsely(doc_handle)
     except NeedsCharRead:
@@ -395,7 +400,10 @@ def build_pages(
             break
         try:
             with _collection_paused(method == "fork"):
-                pages, doc_stats, loaded = _pooled(method, src, n_pages, w)
+                try:
+                    pages, doc_stats, loaded = _pooled(method, src, n_pages, w, _COARSE)
+                except NeedsCharRead:
+                    pages, doc_stats, loaded = _pooled(method, src, n_pages, w, False)
         except _NoWorkers:
             if method == "forkserver":
                 _server_loaded[os.getpid()] = False
