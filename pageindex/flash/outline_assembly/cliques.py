@@ -36,120 +36,9 @@ from .style_context import (
 )
 
 
-def find_keyword_clique(heading_candidates: list[HeadingCandidate]) -> Optional[StyleCluster]:
-    """Find the largest clique of section-keyword headings sharing a font signature."""
-    buckets: dict[str, StyleCluster] = {}
-    for candidate_item in heading_candidates:
-        if candidate_item.primary_slot is None:
-            continue
-        if not trie_full_match(SECTION_KEYWORD_TRIE, candidate_item.primary_slot):
-            continue
-        first = first_token(candidate_item.primary_slot)
-        if first is None or not first.anchor_ranges:
-            continue
-        font_size = first_anchor_span(first).font_style()
-        style_cluster = buckets.get(font_size)
-        if style_cluster is not None:
-            if style_cluster.has_nearby_duplicate(candidate_item):
-                return None                        # conflict -> abort
-            if has_style_neighbor(style_cluster, candidate_item, 2.0):
-                style_cluster.add(candidate_item)
-        else:
-            style_cluster = StyleCluster()
-            buckets[font_size] = style_cluster
-            style_cluster.add(candidate_item)
-    winner: Optional[StyleCluster] = None
-    max_size = 0
-    for style_cluster in buckets.values():
-        if style_cluster.size() > max_size:
-            winner = style_cluster
-            max_size = style_cluster.size()
-    if winner is None or max_size <= 1:
-        return None
-    for entry_item in heading_candidates:
-        if winner.contains(entry_item):
-            continue
-        if has_style_neighbor(winner, entry_item, 0.5):
-            winner.add(entry_item)
-    return winner
-
-
 # --------------------------------------------------------------------------- #
 # Clique-based clusters #
 # --------------------------------------------------------------------------- #
-
-
-class CliqueTreeNode:
-    """Tree node used by clique-based heading filtering. Each node holds a heading candidate, parent pointer, child list, and sibling links. ``next`` walks the in-order successor."""
-
-    __slots__ = ("heading", "parent", "primary_slot", "secondary_slot", "tertiary_slot")
-
-    def __init__(self, heading, parent):
-        self.heading = heading
-        self.parent = parent if parent is not None else self
-        self.primary_slot: list = []
-        self.secondary_slot = None
-        self.tertiary_slot = None
-
-    def next(self):
-        if self.primary_slot:
-            return self.primary_slot[0]
-        if self.secondary_slot is not None:
-            return self.secondary_slot
-        return find_ancestor_next_sibling(self.parent)
-
-
-def find_ancestor_next_sibling(primary_item: CliqueTreeNode):
-    """walk up parents until we find one with a next sibling."""
-    if primary_item.parent is primary_item:
-        return None
-    return primary_item.secondary_slot or find_ancestor_next_sibling(primary_item.parent)
-
-
-def descend_to_deepest_last(primary_item: CliqueTreeNode) -> CliqueTreeNode:
-    """descend to deepest last-child."""
-    while primary_item.primary_slot:
-        primary_item = primary_item.primary_slot[-1]
-    return primary_item
-
-
-def append_tree_child(ao_tree, parent_node: CliqueTreeNode, heading) -> None:
-    """Append a new clique-tree child and advance the builder cursor."""
-    new_node = CliqueTreeNode(heading, parent_node)
-    last = parent_node.primary_slot[-1] if parent_node.primary_slot else None
-    if last is not None:
-        last.secondary_slot = new_node
-        new_node.tertiary_slot = last
-    parent_node.primary_slot.append(new_node)
-    ao_tree.primary_slot = new_node
-
-
-class CliqueTreeBuilder:
-    """(class at table entry). Builds a clique-tree from a heading list using a comparator. Each heading is placed by walking the cursor up/down based on comparator result. Depth capped at 8. """
-
-    __slots__ = ("root", "primary_slot")
-
-    def __init__(self, headings: list[HeadingCandidate], compare):
-        self.root = CliqueTreeNode(None, None)
-        self.primary_slot = self.root
-        depth = 0
-        for height in headings:
-            while True:
-                if self.primary_slot is self.root:
-                    append_tree_child(self, self.primary_slot, height)
-                    depth += 1
-                    break
-                comparison = compare(self.primary_slot.heading, height)
-                if comparison < 0:
-                    self.primary_slot = self.primary_slot.parent
-                    depth -= 1
-                else:
-                    if comparison > 0 and depth < 8:
-                        append_tree_child(self, self.primary_slot, height)
-                        depth += 1
-                    else:
-                        append_tree_child(self, self.primary_slot.parent, height)
-                    break
 
 
 def block_style_signature(block) -> str:
@@ -160,23 +49,25 @@ def block_style_signature(block) -> str:
     return f"{dominant_style_of(block)} {'true' if is_caps_heavy(block) else 'false'}"
 
 
-def is_member_of_tree(doc, block, target_sig: str, sentence_like: bool, node: CliqueTreeNode) -> bool:
-    """Return whether the target block is already represented by an ancestor in the candidate tree, using heading signature, body-text weight, and recursive parent traversal."""
+def matches_nearby_heading(block, target_sig: str, sentence_like: bool, candidates) -> bool:
+    """Whether a candidate met walking away from the block, in reading order, has
+    the block's style signature: the walk stops at a labeled or prominent one,
+    and passes numbered ones, those of another style, and those far lighter than
+    the block."""
     from ..model import is_sentence_like
     from ..stats import info_weight
-    if node is None or node.parent is node:
-        return False
-    tree_parent_candidate = node.heading
-    if tree_parent_candidate is None or tree_parent_candidate.type == 5 or tree_parent_candidate.is_prominent:
-        return False
-    if len(tree_parent_candidate.numbering) > 0:
-        return is_member_of_tree(doc, block, target_sig, sentence_like, node.parent)
-    parent_block = tree_parent_candidate.group_slot
-    if target_sig != block_style_signature(parent_block) or (sentence_like and is_sentence_like(parent_block)):
-        return is_member_of_tree(doc, block, target_sig, sentence_like, node.parent)
-    if info_weight(block.char_stats) >= max(100, 4 * info_weight(parent_block.char_stats)):
-        return is_member_of_tree(doc, block, target_sig, sentence_like, node.parent)
-    return True
+    for candidate in candidates:
+        if candidate.type == 5 or candidate.is_prominent:
+            return False
+        if len(candidate.numbering) > 0:
+            continue
+        other = candidate.group_slot
+        if target_sig != block_style_signature(other) or (sentence_like and is_sentence_like(other)):
+            continue
+        if info_weight(block.char_stats) >= max(100, 4 * info_weight(other.char_stats)):
+            continue
+        return True
+    return False
 
 
 def can_share_heading_style(heading, other_heading, neighbor_map) -> bool:
@@ -224,9 +115,9 @@ def heading_precedes_line(line_heading_candidate: HeadingCandidate, page, line) 
 class CliqueFilterContext:
     """State for clique-based body-heading discovery."""
 
-    __slots__ = ("auxiliary_slot", "state_slot", "tertiary_slot", "measure_slot", "secondary_slot", "option_slot", "primary_slot", "candidates", "compare")
+    __slots__ = ("auxiliary_slot", "state_slot", "tertiary_slot", "candidates")
 
-    def __init__(self, doc, candidates: list[HeadingCandidate], compare):
+    def __init__(self, doc, candidates: list[HeadingCandidate]):
         self.auxiliary_slot = doc
         self.state_slot: set = set()
         self.tertiary_slot: dict = {}
@@ -238,12 +129,7 @@ class CliqueFilterContext:
                 continue
             sig = block_style_signature(reference_item.group_slot)
             self.tertiary_slot[sig] = self.tertiary_slot.get(sig, 0) + 1
-        self.measure_slot = CliqueTreeBuilder(candidates, compare)
-        self.secondary_slot = self.measure_slot.root
-        self.option_slot = CliqueTreeBuilder(list(reversed(candidates)), compare)
-        self.primary_slot = self.option_slot.primary_slot
-        self.candidates = candidates
-        self.compare = compare
+        self.candidates = candidates  # in reading order
 
 
 def detect_body_headings(filter_context: CliqueFilterContext) -> list[HeadingCandidate]:
@@ -256,9 +142,8 @@ def detect_body_headings(filter_context: CliqueFilterContext) -> list[HeadingCan
     if not filter_context.candidates:
         return out
 
-    # Reset cursors to root of forward tree / deepest of reversed tree.
-    filter_context.secondary_slot = filter_context.measure_slot.root
-    filter_context.primary_slot = filter_context.option_slot.primary_slot
+    candidates = filter_context.candidates
+    before = 0  # how many candidates precede the current block
 
     for page in filter_context.auxiliary_slot.primary_slot:
         if is_cover_page(filter_context.auxiliary_slot, page):
@@ -268,26 +153,12 @@ def detect_body_headings(filter_context: CliqueFilterContext) -> list[HeadingCan
             continue
         neighbor_cache = _bo_class(page)
         for block in page.secondary_slot:
-            # Advance the forward tree cursor while the next node is before
-            # the current page and block in reading order.
-            while True:
-                next_item = filter_context.secondary_slot.next()
-                if (next_item is None
-                        or next_item.heading is None
-                        or not heading_precedes_line(next_item.heading, page, block)):
-                    break
-                filter_context.secondary_slot = next_item
-            # Advance the reverse tree cursor while the predecessor is before
-            # cursor's heading is still before the current page and block.
-            while filter_context.primary_slot.heading is not None and heading_precedes_line(filter_context.primary_slot.heading, page, block):
-                left_sib = filter_context.primary_slot.tertiary_slot
-                filter_context.primary_slot = descend_to_deepest_last(left_sib) if left_sib is not None else filter_context.primary_slot.parent
-                if filter_context.primary_slot is filter_context.option_slot.root:
-                    break
+            while before < len(candidates) and heading_precedes_line(candidates[before], page, block):
+                before += 1
 
             if block in filter_context.state_slot:
                 continue
-            if filter_context.secondary_slot.heading is None:
+            if before == 0:
                 continue
             # Body-heading filters.
             if (block.char_count() <= 0 or block.skew_frac() > 1
@@ -347,9 +218,9 @@ def detect_body_headings(filter_context: CliqueFilterContext) -> list[HeadingCan
                 if token.primary_slot == 3:
                     tok_g3 += 1
             sentence_like = tok_g3 >= max(2, tok_total / 2)
-            # A block must fit either the forward or reverse clique cursor.
-            if not (is_member_of_tree(filter_context, block, sig, sentence_like, filter_context.secondary_slot)
-                    or is_member_of_tree(filter_context, block, sig, sentence_like, filter_context.primary_slot)):
+            # A block must share its style with a candidate before it or after it.
+            if not (matches_nearby_heading(block, sig, sentence_like, reversed(candidates[:before]))
+                    or matches_nearby_heading(block, sig, sentence_like, candidates[before:])):
                 continue
             body_heading_candidate = HeadingCandidate(
                 0, page, block,

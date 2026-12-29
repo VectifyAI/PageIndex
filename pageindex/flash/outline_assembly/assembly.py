@@ -21,10 +21,8 @@ from .candidates import (
 )
 from .style_context import (
     OutlineState,
-    compare_heading_depth,
 )
 from .cliques import (
-    find_keyword_clique,
     CliqueFilterContext,
     detect_body_headings,
     partition_candidates,
@@ -33,8 +31,6 @@ from .cliques import (
 from .selection import (
     should_reject_heading,
     push_heading_to_state,
-    HierarchyStack,
-    find_parent_heading,
     extract_sub_headings,
 )
 
@@ -43,7 +39,6 @@ def mark_outline_block_types(item_list: list[OutlineNode]) -> None:
     """Mark outline blocks as numbered or unnumbered headings."""
     for block in item_list:
         block.heading.group_slot.type = 8 if block.heading.has_numbering else 7
-        mark_outline_block_types(block.child_nodes)
 
 
 def compute_max_heading_gap(outline_nodes: list[OutlineNode], other_number: int) -> dict:
@@ -55,9 +50,6 @@ def compute_max_heading_gap(outline_nodes: list[OutlineNode], other_number: int)
         page_pos = stack_outline_node.heading.page.page_index + stack_outline_node.heading.auxiliary_slot
         heading = max(heading, page_pos - other_number)
         other_number = page_pos
-        rec = compute_max_heading_gap(stack_outline_node.child_nodes, other_number)
-        heading = max(heading, rec["max_gap"])
-        other_number = rec["last_page_position"]
     return {"max_gap": heading, "last_page_position": other_number}
 
 
@@ -222,10 +214,7 @@ def assemble_outline(doc, labeled: list[OutlineNode]) -> list[OutlineNode]:
         for labeled_region_node in labeled:
             combined.append(labeled_region_node.heading)
         combined.sort(key=heading_order_key)
-        # Build the keyword clique before body-heading filtering so the filter
-        # can test whether a block is already represented in the candidate tree.
-        clique = find_keyword_clique(combined)
-        filtered = detect_body_headings(CliqueFilterContext(doc, combined, lambda line, other_line: compare_heading_depth(line, other_line, clique)))
+        filtered = detect_body_headings(CliqueFilterContext(doc, combined))
         general.extend(filtered)
         # No dedup here: duplicate candidates that wrap the same block are
         # collapsed downstream by partitioning and already-placed-block checks.
@@ -257,27 +246,14 @@ def assemble_outline(doc, labeled: list[OutlineNode]) -> list[OutlineNode]:
             cluster_anchor.heading.group_slot.used_as_heading = True
             out.append(cluster_anchor)
             continue_numbering(doc, clusters, cluster_index, cluster_anchor.heading, previous, True)
-        sub = extract_sub_headings(doc, state, cluster_anchor, cluster_candidates)
-        target = cluster_anchor.child_nodes if cluster_anchor is not None else out
-        target.extend(sub)
-
-        sub_clique = find_keyword_clique(cluster_candidates) if cluster_candidates else None
-        stack = HierarchyStack(sub_clique)
+        out.extend(extract_sub_headings(doc, state, cluster_anchor, cluster_candidates))
         for insertion_candidate in cluster_candidates:
             if continues_heading(insertion_candidate.group_slot) or should_reject_heading(state, insertion_candidate):
                 continue
             previous = state.auxiliary_slot
             push_heading_to_state(state, insertion_candidate)
             insertion_candidate.group_slot.used_as_heading = True
-            stack_outline_node = OutlineNode(insertion_candidate)
-            parent = find_parent_heading(stack, insertion_candidate)
-            if parent is not None:
-                parent.child_nodes.append(stack_outline_node)
-            elif cluster_anchor is not None:
-                cluster_anchor.child_nodes.append(stack_outline_node)
-            else:
-                out.append(stack_outline_node)
-            stack.push(stack_outline_node)
+            out.append(OutlineNode(insertion_candidate))
             continue_numbering(doc, clusters, cluster_index, insertion_candidate, previous, False)
     return out
 
@@ -285,20 +261,6 @@ def assemble_outline(doc, labeled: list[OutlineNode]) -> list[OutlineNode]:
 # --------------------------------------------------------------------------- #
 # Outline tree -> PageIndex dict tree #
 # --------------------------------------------------------------------------- #
-
-
-def _flatten_outline_nodes(outline_node_list: list[OutlineNode]) -> list[OutlineNode]:
-    """Walk an outline tree DFS to a flat list, preserving order."""
-    out: list[OutlineNode] = []
-
-    def _walk_nodes(items: list[OutlineNode]) -> None:
-        for item in items:
-            out.append(item)
-            if item.child_nodes:
-                _walk_nodes(item.child_nodes)
-
-    _walk_nodes(outline_node_list)
-    return out
 
 
 def _heading_appears_at_page_top(heading: HeadingCandidate) -> bool:
@@ -320,100 +282,40 @@ def _heading_appears_at_page_top(heading: HeadingCandidate) -> bool:
 
 
 def outline_to_dict_tree(outline_node_list: list[OutlineNode], total_pages: int) -> list[dict]:
-    """Convert the outline tree directly to PageIndex JSON shape. Preserves the natural outline nesting without font-overlay rewriting. """
-    flat_nodes: list[dict] = []
-
-    def _walk_nodes(items: list[OutlineNode]) -> list[dict]:
-        result: list[dict] = []
-        for item in items:
-            # Title text is the numbering prefix plus the heading tokens, but
-            # the two are carried as separate fields and trimmed one by one,
-            # then rejoined with a single space and only for a non-empty
-            # prefix. A prefix's string form ends in a space after every
-            # space-flagged token, so trimming the parts separately is what
-            # keeps that space out of the join.
-            # Trim with the Unicode WhiteSpace+LineTerminator set, not Python's
-            # str.strip set: they differ on U+FEFF, U+0085, and U+001C-1F.
-            prefix_tokens = item.heading.secondary_slot
-            token = item.heading.primary_slot
-            child = _trim_unicode_ws(str(prefix_tokens)) if prefix_tokens is not None else ""
-            node = _trim_unicode_ws(str(token)) if token is not None else ""
-            title = (child + " " if child else "") + node
-            if not title:
-                if item.child_nodes:
-                    result.extend(_walk_nodes(item.child_nodes))
-                continue
-            node = {
-                "title": title,
-                "node_id": "",
-                "start_index": item.heading.page.page_index,
-                "end_index": item.heading.page.page_index,
-                "nodes": _walk_nodes(item.child_nodes) if item.child_nodes else [],
-                "_appear_start": _heading_appears_at_page_top(item.heading),
-            }
-            flat_nodes.append(node)
-            result.append(node)
-        return result
-
-    root = _walk_nodes(outline_node_list)
-
-    # Fill end_index via DFS-order next-start - 1; last node extends to doc end.
-    flat: list[dict] = []
-
-    def _collect(nodes: list[dict]) -> None:
-        for count_item in nodes:
-            flat.append(count_item)
-            _collect(count_item["nodes"])
-
-    _collect(root)
-    for line, outline_entry in enumerate(flat):
-        if line + 1 < len(flat):
-            nxt = flat[line + 1]
-            # page_index post_processing (utils.post_processing): if the next
-            # heading starts at the top of its page, this section ends the page
-            # before it; otherwise the next heading sits below this section's
-            # tail, so the two share that boundary page and the end extends onto
-            # it.
-            boundary = (
-                nxt["start_index"] - 1
-                if nxt["_appear_start"]
-                else nxt["start_index"]
-            )
+    """The outline in PageIndex JSON shape: its headings at one level, in order,
+    each running to the page the next one starts on, or the page before when the
+    next one opens its page; the last runs to the document's end."""
+    nodes: list[dict] = []
+    for item in outline_node_list:
+        # Title text is the numbering prefix plus the heading tokens, but
+        # the two are carried as separate fields and trimmed one by one,
+        # then rejoined with a single space and only for a non-empty
+        # prefix. A prefix's string form ends in a space after every
+        # space-flagged token, so trimming the parts separately is what
+        # keeps that space out of the join.
+        # Trim with the Unicode WhiteSpace+LineTerminator set, not Python's
+        # str.strip set: they differ on U+FEFF, U+0085, and U+001C-1F.
+        prefix_tokens = item.heading.secondary_slot
+        token = item.heading.primary_slot
+        prefix = _trim_unicode_ws(str(prefix_tokens)) if prefix_tokens is not None else ""
+        text = _trim_unicode_ws(str(token)) if token is not None else ""
+        title = (prefix + " " if prefix else "") + text
+        if title:
+            nodes.append({"title": title, "node_id": "",
+                          "start_index": item.heading.page.page_index,
+                          "end_index": item.heading.page.page_index,
+                          "_appear_start": _heading_appears_at_page_top(item.heading)})
+    for index, node in enumerate(nodes):
+        if index + 1 < len(nodes):
+            nxt = nodes[index + 1]
+            # As utils.post_processing: a next heading at the top of its page
+            # ends this section on the page before; one below this section's
+            # tail shares that page with it.
+            boundary = nxt["start_index"] - 1 if nxt["_appear_start"] else nxt["start_index"]
         else:
             boundary = total_pages
-        outline_entry["end_index"] = max(
-            outline_entry["start_index"],
-            boundary if boundary > outline_entry["start_index"] else outline_entry["start_index"],
-        )
-    if flat:
-        flat[-1]["end_index"] = max(flat[-1]["start_index"], total_pages)
-
-    # Promote parent end_index to the subtree maximum: end_index covers the
-    # whole section, children included.  The leading segment stays derivable
-    # from the first child's start_index.
-    def _promote(nodes: list[dict]) -> int:
-        end = 0
-        for child in nodes:
-            if child["nodes"]:
-                child["end_index"] = max(child["end_index"], _promote(child["nodes"]))
-            end = max(end, child["end_index"])
-        return end
-
-    _promote(root)
-
-    # Stable DFS pre-order node ids, zero-padded to 4 (PageIndex convention;
-    # uses zero-padded depth-first ids). Drop the
-    # transient appear_start marker now that end_index is settled.
-    for line, outline_entry in enumerate(flat):
-        outline_entry["node_id"] = str(line).zfill(4)
-        del outline_entry["_appear_start"]
-
-    def _drop_empty_children(nodes: list[dict]) -> list[dict]:
-        for count_item in nodes:
-            if count_item["nodes"]:
-                _drop_empty_children(count_item["nodes"])
-            else:
-                del count_item["nodes"]
-        return nodes
-
-    return _drop_empty_children(root)
+        node["end_index"] = max(node["start_index"], boundary)
+    for index, node in enumerate(nodes):
+        node["node_id"] = str(index).zfill(4)
+        del node["_appear_start"]
+    return nodes

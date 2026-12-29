@@ -17,7 +17,6 @@ from .candidates import (
     HeadingCandidate,
     OutlineNode,
     heading_signature,
-    parent_signature,
     is_in_oo_range,
     has_style_neighbor,
 )
@@ -25,7 +24,6 @@ from .style_context import (
     StyleCluster,
     count_sibling_numberings,
     OutlineState,
-    compare_heading_depth,
 )
 
 
@@ -64,15 +62,6 @@ def min_font_distance(state: OutlineState, other_heading_candidate: HeadingCandi
 
 def should_reject_heading(state: OutlineState, other_heading_candidate: HeadingCandidate) -> bool:
     """should we REJECT heading b given current state? True = reject."""
-    if other_heading_candidate.type == 0:
-        for previous in state.style_slot:
-            if previous is None:
-                continue
-            if compare_heading_depth(previous, other_heading_candidate) == 1:
-                continue
-            style_cluster = state.marker_slot.get(parent_signature(previous))
-            if style_cluster is not None and is_in_oo_range(style_cluster, other_heading_candidate):
-                return True
     if state.primary_slot is not None and state.primary_slot.is_prominent and other_heading_candidate.type == 0:
         count = 0
         for candidate_token in tokenize_block(other_heading_candidate.group_slot):
@@ -144,12 +133,7 @@ def should_reject_heading(state: OutlineState, other_heading_candidate: HeadingC
 
 
 def push_heading_to_state(state: OutlineState, other_heading_candidate: HeadingCandidate) -> None:
-    """Push a heading into the outline state and update level trackers."""
-    if len(other_heading_candidate.numbering) > 0:
-        # Ensure S is long enough
-        while len(state.style_slot) < len(other_heading_candidate.numbering):
-            state.style_slot.append(None)
-        state.style_slot[len(other_heading_candidate.numbering) - 1] = other_heading_candidate
+    """Push a heading into the outline state and update its numbering trackers."""
     if other_heading_candidate.type == 1:
         first = other_heading_candidate.numbering[0]
         state.secondary_slot = max(state.secondary_slot, first)
@@ -159,82 +143,6 @@ def push_heading_to_state(state: OutlineState, other_heading_candidate: HeadingC
     elif other_heading_candidate.type in (8, 9):
         state.tertiary_slot = 0
     state.primary_slot = other_heading_candidate
-
-
-# --------------------------------------------------------------------------- #
-# Hierarchy-walk stack #
-# --------------------------------------------------------------------------- #
-
-
-class HierarchyStack:
-    """Tree-walk stack of currently open outline nodes."""
-
-    __slots__ = ("auxiliary_slot", "primary_slot", "secondary_slot", "tertiary_slot")
-
-    def __init__(self, anchor):
-        self.auxiliary_slot = anchor
-        self.primary_slot: list[OutlineNode] = []
-        self.secondary_slot = False
-        self.tertiary_slot = False
-
-    def pop(self) -> Optional[OutlineNode]:
-        return self.primary_slot.pop() if self.primary_slot else None
-
-    def push(self, other_outline_node: OutlineNode) -> None:
-        self.primary_slot.append(other_outline_node)
-        self.secondary_slot = self.secondary_slot or other_outline_node.heading.type == 4
-        self.tertiary_slot = self.tertiary_slot or other_outline_node.heading.is_prominent
-
-
-def find_parent_heading(stack: HierarchyStack, other_heading_candidate: HeadingCandidate) -> Optional[OutlineNode]:
-    """Pop entries from the stack until a parent for the candidate is found."""
-    heading: Optional[HeadingCandidate] = None
-    while stack.primary_slot:
-        stack_outline_node = stack.primary_slot[-1]
-        state_candidate = stack_outline_node.heading
-        if other_heading_candidate.is_prominent and len(other_heading_candidate.numbering) <= 1 and state_candidate.type != 8:
-            stack.pop()
-            heading = state_candidate
-            continue
-        if state_candidate.is_prominent and other_heading_candidate.type == 5:
-            stack.pop()
-            heading = state_candidate
-            continue
-        cmp = compare_heading_depth(state_candidate, other_heading_candidate, stack.auxiliary_slot)
-        if cmp != -1:
-            if cmp == 1:
-                return stack_outline_node
-            # Appendix and Roman/letter headings can nest under the current
-            # parent only when the numbering sequence remains coherent.
-            if (state_candidate.type != other_heading_candidate.type and other_heading_candidate.type in (4, 2) and not stack.tertiary_slot
-                    and is_appendix_nesting_ok(stack, other_heading_candidate, heading)):
-                first_number = other_heading_candidate.numbering[0] if other_heading_candidate.numbering else 0
-                if heading is None:
-                    if first_number == 1:
-                        return stack_outline_node
-                else:
-                    # Empty numbering on the previous heading cannot establish
-                    # an increasing appendix sequence.
-                    if other_heading_candidate.type == heading.type and other_heading_candidate.numbering and heading.numbering and first_number > heading.numbering[0]:
-                        return stack_outline_node
-        stack.pop()
-        heading = state_candidate
-    return None
-
-
-def is_appendix_nesting_ok(stack: HierarchyStack, other_heading_candidate: HeadingCandidate, candidate_heading_candidate: Optional[HeadingCandidate]) -> bool:
-    """Return whether an appendix candidate may be nested under the current stack state. Non-appendix headings always pass; appendix headings pass when the stack is already in appendix mode, has no numbering context, or starts at appendix depth 1..3."""
-    if other_heading_candidate.type != 4:
-        return True
-    if stack.secondary_slot:
-        return True
-    # Last heading info
-    if not stack.primary_slot:
-        return True
-    entry_item = stack.primary_slot[-1].heading
-    if len(entry_item.numbering) <= 0:
-        return True
-    return entry_item.numbering[0] <= 3
 
 
 # --------------------------------------------------------------------------- #
@@ -304,21 +212,20 @@ def extract_sub_headings(doc, state: OutlineState, parent_node: Optional[Outline
         anchor_heading_candidate = parent_anchor.heading
         if cluster_candidate.page.page_index > anchor_heading_candidate.page.page_index:
             break
-        cmp = compare_heading_depth(anchor_heading_candidate, cluster_candidate)
-        if cmp != 1:
-            if not has_style_neighbor(style_cluster, cluster_candidate, 1.0):
-                break
-            parent_anchor = OutlineNode(cluster_candidate)
-            out.append(parent_anchor)
-            style_cluster.add(cluster_candidate)
+        if not has_style_neighbor(style_cluster, cluster_candidate, 1.0):
+            break
+        parent_anchor = OutlineNode(cluster_candidate)
+        out.append(parent_anchor)
+        style_cluster.add(cluster_candidate)
         index += 1
-    # Remove processed items so the outline loop does not reprocess them.
-    del cluster_candidates[:index]
     if (
         len(out) >= 3
         or (len(out) == 2 and out[0].heading.has_numbering and out[1].heading.has_numbering)
     ) and out[0].heading.type != 5:
         return []
+    # Those emitted are not offered to the outline loop again; the rest are.
+    emitted = {id(node.heading) for node in out}
+    cluster_candidates[:] = [c for c in cluster_candidates if id(c) not in emitted]
     return out
 
 
@@ -338,7 +245,6 @@ def extract_top_level_headings(item_list: list[OutlineNode]) -> list[OutlineNode
             saw_prominent = True
         else:
             saw_prominent = False
-            out.extend(extract_top_level_headings(heading.child_nodes))
     return out
 
 
@@ -365,19 +271,12 @@ def is_outline_valid(doc, item_list: list[OutlineNode]) -> bool:
 
 def is_chapter_outline_valid(doc, item_list: list[OutlineNode]) -> bool:
     """Secondary validity check based on chapter count and inter-chapter span."""
-    chapters = 0
-    span = 0
-    previous = -1
-    for chapter_outline_node in item_list:
-        chapter_page = chapter_outline_node.heading.page.page_index
-        if previous >= 0:
-            span += chapter_page - previous
-            previous = -1
-        if chapter_outline_node.heading.type == 8:
-            chapters += 1
-            previous = chapter_page
-    if previous >= 0:
-        span += len(doc.primary_slot) - previous + 1
+    # Each chapter runs to the next one, or to the document's end.
+    pages = [node.heading.page.page_index for node in item_list if node.heading.type == 8]
+    chapters = len(pages)
+    span = sum(b - a for a, b in zip(pages, pages[1:]))
+    if pages:
+        span += len(doc.primary_slot) - pages[-1] + 1
     return (
         chapters >= 3
         and span >= 0.7 * len(doc.primary_slot)

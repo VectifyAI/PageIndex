@@ -36,6 +36,7 @@ class PageView:
         "bounds", "output_slot", "secondary_slot", "measure_slot", "page_index", "primary_slot", "tertiary_slot", "lines", "blocks",
         "text", "previous_slot", "annotations",
         "auxiliary_slot", "state_slot", "style_slot", "option_slot", "viewport_box", "rot",
+        "neighbor_cache",
     )
 
     def __init__(self, page_num: int, page_bbox: Rect):
@@ -60,6 +61,8 @@ class PageView:
         # None -> fallback to the origin-0 upright shortcut.
         self.viewport_box: Optional[tuple] = None
         self.rot: int = 0
+        # (what the neighbor map read, the map): see heading_detection.candidates
+        self.neighbor_cache: Optional[tuple] = None
 
 
 def assign_reading_order(primary_item: PageView, other_items: list) -> None:

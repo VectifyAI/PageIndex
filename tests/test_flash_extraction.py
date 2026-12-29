@@ -1179,7 +1179,7 @@ def test_title_printed_again_with_its_opening_is_no_running_header(tmp_path):
 
 
 def test_heading_each_section_repeats_is_no_running_header(tmp_path):
-    """The same subheading at the same place under each section's own larger
+    """The same subheading at the same place after each section's own larger
     title, sections of four pages, is a heading, not a running header."""
     from pageindex.flash.main import extract_toc
 
@@ -1191,8 +1191,7 @@ def test_heading_each_section_repeats_is_no_running_header(tmp_path):
     pdf = tmp_path / "report.pdf"
     pdf.write_bytes(_layout_pdf(pages))
     outline = extract_toc(str(pdf))["structure"]
-    assert [(node["title"], [child["title"] for child in node.get("nodes", [])]) for node in outline] == [
-        (title, ["Governance"]) for title in titles]
+    assert [node["title"] for node in outline] == [name for title in titles for name in (title, "Governance")]
 
 
 @pytest.mark.parametrize("cover", [["SKYLARK HOLDINGS INC.", "Fiscal year ended December 31, 2022"],
@@ -1231,8 +1230,8 @@ def test_section_title_under_the_contents_link_still_opens_its_section(tmp_path,
                                  ("Statements of Operations", _body("operations"), link),
                                  *[("", [("bold", note), *_body(note)], link, ("bold", notes_title)) for note in notes],
                                  ("Controls and Procedures", _body("controls"), link)]))
-    section = next(node for node in extract_toc(str(pdf))["structure"] if node["title"] == notes_title)
-    assert [node["title"] for node in section["nodes"]] == notes
+    titles = [node["title"] for node in extract_toc(str(pdf))["structure"]]
+    assert titles == ["Balance Sheets", "Statements of Operations", notes_title, *notes, "Controls and Procedures"]
 
 
 @pytest.mark.parametrize("figure", ["", "20.5% Share of restructured debt"])
@@ -1314,8 +1313,8 @@ def test_lone_19_pulls_in_no_20(tmp_path):
                                  ("Market Overview", _body("market")), ("Search Engines", _body("search engines")),
                                  ("Vector Search", _body("vector search") + timeline), ("Customers", _body("customers")),
                                  ("Appendix", appendix)]))
-    vector_search = next(node for node in extract_toc(str(pdf))["structure"] if node["title"] == "Vector Search")
-    assert [node["title"] for node in vector_search["nodes"]] == ["19 Online GPU search"]
+    titles = [node["title"] for node in extract_toc(str(pdf))["structure"]]
+    assert titles[titles.index("Vector Search") + 1:titles.index("Customers")] == ["19 Online GPU search"]
 
 
 def test_numbering_continues_only_up_to_the_next_section(tmp_path):
@@ -1340,7 +1339,7 @@ def test_numbering_continues_only_up_to_the_next_section(tmp_path):
 
 def test_slide_built_up_step_by_step_is_one_section(tmp_path):
     """A slide built up over pages repeats the page before and adds to it: a
-    heading it repeats continues its section, so each heading is one node, on
+    heading it repeats continues its section, so each heading is one entry, on
     the page it first appears."""
     from pageindex.flash.main import extract_toc
 
@@ -1358,9 +1357,8 @@ def test_slide_built_up_step_by_step_is_one_section(tmp_path):
                                             for n in range(1, 6)]) for title in slides]], landscape=True))
     structure = extract_toc(str(pdf))["structure"]
     assert [(node["title"], node["start_index"]) for node in structure] == [
-        ("How Search Works", 2), *[(title, page) for page, title in enumerate(slides, 5)]]
-    assert [(node["title"], node["start_index"]) for node in structure[0]["nodes"]] == [
-        ("Preprocessing Stage", 2), ("Query Stage", 3)]
+        ("How Search Works", 2), ("Preprocessing Stage", 2), ("Query Stage", 3),
+        *[(title, page) for page, title in enumerate(slides, 5)]]
 
 
 def test_body_paragraph_repeated_on_a_built_up_page_is_no_new_body_text(tmp_path, monkeypatch):
