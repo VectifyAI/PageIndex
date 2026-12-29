@@ -1684,3 +1684,66 @@ def test_tounicode_parser_gets_past_a_stray_delimiter(stray):
     res = subprocess.run([sys.executable, "-c", code], capture_output=True,
                          cwd=Path(__file__).parent.parent, timeout=15)
     assert res.stdout.strip() == b"{1: 'A', 2: 'B'}", res.stderr.decode()
+
+
+@pytest.fixture
+def coarse(monkeypatch):
+    from pageindex.flash import coarse_read, parser_pdfium_parallel as mod
+
+    if not coarse_read.SUPPORTED:
+        pytest.skip("pypdfium2 4 cannot tell a char's text object")
+    monkeypatch.setenv("PAGEINDEX_FLASH_COARSE", "1")
+    monkeypatch.setattr(mod, "_COARSE", True)
+
+
+@pytest.mark.parametrize("path", [PDF, FLASH_DATA / "ja_report.pdf", FLASH_DATA / "zh_body_en_headings.pdf"],
+                         ids=lambda path: path.stem)
+def test_coarse_read_gives_the_char_read_outline(path, coarse, monkeypatch):
+    from pageindex.flash import parser_pdfium_parallel as mod
+    from pageindex.flash.main import extract_toc
+
+    read = extract_toc(str(path), workers=1)["structure"]
+    monkeypatch.setattr(mod, "read_page", lambda page: pytest.fail("read coarsely"))
+    monkeypatch.setattr(mod, "_COARSE", False)
+    assert read == extract_toc(str(path), workers=1)["structure"]
+
+
+def test_coarse_read_is_the_same_with_workers(coarse, monkeypatch):
+    from pageindex.flash import parser_pdfium_parallel as mod
+    from pageindex.flash.main import extract_toc
+
+    sequential = extract_toc(str(PDF), workers=1)
+    monkeypatch.setattr(mod, "_start_methods", lambda: [("spawn", 1)])
+    monkeypatch.setattr(mod, "_sequential", lambda doc_handle: pytest.fail("ran in one process"))
+    assert extract_toc(str(PDF), workers=2) == sequential
+
+
+def test_coarse_read_leaves_type3_sized_text_to_the_char_read(coarse, monkeypatch):
+    from pageindex.flash import parser_pdfium_parallel as mod
+
+    calls = []
+    by_char = mod.parse_charlevel_meta
+    monkeypatch.setattr(mod, "parse_charlevel_meta", lambda handle: calls.append(handle) or by_char(handle))
+    pages, _ = mod.build_pages(str(PDF.parent / "four-lectures.pdf"), workers=1)
+    assert len(pages) > 0 and len(calls) == 1
+
+
+def _spans(content):
+    import pypdfium2 as pdfium
+    from conftest import build_pdf
+    from pageindex.flash.coarse_read import read_page
+
+    return read_page(pdfium.PdfDocument(build_pdf([content]))[0])[0]
+
+
+def test_coarse_read_joins_words_drawn_one_by_one(coarse):
+    """Each word an object of its own, the gap between them a space PDFium makes."""
+    spans = _spans([(72, 720, 12, "EXHIBIT"), (125.5, 720, 12, "21")])
+    assert [span.text for span in spans] == ["EXHIBIT 21"]
+
+
+def test_coarse_read_starts_a_span_at_its_first_visible_char(coarse):
+    """Not at the spaces its text object starts with."""
+    spans = [span for span in _spans([(72, 720, 12, " " * 40 + "Outlook")]) if span.text.strip()]
+    assert [span.text.strip() for span in spans] == ["Outlook"]
+    assert spans[0].left_edge() > 190
