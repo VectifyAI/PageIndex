@@ -526,7 +526,18 @@ def test_forked_workers_leave_the_shared_memory_unwritten(collecting, tmp_path, 
         gc.enable()
     assert len(pages) == 12 and at_start == [False, False]
     workers = [p.read_text().split() for p in tmp_path.iterdir()]
-    assert len(workers) == 2 and all(int(n) > frozen and on == "True" for n, on in workers)
+    assert len(workers) == 2 and all(int(n) == frozen and on == "False" for n, on in workers)
+
+
+def test_no_garbage_collection_while_a_document_is_outlined(monkeypatch):
+    import gc
+
+    from pageindex.flash import main as mod
+
+    build, during = mod.build_pages, []
+    monkeypatch.setattr(mod, "build_pages", lambda *a, **k: during.append(gc.isenabled()) or build(*a, **k))
+    mod.extract_toc(str(PDF))
+    assert during == [False] and gc.isenabled()
 
 
 @pytest.mark.parametrize("method", _worker_methods())
