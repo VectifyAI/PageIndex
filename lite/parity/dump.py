@@ -87,7 +87,7 @@ def dump(pdf: str, out: Path, light: bool = False) -> None:
 
     m.detect_title, m.assemble_outline = detect_title, assemble_outline
     try:
-        result = m.extract_toc(pdf)
+        result = m.extract_toc(pdf, use_embedded_toc=False)  # the port detects; bookmarks come after
     finally:
         m.build_pages, m.detect_title, m.assemble_outline = saved
     if not light:
