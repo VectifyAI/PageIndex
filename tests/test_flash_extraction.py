@@ -1126,6 +1126,23 @@ def test_title_printed_again_with_its_opening_is_no_running_header(tmp_path):
     assert report in [node["title"] for node in result["structure"]]
 
 
+def test_heading_each_section_repeats_is_no_running_header(tmp_path):
+    """The same subheading at the same place under each section's own larger
+    title, sections of four pages, is a heading, not a running header."""
+    from pageindex.flash.main import extract_toc
+
+    titles = ["Climate", "Water", "Waste", "Energy", "Safety"]
+    pages = [("Sustainability Report", ["For the year ended December 31, 2022"])]
+    for title in titles:
+        pages += [(title, [("bold", "Governance"), *_body(title)]),
+                  *[("", _body(f"{title} part {part}")) for part in (2, 3, 4)]]
+    pdf = tmp_path / "report.pdf"
+    pdf.write_bytes(_layout_pdf(pages))
+    outline = extract_toc(str(pdf))["structure"]
+    assert [(node["title"], [child["title"] for child in node.get("nodes", [])]) for node in outline] == [
+        (title, ["Governance"]) for title in titles]
+
+
 @pytest.mark.parametrize("cover", [["SKYLARK HOLDINGS INC.", "Fiscal year ended December 31, 2022"],
                                    ["Fiscal year ended December 31, 2022",
                                     "SKYLARK HOLDINGS INC. (Exact name of registrant as specified in its charter)"]])
