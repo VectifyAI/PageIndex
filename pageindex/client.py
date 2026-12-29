@@ -6,6 +6,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 import warnings
 from collections import Counter
 from contextlib import contextmanager, suppress
@@ -1452,7 +1453,7 @@ class PageIndexClient:
             box (sequence of 4 floats, optional): (x0, y0, x1, y1) as
                 fractions of the page's width and height from its top left,
                 each from 0 to 1, with x0 < x1 and y0 < y1. Any other box
-                raises PageIndexAPIError (HTTP 422 on the cloud).
+                raises PageIndexAPIError (HTTP 422).
 
         Returns:
             bytes: The JPEG.
@@ -2894,11 +2895,11 @@ class PageIndexClient:
     def get_document(self, doc_id: str) -> dict[str, Any]:
         """
         Get document metadata: {'id', 'name', 'description', 'status',
-        'createdAt', 'pageNum', 'folderId', 'collectionId', 'metadata'}. Status
-        is one of "queued", "processing", "completed", "failed" (local
-        documents are always "completed"). 'metadata' is your own tags from
-        ``submit_document``, or None. Local also gives 'path', as
-        ``list_documents`` does.
+        'createdAt', 'pageNum', 'folderId', 'collectionId', 'path',
+        'metadata'}. Status is one of "queued", "processing", "completed",
+        "failed" (local documents are always "completed"). 'path' is as in
+        ``list_documents``, but None for a cloud document that has none.
+        'metadata' is your own tags from ``submit_document``, {} without any.
 
         'createdAt' is UTC with no timezone marker, in both modes. To show
         it in the user's timezone::
@@ -3117,7 +3118,7 @@ class PageIndexClient:
                 library. Local: adds ``remove_document``. Cloud: the URL
                 is the gate — the default serves what the read-only
                 endpoint (``?tools=read``) registers; True connects to
-                the full ``/mcp`` list (upload, delete, ...).
+                the full ``/mcp`` list, with ``remove_document``.
             collection_id (str, optional): Local: the collection the tools
                 read, as in ``chat(collection_id=...)``; without it the
                 default one, of the documents submitted without a
@@ -3164,7 +3165,7 @@ class PageIndexClient:
 
         Args:
             include_management (bool): Also expose tools that modify the
-                library (delete, upload). Default off: on cloud the URL
+                library: ``remove_document``. Default off: on cloud the URL
                 is the gate — in-process and ``hosted=True`` alike
                 connect to the read-only endpoint (``/mcp?tools=read``);
                 True switches to the full ``/mcp`` list.
@@ -3318,7 +3319,7 @@ class PageIndexClient:
                 library. Local: adds ``remove_document``. Cloud: the URL
                 is the gate — the default serves what the read-only
                 endpoint (``?tools=read``) registers; True connects to
-                the full ``/mcp`` list (upload, delete, ...).
+                the full ``/mcp`` list, with ``remove_document``.
             asynchronous (bool): Build ``beta_async_tool`` runnables for
                 ``AsyncAnthropic`` (each tool call runs in a worker
                 thread, keeping blocking I/O off your event loop). The
@@ -3727,7 +3728,7 @@ class PageIndexClient:
             if cloud or not ids:
                 ids = ids + names.get(cited, [])
             if not ids and doc_id is not None:
-                # Cloud document metadata carries no path: a cited path matches
+                # A path none of them has, as when it was moved since, matches
                 # by its file name within the scoped documents.
                 ids = names.get(cited.rsplit("/", 1)[-1], [])
             ids = list(dict.fromkeys(ids))
@@ -4124,9 +4125,9 @@ class PageIndexClient:
         Look up a collection's ID by its name, in any case. Raises
         PageIndexAPIError if no collection has that name.
         """
-        wanted = name.strip().casefold()
+        wanted = unicodedata.normalize("NFC", name.strip()).casefold()
         for collection in self._api.list_collections()["collections"]:
-            if collection["name"].casefold() == wanted:
+            if unicodedata.normalize("NFC", collection["name"]).casefold() == wanted:
                 return collection["id"]
         raise PageIndexAPIError(
             f"No collection named {name!r} found.", status_code=404)

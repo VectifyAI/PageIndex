@@ -13,14 +13,29 @@ def _add(arguments) -> int:
     client = PageIndexLocalClient(storage_path=arguments.storage_path,
                                   index_model=arguments.index_model,
                                   outline=arguments.outline)
+    collection_id = (None if arguments.collection is None
+                     else _collection(client, arguments.collection))
     failed = 0
     for path in arguments.files:
         try:
-            print(client.submit_document(path)["name"], flush=True)
+            print(client.submit_document(path, collection_id=collection_id)["name"],
+                  flush=True)
         except (PageIndexAPIError, FileNotFoundError) as e:
             failed = 1
             print(f"pageindex add: {path}: {e}", file=sys.stderr)
     return failed
+
+
+def _collection(client, name: str) -> str:
+    """The ID of the collection of this name, made if need be."""
+    try:
+        made = client.create_collection(name)["collection"]
+    except PageIndexAPIError as e:
+        if e.status_code != 409:
+            raise
+        return client.get_collection_id(name)
+    print(f"pageindex add: made the collection {made['name']!r}", file=sys.stderr)
+    return made["id"]
 
 
 def _mcp(arguments) -> int:
@@ -60,6 +75,9 @@ def main(argv: "list[str] | None" = None) -> int:
     add.add_argument("files", nargs="+", metavar="FILE")
     add.add_argument("--storage-path", default=".pageindex", metavar="DIR",
                      help="where to keep the documents (default: %(default)s)")
+    add.add_argument("--collection", metavar="NAME",
+                     help="the collection to add them to, made if there is none of that "
+                          "name (default: none)")
     add.add_argument("--index-model", metavar="MODEL",
                      help="only if you want summaries: write them, and refine each "
                           "outline, with this model, by its LiteLLM name")
@@ -97,7 +115,7 @@ def main(argv: "list[str] | None" = None) -> int:
     arguments = parser.parse_args(argv)
     try:
         return arguments.run(arguments)
-    except PageIndexAPIError as e:
+    except (PageIndexAPIError, OSError) as e:
         print(f"pageindex {arguments.command}: {e}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

@@ -1113,8 +1113,9 @@ def test_submit_rejections(local_client, sample_pdf, tmp_path):
     with pytest.raises(FileNotFoundError):
         local_client.submit_document(str(tmp_path / "missing.pdf"))
     (tmp_path / "notes.txt").write_text("hi")
-    with pytest.raises(PageIndexAPIError, match="only PDF"):
+    with pytest.raises(PageIndexAPIError, match="only PDF") as raised:
         local_client.submit_document(str(tmp_path / "notes.txt"))
+    assert raised.value.status_code == 400
     with pytest.raises(PageIndexAPIError, match="has no mode"):
         local_client.submit_document(sample_pdf, mode="mcp")
     with pytest.raises(PageIndexAPIError, match="Folder not found"):
@@ -1126,8 +1127,9 @@ def test_submit_rejections(local_client, sample_pdf, tmp_path):
 def test_corrupt_pdf_raises_api_error(local_client, tmp_path):
     bad = tmp_path / "bad.pdf"
     bad.write_bytes(b"%PDF-1.4 garbage with no xref or trailer")
-    with pytest.raises(PageIndexAPIError, match="cannot open PDF"):
+    with pytest.raises(PageIndexAPIError, match="cannot open PDF") as raised:
         local_client.submit_document(str(bad))
+    assert raised.value.status_code == 400
 
 
 def test_encrypted_pdf_raises_api_error(local_client, sample_pdf, tmp_path):
@@ -1168,19 +1170,30 @@ def test_submit_with_metadata(local_client, sample_pdf, stub_index):
 def test_submit_metadata_validation(local_client, sample_pdf, monkeypatch):
     indexed = []
     monkeypatch.setattr(local_client._api, "_index_flash", indexed.append)
-    with pytest.raises(PageIndexAPIError, match="metadata must be a dict"):
-        local_client.submit_document(sample_pdf, metadata=["not", "a", "dict"])
-    with pytest.raises(PageIndexAPIError, match="valid JSON"):
-        local_client.submit_document(sample_pdf, metadata={"x": object()})
+    for metadata, said in ((["not", "a", "dict"], "metadata must be a dict"),
+                           ({"x": object()}, "valid JSON")):
+        with pytest.raises(PageIndexAPIError, match=said) as raised:
+            local_client.submit_document(sample_pdf, metadata=metadata)
+        assert raised.value.status_code == 400
     assert indexed == []
+
+
+def test_a_document_without_metadata_has_an_empty_dict(local_client, sample_pdf, stub_index):
+    doc_id = local_client.submit_document(sample_pdf)["doc_id"]
+    listed, = local_client.list_documents()["documents"]
+    for shown in (listed, local_client.get_document(doc_id),
+                  local_client.update_document(doc_id, path="/"),
+                  local_client._api.get_ocr(doc_id)):
+        assert shown["metadata"] == {}
 
 
 def test_blank_pdf_rejected(local_client, tmp_path):
     from conftest import build_pdf
     blank = tmp_path / "blank.pdf"
     blank.write_bytes(build_pdf(["", ""]))
-    with pytest.raises(PageIndexAPIError, match="blank or scans"):
+    with pytest.raises(PageIndexAPIError, match="blank or scans") as raised:
         local_client.submit_document(str(blank))
+    assert raised.value.status_code == 400
 
 
 def test_document_management(local_client, indexed_doc):
@@ -3650,6 +3663,11 @@ def test_get_collection(served):
     with pytest.raises(PageIndexAPIError, match="No collection named 'c' found") as raised:
         client.get_collection_id("c")
     assert raised.value.status_code == 404
+    accent, letters = "Caf\u00e9", "Cafe\u0301"
+    for kept, asked in ((accent, letters), (letters, accent), (letters, letters)):
+        answers.to = lambda method, path, kw: {
+            "collections": [{"id": "c-1", "name": kept}], "total": 1}
+        assert client.get_collection_id(asked) == "c-1"
 
 
 def test_page_image_url_is_cloud_only(local_client):

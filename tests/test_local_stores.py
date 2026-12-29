@@ -305,6 +305,11 @@ def test_a_folder_is_renamed_and_moved_with_what_is_in_it(client, submit, tmp_pa
         with pytest.raises(PageIndexAPIError, match=said) as raised:
             client.update_folder(**place)
         assert raised.value.status_code == status
+    for call in (lambda: client.update_folder("root", description="x"),
+                 lambda: client.delete_folder("root")):
+        with pytest.raises(PageIndexAPIError, match="root is not a folder") as raised:
+            call()
+        assert raised.value.status_code == 404
     assert client.list_folders() == before
 
     # What is made where it was is another folder.
@@ -1474,13 +1479,16 @@ def test_update_document(client, submit):
 # ── the tools ──
 
 def test_list_documents(client, submit):
-    client.create_folder("Research")
+    client.create_folder("Research", description="What we read")
     client.create_folder("Research/2024")
     submit("top.pdf")
     submit("deep.pdf", path="Research/2024/")
     top = _run(client, "list_documents")
     assert _paths(top) == ["top.pdf"]
-    assert top["folders"] == [{"path": "Research", "document_count": 1}]
+    assert top["folders"] == [
+        {"path": "Research", "description": "What we read", "document_count": 1}]
+    assert _run(client, "list_documents", path="Research")["folders"] == [
+        {"path": "Research/2024", "document_count": 1}]
     inner = _run(client, "list_documents", path="/Research/2024/")
     assert _paths(inner) == ["Research/2024/deep.pdf"] and inner["folders"] == []
     everything = _run(client, "list_documents", recursive=True)
@@ -1607,12 +1615,31 @@ def test_search_pages(client, submit):
     found = _run(client, "search_pages", path="report.pdf", questions=["pear", "zebra"])
     pears, zebra = found["results"]
     page, = pears["pages"]
+    assert 'read_pages(mode="image")' in page.pop("note")
     assert CHART in page.pop("passage") and page == {"page": 2, "read": "image"}
     assert zebra == {"question": "zebra", "pages": []}
     ranged = _run(client, "search_pages", path="report.pdf", questions=["cost"], start_page=2)
     assert [page["page"] for page in ranged["results"][0]["pages"]] == [3]
     assert _run(client, "search_pages", path="report.pdf", questions=["cost"],
                 start_page=3, end_page=2)["errorCode"] == "INVALID_INPUT"
+
+
+def test_an_argument_of_the_wrong_type_is_named_and_not_called_temporary(client, submit):
+    submit(pages=[TEXT, CHART, TEXT])
+    asked = {"path": "report.pdf", "questions": ["cost"]}
+    for tool, wrong, more in (
+            ("list_documents", {"recursive": 3}, {}), ("list_documents", {"order_by": ["name"]}, {}),
+            ("search_documents", {"recursive": [True]}, {"questions": ["cost"]}),
+            ("get_document", {"wait_for_completion": 1}, {"path": "report.pdf"}),
+            ("search_pages", {"start_page": "abc"}, asked), ("search_pages", {"end_page": [3]}, asked)):
+        refused = _run(client, tool, **wrong, **more)
+        assert refused.get("errorCode") == "INVALID_INPUT", (tool, wrong)
+        assert next(iter(wrong)) in refused["error"], (tool, wrong)
+        assert "auto_retry" not in refused["next_steps"], (tool, wrong)
+    # What can be read as the right type is.
+    assert _paths(_run(client, "list_documents", recursive="true")) == ["report.pdf"]
+    found = _run(client, "search_pages", start_page="2", end_page="", **asked)
+    assert [page["page"] for page in found["results"][0]["pages"]] == [3]
 
 
 def test_a_name_in_capitals_is_no_common_word(client, submit):
@@ -1758,8 +1785,9 @@ def test_page_image(client, submit):
     assert whole[:2] == part[:2] == b"\xff\xd8" and whole != part
     for page, box in ((0, None), (3, None), ("1", None), (1, (0.5, 0, 0.1, 1)),
                       (1, (0, 0, 1))):
-        with pytest.raises(PageIndexAPIError, match="Failed to get page image"):
+        with pytest.raises(PageIndexAPIError, match="Failed to get page image") as raised:
             client.get_page_image(doc_id, page, box=box)
+        assert raised.value.status_code == 422
     with pytest.raises(PageIndexAPIError, match="not found"):
         client.get_page_image("pi-none", 1)
 
@@ -1960,9 +1988,12 @@ def test_relevance_search_in_a_document(client, submit, judge):
     here = {"path": "report.pdf"}
     found = _run(client, "search_pages", questions=["pears", "zebra"], **here)
     pears, zebra = found["results"]
-    assert pears["pages"] == [{"page": 2, "relevance": 0.9, "read": "image"}]
+    note = pears["pages"][0]["note"]
+    assert 'read_pages(mode="image")' in note
+    assert pears["pages"] == [{"page": 2, "relevance": 0.9, "read": "image", "note": note}]
     assert [page["page"] for page in pears["more_pages"]] == [1, 3]
     assert zebra["pages"] == [] and len(zebra["more_pages"]) == 3
+    assert not any("note" in page for page in zebra["more_pages"])
     texts, chart = judge.sent[0]["pages"][::2], judge.sent[0]["pages"][1]
     assert all("harvest costs" in page["text"] and "image" not in page for page in texts)
     assert base64.b64decode(chart["image"]).startswith(b"\xff\xd8")  # a JPEG

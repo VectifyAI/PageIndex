@@ -774,6 +774,11 @@ def _list_documents(client, collection_id: Optional[str], path: str = "",
                         {"summary": "Invalid pagination parameters",
                          "options": ["Pass integer offset and limit values"]},
                         "INVALID_INPUT")
+    if not isinstance(order_by, str):
+        return _failure("order_by must be the name of one field", None,
+                        {"summary": "Invalid order_by",
+                         "options": ['Pass one field, e.g. order_by: "-created_at"']},
+                        "INVALID_INPUT")
 
     folders = []
     if filter not in (None, ""):
@@ -789,7 +794,9 @@ def _list_documents(client, collection_id: Optional[str], path: str = "",
             documents = _ordered(client, collection_id, documents, order_by, _allowed_ids)
         window, total = documents[offset:offset + limit], len(documents)
     if not recursive and not offset:  # the cloud gives them with every page
-        folders = [{"path": row["path"], "document_count": row["document_count"]}
+        folders = [{"path": row["path"],
+                    **({"description": row["description"]} if row.get("description") else {}),
+                    "document_count": row["document_count"]}
                    for row in client.list_folders(collection_id=collection_id)["folders"]
                    if row["path"].rpartition("/")[0] == here]
     window_end = offset + len(window)
@@ -1145,8 +1152,14 @@ def _search_pages(client, collection_id: Optional[str], path: str,
     path = entry["path"] or path
     if entry.get("status") != "completed":
         return _not_ready_error(path, entry.get("status"), "search", False)
-    first = max(int(start_page or 1), 1)
-    last = min(int(end_page or entry["pageNum"]), entry["pageNum"])
+    try:
+        first = max(int(start_page or 1), 1)
+        last = min(int(end_page or entry["pageNum"]), entry["pageNum"])
+    except (TypeError, ValueError):
+        return _failure("start_page and end_page must be numbers", {"doc_name": path},
+                        {"summary": "Invalid page range",
+                         "options": ["Pass each as one page number, or leave both out"]},
+                        "INVALID_INPUT")
     if first > last:
         return _failure(
             "start_page comes after end_page, or after the last page",
@@ -1169,7 +1182,8 @@ def _search_pages(client, collection_id: Optional[str], path: str,
         results.append({
             "question": question,
             "pages": [{"page": page, "passage": passages[page],
-                       **({"read": "image"} if page in pictured else {})}
+                       **({"read": "image", "note": _PICTURE_NOT_SEEN_NOTE}
+                          if page in pictured else {})}
                       for page in found[:wanted]],
             **({"more_pages": more} if more else {}),
             **({"not_listed_count": len(found) - listing} if len(found) > listing else {})})
@@ -1216,6 +1230,9 @@ def _judged_pages(client, entry: dict[str, Any], asked: list[str],
             return [{"page": page, "relevance": round(relevance[page], 1),
                      **({"read": "image"} if page in pictured else {})} for page in pages]
         likely, more = map(rows, listed(relevance, top_k))
+        for page in likely:
+            if "read" in page:
+                page["note"] = _PICTURE_NOT_SEEN_NOTE
         results.append({"question": question, "pages": likely,
                         **({"more_pages": more} if more else {})})
     found = any(result["pages"] for result in results)
@@ -1272,6 +1289,11 @@ def _get_document(client, collection_id: Optional[str], path: str,
                                f"search_pages({address}, questions: […])")
             suggestions.append(
                 f'Read pages in order: read_pages({address}, pages: "1-3")')
+            if outline == "building":
+                suggestions.append(
+                    "Its outline is still being built, so read or search its pages now. "
+                    "If you need the outline, wait for it with "
+                    f"get_outline({address}, wait_for_completion: true)")
     elif not is_ready:
         suggestions.append("Document processing failed. To be read, the document has "
                            "to be processed again, in the program that added it.")
@@ -1781,7 +1803,19 @@ def call_tool(client, collection_id: Optional[str], name: str,
             "INVALID_INPUT",
         )
         return _dumps(payload), is_error
-    _coerce_bool_args(_contract(name)["schema"], kwargs)
+    schema = _contract(name)["schema"]
+    _coerce_bool_args(schema, kwargs)
+    unclear = [key for key, spec in schema["properties"].items()
+               if spec.get("type") == "boolean" and key in kwargs
+               and not isinstance(kwargs[key], bool)]
+    if unclear:
+        payload, is_error = _failure(
+            f"{', '.join(unclear)} must be true or false", None,
+            {"summary": "Invalid tool arguments",
+             "options": [f"Pass true or false, or leave {', '.join(unclear)} out"]},
+            "INVALID_INPUT",
+        )
+        return _dumps(payload), is_error
     try:
         if doc_ids is not None:
             ids = [doc_ids] if isinstance(doc_ids, str) else doc_ids

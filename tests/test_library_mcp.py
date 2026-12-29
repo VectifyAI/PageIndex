@@ -136,6 +136,16 @@ def test_a_document_and_its_outline_are_waited_for_3_minutes_in_all(collection, 
     assert waited[0] == 180
 
 
+def test_a_document_whose_outline_is_being_built_says_what_to_do_meanwhile(collection, call):
+    for path, stage in (("long.pdf", "pending"), ("without.pdf", "skipped")):
+        collection.add_document(build_pdf([LINES] * 6) + b"\n% " + path.encode(),
+                                path=path).set_stage("outline", stage)
+    said = call("get_document", path="long.pdf")["next_steps"]["options"][-1]
+    assert "read or search its pages now" in said
+    assert 'get_outline(path: "long.pdf", wait_for_completion: true)' in said
+    assert "get_outline" not in str(call("get_document", path="without.pdf")["next_steps"])
+
+
 def test_a_library_without_a_default_collection(tmp_path):
     """Another program's: none is taken for it, not even one of the folder's name."""
     import pagedb
@@ -329,6 +339,60 @@ def test_pageindex_add(tmp_path, monkeypatch, capsys):
     assert "gone.pdf" in err and "only PDF files" in err
     names = [d["name"] for d in PageIndexClient(storage_path=store).list_documents()["documents"]]
     assert names == ["report.pdf"]
+
+
+def test_pageindex_add_to_a_collection(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (TREE, None))
+    path, store = tmp_path / "report.pdf", str(tmp_path / "store")
+    path.write_bytes(build_pdf([LINES, "A chart of pears"]))
+    add = ["add", str(path), "--storage-path", store, "--collection"]
+    # Made the first time, and said so: the name may be mistyped.
+    assert cli.main([*add, "Papers"]) == 0
+    assert capsys.readouterr() == (
+        "report.pdf\n", "pageindex add: made the collection 'Papers'\n")
+    assert cli.main([*add, "papers"]) == 0
+    assert capsys.readouterr() == ("report.pdf\n", "")
+    client = PageIndexClient(storage_path=store)
+    papers, = client.list_collections()["collections"]
+    assert (papers["name"], papers["document_count"]) == ("Papers", 1)
+    assert client.list_documents()["total"] == 0
+    assert cli.main([*add, ""]) == 1
+    assert "name must be 1-255 characters" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("first, then", [("Caf\u00e9", "Cafe\u0301"), ("Cafe\u0301", "Caf\u00e9")])
+def test_pageindex_add_to_a_collection_in_either_unicode_form(
+        first, then, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (TREE, None))
+    path, store = tmp_path / "report.pdf", str(tmp_path / "store")
+    path.write_bytes(build_pdf([LINES, "A chart of pears"]))
+    add = ["add", str(path), "--storage-path", store, "--collection"]
+    assert cli.main([*add, first]) == 0
+    capsys.readouterr()
+    assert cli.main([*add, then]) == 0
+    assert capsys.readouterr() == ("report.pdf\n", "")
+    assert len(PageIndexClient(storage_path=store).list_collections()["collections"]) == 1
+
+
+@pytest.mark.parametrize("command", [["add", "report.pdf"], ["mcp"]])
+def test_a_library_that_does_not_open_is_one_line(command, tmp_path, capsys):
+    library = tmp_path / "pagedb" / "documents"
+    library.mkdir(parents=True)
+    (library / "collection.db").write_text("notes")
+    assert cli.main([*command, "--storage-path", str(tmp_path), "--collection", "Papers"]) == 1
+    out, err = capsys.readouterr()
+    assert (out, err.count("\n")) == ("", 1)
+    assert err.startswith(f"pageindex {command[0]}: Cannot open the library at {library}: ")
+
+
+def test_pageindex_add_where_no_folder_can_be_made_is_one_line(tmp_path, capsys):
+    taken = tmp_path / "notes.txt"
+    taken.write_text("notes")
+    assert cli.main(["add", "report.pdf", "--storage-path", str(taken),
+                     "--collection", "Papers"]) == 1
+    out, err = capsys.readouterr()
+    assert (out, err.count("\n")) == ("", 1)
+    assert err.startswith("pageindex add: ") and "notes.txt" in err
 
 
 def test_pageindex_mcp_of_another_programs_library(collection, tmp_path):
