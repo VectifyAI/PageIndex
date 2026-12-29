@@ -22,7 +22,7 @@ from .model import numbering_kind, block_text, deaccented_text, Block
 from .outline_assembly import (
     build_heading_from_block, is_outline_valid, is_chapter_outline_valid, mark_outline_block_types, assemble_outline, compute_max_heading_gap, has_table_or_prominent, OutlineNode, outline_to_dict_tree,
 )
-from .parser_pdfium_parallel import build_pages
+from .parser_pdfium_parallel import _collection_paused, build_pages
 from .phases import PageView
 PageView = PageView  # re-export for type hints
 from .title import detect_title
@@ -119,6 +119,7 @@ def page_by_block_lookup(pages, block) -> Optional[PageView]:
 # --------------------------------------------------------------------------- #
 
 
+@_collection_paused()
 def extract_toc(
     doc_handle: Union[str, Path, BytesIO],
     workers: Optional[int] = None,

@@ -57,11 +57,10 @@ def nearest_cluster(line: LineNumberCluster, other_line: Optional[LineNumberClus
 
 
 def validate_line_number_cluster(rect: Rect, other_lines: list[Line], candidate_line: LineNumberCluster) -> bool:
-    """validate a candidate cluster (>= 5 lines, near left edge, bulk of body weight overlapping the cluster's vertical span)."""
+    """validate a candidate cluster (>= 5 lines, near left edge or set apart, bulk of body weight overlapping the cluster's vertical span)."""
     if len(candidate_line.lines) < 5:
         return False
-    if candidate_line.left < 0.05 * rect.bbox_width():
-        return True
+    near_edge = candidate_line.left < 0.05 * rect.bbox_width()
     empty_line_count = 0
     flag = False
     top = -math.inf
@@ -90,7 +89,7 @@ def validate_line_number_cluster(rect: Rect, other_lines: list[Line], candidate_
         gap_ratio = math.copysign(math.inf, max_gap)
     else:
         gap_ratio = math.nan
-    if empty_line_count < len(candidate_line.lines) / 2 and (not flag or gap_ratio > 1.3):
+    if not near_edge and empty_line_count < len(candidate_line.lines) / 2 and (not flag or gap_ratio > 1.3):
         return False
     total = 0.0
     covered = 0.0

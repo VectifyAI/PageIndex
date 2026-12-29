@@ -76,7 +76,7 @@ def _helvetica(widths, encoding="/WinAnsiEncoding"):
             f"/Encoding {encoding} /FirstChar 32 /LastChar 126 /Widths [{' '.join(map(str, widths))}] >>")
 
 
-def test_ink_past_the_advance_does_not_split_the_word(tmp_path):
+def test_ink_past_the_advance_does_not_split_the_word(tmp_path, either_read):
     """A glyph whose ink reaches past its advance (a bold-italic 'f') must not
     open a space before the next letters: the gap is measured from the pen
     end the font's width for the char's code gives, not from the ink."""
@@ -90,7 +90,7 @@ def test_ink_past_the_advance_does_not_split_the_word(tmp_path):
     assert extract_toc(str(pdf))["page_texts"] == ["inference"]
 
 
-def test_dropped_glyph_after_ink_past_the_advance_does_not_split_the_word(tmp_path):
+def test_dropped_glyph_after_ink_past_the_advance_does_not_split_the_word(tmp_path, either_read):
     """An 'f' painted first where the word's second 'f' lands makes PDFium drop
     that glyph; the re-emitted 'f' starts at the first one's pen end, not at
     its ink edge. The 'f' PDFium keeps reads last."""
@@ -121,7 +121,7 @@ def test_dropped_glyph_with_no_next_survivor_advances_by_its_code_width():
     assert (raw_chars[-1]["ox"], raw_chars[-1]["w_synth"]) == (102.5, 2.5)
 
 
-def test_rotated_text_ignores_code_widths(tmp_path):
+def test_rotated_text_ignores_code_widths(tmp_path, either_read):
     """A rotated pen moves along y, so a narrow glyph's code width must not
     open gaps in rotated words."""
     from conftest import build_pdf
@@ -135,7 +135,7 @@ def test_rotated_text_ignores_code_widths(tmp_path):
     assert extract_toc(str(pdf))["page_texts"] == ["O'Brien rock'n'roll"]
 
 
-def test_rtl_chars_ignore_code_widths(tmp_path):
+def test_rtl_chars_ignore_code_widths(tmp_path, either_read):
     """PDFium returns Hebrew in logical order, so the code walk pairs each
     char with its mirror's code; that width must not move the line's gaps."""
     from conftest import build_pdf
@@ -261,6 +261,28 @@ def test_propose_children_keeps_non_latin_headings(monkeypatch):
     assert tree_optimize.same_heading("⑥药物工艺", "⑥ 药物工艺")
     assert not tree_optimize.same_heading("第一章 总则", "第二章 总则")
     assert not tree_optimize.same_heading("1", "2")
+
+
+def _page_text(tmp_path, lines):
+    from conftest import build_pdf
+    from pageindex.flash.main import extract_toc
+
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(build_pdf([lines]))
+    return extract_toc(str(pdf))["page_texts"][0]
+
+
+def test_years_down_the_side_of_a_table_are_no_line_numbers(tmp_path, either_read):
+    prose = [(20, 740 - 14 * n, 10, f"Sentence {n} of the note on the leases of the company and its terms.") for n in range(20)]
+    table = [line for n in range(5) for line in ((20, 440 - 14 * n, 10, str(2024 + n)), (400, 440 - 14 * n, 10, f"{9 - n},943"))]
+    text = _page_text(tmp_path, prose + table)
+    assert all(str(year) in text for year in range(2024, 2029))
+
+
+def test_line_numbers_are_left_out(tmp_path, either_read):
+    text = _page_text(tmp_path, [line for n in range(25) for line in (
+        (20, 740 - 24 * n, 10, str(n + 1)), (72, 740 - 24 * n, 10, "The witness was sworn and then testified as follows."))])
+    assert "witness" in text and not any(char.isdigit() for char in text)
 
 
 def _worker_methods():
@@ -458,7 +480,7 @@ def test_windows_starts_no_more_workers_than_it_can_wait_on(monkeypatch):
 
     started = []
 
-    def pooled(method, src, n_pages, w):
+    def pooled(method, src, n_pages, w, coarse):
         started.append(w)
         raise mod._NoWorkers
 
@@ -504,11 +526,41 @@ def test_forked_workers_leave_the_shared_memory_unwritten(collecting, tmp_path, 
         gc.enable()
     assert len(pages) == 12 and at_start == [False, False]
     workers = [p.read_text().split() for p in tmp_path.iterdir()]
-    assert len(workers) == 2 and all(int(n) > frozen and on == "True" for n, on in workers)
+    assert len(workers) == 2 and all(int(n) == frozen and on == "False" for n, on in workers)
+
+
+def test_no_garbage_collection_while_a_document_is_outlined(monkeypatch):
+    import gc
+
+    from pageindex.flash import main as mod
+
+    build, during = mod.build_pages, []
+    monkeypatch.setattr(mod, "build_pages", lambda *a, **k: during.append(gc.isenabled()) or build(*a, **k))
+    mod.extract_toc(str(PDF))
+    assert during == [False] and gc.isenabled()
+
+
+def test_tokens_a_worker_packs_are_built_back_the_same():
+    from pageindex.flash.parser_pdfium_parallel import build_pages
+    from pageindex.flash.tokens.tokenizer import pack_tokens, tokenize_block
+
+    def told(block):
+        return [(token.type, token.str, token.boundary_slot, token.primary_slot, token.secondary_slot,
+                 [(id(anchor.line), id(anchor.anchor_span), anchor.start_offset, anchor.primary_slot)
+                  for anchor in token.anchor_ranges])
+                for token in tokenize_block(block).primary_slot]
+
+    pages, _ = build_pages(str(PDF), workers=1)
+    blocks = [block for page in pages for block in page.blocks]
+    cut = [told(block) for block in blocks]
+    for block in blocks:
+        pack_tokens(block)
+    assert all(type(block.tokens_cache) is list for block in blocks)
+    assert [told(block) for block in blocks] == cut and any(cut)
 
 
 @pytest.mark.parametrize("method", _worker_methods())
-def test_workers_give_the_sequential_result(method, monkeypatch):
+def test_workers_give_the_sequential_result(method, monkeypatch, either_read):
     from pageindex.flash import parser_pdfium_parallel as mod
     from pageindex.flash.main import extract_toc
     from pageindex.flash.stats import DocStats
@@ -1126,6 +1178,23 @@ def test_title_printed_again_with_its_opening_is_no_running_header(tmp_path):
     assert report in [node["title"] for node in result["structure"]]
 
 
+def test_heading_each_section_repeats_is_no_running_header(tmp_path):
+    """The same subheading at the same place under each section's own larger
+    title, sections of four pages, is a heading, not a running header."""
+    from pageindex.flash.main import extract_toc
+
+    titles = ["Climate", "Water", "Waste", "Energy", "Safety"]
+    pages = [("Sustainability Report", ["For the year ended December 31, 2022"])]
+    for title in titles:
+        pages += [(title, [("bold", "Governance"), *_body(title)]),
+                  *[("", _body(f"{title} part {part}")) for part in (2, 3, 4)]]
+    pdf = tmp_path / "report.pdf"
+    pdf.write_bytes(_layout_pdf(pages))
+    outline = extract_toc(str(pdf))["structure"]
+    assert [(node["title"], [child["title"] for child in node.get("nodes", [])]) for node in outline] == [
+        (title, ["Governance"]) for title in titles]
+
+
 @pytest.mark.parametrize("cover", [["SKYLARK HOLDINGS INC.", "Fiscal year ended December 31, 2022"],
                                    ["Fiscal year ended December 31, 2022",
                                     "SKYLARK HOLDINGS INC. (Exact name of registrant as specified in its charter)"]])
@@ -1667,3 +1736,133 @@ def test_tounicode_parser_gets_past_a_stray_delimiter(stray):
     res = subprocess.run([sys.executable, "-c", code], capture_output=True,
                          cwd=Path(__file__).parent.parent, timeout=15)
     assert res.stdout.strip() == b"{1: 'A', 2: 'B'}", res.stderr.decode()
+
+
+@pytest.fixture
+def coarse(monkeypatch):
+    from pageindex.flash import coarse_read, parser_pdfium_parallel as mod
+
+    if not coarse_read.SUPPORTED:
+        pytest.skip("pypdfium2 4 cannot tell a char's text object")
+    monkeypatch.setattr(mod, "_COARSE", True)
+
+
+@pytest.fixture(params=["char", "coarse"])
+def either_read(request, monkeypatch):
+    from pageindex.flash import parser_pdfium_parallel as mod
+
+    if request.param == "coarse":
+        request.getfixturevalue("coarse")
+    else:
+        monkeypatch.setattr(mod, "_COARSE", False)
+
+
+@pytest.mark.parametrize("switch, on", [(None, True), ("1", True), ("0", False)])
+def test_the_coarse_read_is_on_unless_switched_off(switch, on):
+    import os
+    import subprocess
+    import sys
+
+    from pageindex.flash.coarse_read import SUPPORTED
+
+    env = {**os.environ, "PAGEINDEX_FLASH_COARSE": switch or ""}
+    if switch is None:
+        del env["PAGEINDEX_FLASH_COARSE"]
+    code = "from pageindex.flash.parser_pdfium_parallel import _COARSE; print(_COARSE)"
+    done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True,
+                          cwd=Path(__file__).parent.parent)
+    assert done.stdout.strip() == str(on and SUPPORTED), done.stderr
+
+
+@pytest.mark.parametrize("path", [PDF, FLASH_DATA / "ja_report.pdf", FLASH_DATA / "zh_body_en_headings.pdf"],
+                         ids=lambda path: path.stem)
+def test_coarse_read_gives_the_char_read_outline(path, coarse, monkeypatch):
+    from pageindex.flash import parser_pdfium_parallel as mod
+    from pageindex.flash.main import extract_toc
+
+    read = extract_toc(str(path), workers=1)["structure"]
+    monkeypatch.setattr(mod, "read_page", lambda page: pytest.fail("read coarsely"))
+    monkeypatch.setattr(mod, "_COARSE", False)
+    assert read == extract_toc(str(path), workers=1)["structure"]
+
+
+def test_coarse_read_is_the_same_with_workers(coarse, monkeypatch):
+    from pageindex.flash import parser_pdfium_parallel as mod
+    from pageindex.flash.main import extract_toc
+
+    sequential = extract_toc(str(PDF), workers=1)
+    monkeypatch.setattr(mod, "_start_methods", lambda: [("spawn", 1)])
+    monkeypatch.setattr(mod, "_sequential", lambda doc_handle: pytest.fail("ran in one process"))
+    assert extract_toc(str(PDF), workers=2) == sequential
+
+
+def test_workers_read_right_to_left_text_char_by_char(coarse, monkeypatch):
+    from pageindex.flash import parser_pdfium_parallel as mod
+    from pageindex.flash.main import extract_toc
+
+    path = str(FLASH_DATA / "ar_report.pdf")
+    monkeypatch.setattr(mod, "_COARSE", False)
+    by_char = extract_toc(path, workers=1)
+    monkeypatch.setattr(mod, "_COARSE", True)
+    monkeypatch.setattr(mod, "_start_methods", lambda: [("spawn", 1)])
+    monkeypatch.setattr(mod, "_sequential", lambda doc_handle: pytest.fail("ran in one process"))
+    assert extract_toc(path, workers=2) == by_char
+
+
+def test_coarse_read_leaves_type3_sized_text_to_the_char_read(coarse, monkeypatch):
+    from pageindex.flash import parser_pdfium_parallel as mod
+
+    calls = []
+    by_char = mod.parse_charlevel_meta
+    monkeypatch.setattr(mod, "parse_charlevel_meta", lambda handle: calls.append(handle) or by_char(handle))
+    pages, _ = mod.build_pages(str(PDF.parent / "four-lectures.pdf"), workers=1)
+    assert len(pages) > 0 and len(calls) == 1
+
+
+def test_an_open_document_is_read_char_by_char(coarse):
+    import pypdfium2 as pdfium
+    from pageindex.flash import parser_pdfium_parallel as mod
+
+    pages, _ = mod.build_pages(pdfium.PdfDocument(FLASH_DATA / "ja_report.pdf"))
+    assert len(pages) == 4 and all(page.text for page in pages)
+
+
+def _spans(content):
+    import pypdfium2 as pdfium
+    from conftest import build_pdf
+    from pageindex.flash.coarse_read import read_page
+
+    return read_page(pdfium.PdfDocument(build_pdf([content]))[0])[0]
+
+
+def test_coarse_read_gives_a_hyphen_that_ends_a_line(coarse):
+    """PDFium marks it with U+0002."""
+    spans = _spans([(72, 720, 12, "The board met to discuss the devel-"), (72, 706, 12, "opment of the new line.")])
+    assert [span.text.strip() for span in spans] == ["The board met to discuss the devel-", "opment of the new line."]
+
+
+def test_coarse_read_cuts_an_object_at_its_wide_gaps(coarse):
+    spans = _spans(b"BT /F1 18 Tf 72 720 Td [(Overview) -14000 (Risk) -300 (Factors)] TJ ET")
+    assert [span.text for span in spans if span.text.strip()] == ["Overview", "Risk Factors"]
+    assert spans[-1].left_edge() > 390
+
+
+@pytest.mark.parametrize("x", [-40, 500])
+def test_coarse_read_leaves_a_line_that_runs_off_the_page_to_the_char_read(x, coarse):
+    from pageindex.flash.coarse_read import NeedsCharRead
+
+    with pytest.raises(NeedsCharRead):
+        _spans([(x, 720, 12, "Invisible prefix Visible Heading")])
+
+
+def test_coarse_read_joins_words_drawn_one_by_one(coarse):
+    """Each word an object of its own, the gap between them a space PDFium makes."""
+    spans = _spans([(72, 720, 12, "EXHIBIT"), (125.5, 720, 12, "21")])
+    assert [span.text for span in spans] == ["EXHIBIT 21"]
+
+
+def test_coarse_read_starts_a_span_at_its_first_visible_char(coarse):
+    """Not at the spaces its text object starts with."""
+    spans = [span for span in _spans([(72, 720, 12, " " * 40 + "Outlook")]) if span.text.strip()]
+    assert [span.text.strip() for span in spans] == ["Outlook"]
+    assert spans[0].left_edge() > 190

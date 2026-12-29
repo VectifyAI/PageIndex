@@ -44,6 +44,7 @@ import pypdfium2 as pdfium
 import PyPDF2 as _pypdf2  # declared dependency (also imported by pageindex.utils/client)
 
 from .blocks import BlockClusterContext, cluster_lines_into_blocks
+from .coarse_read import SUPPORTED as _COARSE_SUPPORTED, NeedsCharRead, read_page
 from .model import Rect, Span
 from .parser_pdfium_charlevel import (
     parse_charlevel_meta,
@@ -54,11 +55,15 @@ from .parser_pdfium_charlevel import (
 )
 from .phases import PageView, assign_reading_order, process_page
 from .stats import DocStats, compute_doc_stats
+from .tokens.tokenizer import pack_tokens
 
 # Page counts from which workers pay, by what their start costs.
 _LOADED_PAGES = 5    # workers that start with this package loaded
 _SERVER_PAGES = 24   # a fork server to start first
 _SPAWN_PAGES = 64    # workers that import this package themselves
+
+# Read pages by their text objects; PAGEINDEX_FLASH_COARSE=0 reads them char by char.
+_COARSE = _COARSE_SUPPORTED and os.environ.get("PAGEINDEX_FLASH_COARSE") != "0"
 
 _IMPORT_PID = os.getpid()
 # Per process: whether its fork server's workers start with this package loaded.
@@ -78,6 +83,7 @@ class _NoWorkers(Exception):
 _worker_pdf = None
 _worker_pdf_doc = None
 _worker_font_maps: dict = {}
+_worker_coarse = False
 
 
 _window_lock = threading.Lock()
@@ -119,9 +125,11 @@ def _anonymous_main():
 
 
 @contextmanager
-def _collection_paused(on: bool):
-    """No garbage collection in the caller while forked workers share its memory."""
-    on = on and gc.isenabled()
+def _collection_paused():
+    """No garbage collection while a document is read and outlined: the objects it
+    makes by the million are kept to the end, and a pass would write to the memory
+    forked workers share."""
+    on = gc.isenabled()
     if on:
         gc.disable()
     try:
@@ -131,8 +139,8 @@ def _collection_paused(on: bool):
             gc.enable()
 
 
-def _init_worker(kind: str, payload) -> None:
-    global _worker_pdf, _worker_pdf_doc, _worker_font_maps
+def _init_worker(kind: str, payload, coarse: bool) -> None:
+    global _worker_pdf, _worker_pdf_doc, _worker_font_maps, _worker_coarse
     # Open the document exactly as parse_charlevel_meta does, including
     # the guarded PyPDF2 open and its separate bytes copy.
     if kind == "path":
@@ -140,6 +148,9 @@ def _init_worker(kind: str, payload) -> None:
     else:
         _worker_pdf = pdfium.PdfDocument(BytesIO(payload))
     _worker_pdf_doc = None
+    _worker_coarse = coarse
+    if coarse:
+        return
     try:
         if kind == "path":
             _worker_pdf_doc = _PdfDoc(_pypdf2.PdfReader(payload))
@@ -151,6 +162,12 @@ def _init_worker(kind: str, payload) -> None:
 
 
 def _run_page(page_idx: int):
+    if _worker_coarse:
+        page = _worker_pdf[page_idx]
+        try:
+            return read_page(page)
+        finally:
+            page.close()
     type3_ext: dict = {}
     page, raw_chars, page_vb, page_rot = _page_pass1(
         _worker_pdf, _worker_pdf_doc, page_idx, type3_ext, _worker_font_maps)
@@ -198,19 +215,18 @@ class _StatsView:
         return [SimpleNamespace(text=text) for text in self.texts]
 
 
-def _work(conn, origin: str, kind: str, payload, page_ids, inherited=()) -> None:
-    """A worker's two rounds over its pages; None tells the driver it failed."""
+def _work(conn, origin: str, kind: str, payload, coarse: bool, page_ids, inherited=()) -> None:
+    """A worker's two rounds over its pages; None tells the driver it failed,
+    NeedsCharRead that the document is to be read char by char."""
     for other in inherited:
         other.close()
-    if inherited:  # forked
-        gc.freeze()
-        gc.enable()
+    gc.disable()  # a worker ends with its document
     try:
         if os.path.realpath(origin) != os.path.realpath(__file__):
             # A fork server can have loaded another copy of this package.
             raise RuntimeError("not the driver's code")
         conn.send(_IMPORT_PID != os.getpid())
-        _init_worker(kind, payload)
+        _init_worker(kind, payload, coarse)
         views = {}
         for page_idx in page_ids:
             views[page_idx] = _page_view(page_idx, *_run_page(page_idx))
@@ -218,10 +234,12 @@ def _work(conn, origin: str, kind: str, payload, page_ids, inherited=()) -> None
         doc_stats = conn.recv()
         for page_idx, page in views.items():
             _cluster(page, doc_stats)
+            for block in page.blocks:
+                pack_tokens(block)
             conn.send((page_idx, page))
-    except Exception:
+    except Exception as exc:
         try:
-            conn.send(None)
+            conn.send(NeedsCharRead if isinstance(exc, NeedsCharRead) else None)
         except OSError:
             pass
 
@@ -235,6 +253,8 @@ def _gather(conns: list, counts: list[int]) -> list:
             message = conn.recv()
             if message is None:
                 raise RuntimeError("a worker failed")
+            if message is NeedsCharRead:
+                raise NeedsCharRead
             got.append(message)
             left[conn] -= 1
             if not left[conn]:
@@ -242,7 +262,7 @@ def _gather(conns: list, counts: list[int]) -> list:
     return got
 
 
-def _pooled(method: str, src: tuple, n_pages: int, w: int) -> tuple[list[PageView], DocStats, bool]:
+def _pooled(method: str, src: tuple, n_pages: int, w: int, coarse: bool) -> tuple[list[PageView], DocStats, bool]:
     ctx = multiprocessing.get_context(method)
     if method == "forkserver":
         from multiprocessing import forkserver
@@ -258,7 +278,7 @@ def _pooled(method: str, src: tuple, n_pages: int, w: int) -> tuple[list[PageVie
                     inherited = [c for _, c in started] + [conn] if method == "fork" else ()
                     process = ctx.Process(
                         target=_work, daemon=True,
-                        args=(child, __file__, *src, range(k, n_pages, w), inherited))
+                        args=(child, __file__, *src, coarse, range(k, n_pages, w), inherited))
                     process.start()
                     child.close()
                     started.append((process, conn))
@@ -283,8 +303,25 @@ def _pooled(method: str, src: tuple, n_pages: int, w: int) -> tuple[list[PageVie
             process.join()
 
 
+def _read_coarsely(doc_handle):
+    pdf = pdfium.PdfDocument(doc_handle)
+    try:
+        read = []
+        for page in pdf:
+            read.append(read_page(page))
+            page.close()
+        return zip(*read)
+    finally:
+        pdf.close()
+
+
 def _sequential(doc_handle) -> tuple[list[PageView], DocStats]:
-    parsed, page_meta = parse_charlevel_meta(doc_handle)
+    try:
+        if not _COARSE or isinstance(doc_handle, pdfium.PdfDocument):
+            raise NeedsCharRead
+        parsed, page_meta = _read_coarsely(doc_handle)
+    except NeedsCharRead:
+        parsed, page_meta = parse_charlevel_meta(doc_handle)
     pages = [_page_view(index, spans, page_meta[index]) for index, spans in enumerate(parsed)]
     doc_stats = compute_doc_stats(pages)
     for page in pages:
@@ -335,6 +372,7 @@ def _start_methods() -> list[tuple[str, int]]:
     return methods
 
 
+@_collection_paused()
 def build_pages(
     doc_handle: Union[str, Path, BytesIO],
     workers: Optional[int] = None,
@@ -365,8 +403,10 @@ def build_pages(
         if n_pages < (pays_from if min_pages is None else min_pages):
             break
         try:
-            with _collection_paused(method == "fork"):
-                pages, doc_stats, loaded = _pooled(method, src, n_pages, w)
+            try:
+                pages, doc_stats, loaded = _pooled(method, src, n_pages, w, _COARSE)
+            except NeedsCharRead:
+                pages, doc_stats, loaded = _pooled(method, src, n_pages, w, False)
         except _NoWorkers:
             if method == "forkserver":
                 _server_loaded[os.getpid()] = False
