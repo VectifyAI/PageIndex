@@ -90,7 +90,7 @@ def test_ink_past_the_advance_does_not_split_the_word(tmp_path):
     assert extract_toc(str(pdf))["page_texts"] == ["inference"]
 
 
-def test_dropped_glyph_after_ink_past_the_advance_does_not_split_the_word(tmp_path):
+def test_dropped_glyph_after_ink_past_the_advance_does_not_split_the_word(tmp_path, either_read):
     """An 'f' painted first where the word's second 'f' lands makes PDFium drop
     that glyph; the re-emitted 'f' starts at the first one's pen end, not at
     its ink edge. The 'f' PDFium keeps reads last."""
@@ -135,7 +135,7 @@ def test_rotated_text_ignores_code_widths(tmp_path):
     assert extract_toc(str(pdf))["page_texts"] == ["O'Brien rock'n'roll"]
 
 
-def test_rtl_chars_ignore_code_widths(tmp_path):
+def test_rtl_chars_ignore_code_widths(tmp_path, either_read):
     """PDFium returns Hebrew in logical order, so the code walk pairs each
     char with its mirror's code; that width must not move the line's gaps."""
     from conftest import build_pdf
@@ -458,7 +458,7 @@ def test_windows_starts_no_more_workers_than_it_can_wait_on(monkeypatch):
 
     started = []
 
-    def pooled(method, src, n_pages, w):
+    def pooled(method, src, n_pages, w, coarse):
         started.append(w)
         raise mod._NoWorkers
 
@@ -1692,8 +1692,13 @@ def coarse(monkeypatch):
 
     if not coarse_read.SUPPORTED:
         pytest.skip("pypdfium2 4 cannot tell a char's text object")
-    monkeypatch.setenv("PAGEINDEX_FLASH_COARSE", "1")
     monkeypatch.setattr(mod, "_COARSE", True)
+
+
+@pytest.fixture(params=["char", "coarse"])
+def either_read(request):
+    if request.param == "coarse":
+        request.getfixturevalue("coarse")
 
 
 @pytest.mark.parametrize("path", [PDF, FLASH_DATA / "ja_report.pdf", FLASH_DATA / "zh_body_en_headings.pdf"],
@@ -1718,6 +1723,19 @@ def test_coarse_read_is_the_same_with_workers(coarse, monkeypatch):
     assert extract_toc(str(PDF), workers=2) == sequential
 
 
+def test_workers_read_right_to_left_text_char_by_char(coarse, monkeypatch):
+    from pageindex.flash import parser_pdfium_parallel as mod
+    from pageindex.flash.main import extract_toc
+
+    path = str(FLASH_DATA / "ar_report.pdf")
+    monkeypatch.setattr(mod, "_COARSE", False)
+    by_char = extract_toc(path, workers=1)
+    monkeypatch.setattr(mod, "_COARSE", True)
+    monkeypatch.setattr(mod, "_start_methods", lambda: [("spawn", 1)])
+    monkeypatch.setattr(mod, "_sequential", lambda doc_handle: pytest.fail("ran in one process"))
+    assert extract_toc(path, workers=2) == by_char
+
+
 def test_coarse_read_leaves_type3_sized_text_to_the_char_read(coarse, monkeypatch):
     from pageindex.flash import parser_pdfium_parallel as mod
 
@@ -1728,12 +1746,34 @@ def test_coarse_read_leaves_type3_sized_text_to_the_char_read(coarse, monkeypatc
     assert len(pages) > 0 and len(calls) == 1
 
 
+def test_an_open_document_is_read_char_by_char(coarse):
+    import pypdfium2 as pdfium
+    from pageindex.flash import parser_pdfium_parallel as mod
+
+    pages, _ = mod.build_pages(pdfium.PdfDocument(FLASH_DATA / "ja_report.pdf"))
+    assert len(pages) == 4 and all(page.text for page in pages)
+
+
 def _spans(content):
     import pypdfium2 as pdfium
     from conftest import build_pdf
     from pageindex.flash.coarse_read import read_page
 
     return read_page(pdfium.PdfDocument(build_pdf([content]))[0])[0]
+
+
+def test_coarse_read_cuts_an_object_at_its_wide_gaps(coarse):
+    spans = _spans(b"BT /F1 18 Tf 72 720 Td [(Overview) -14000 (Risk) -300 (Factors)] TJ ET")
+    assert [span.text for span in spans if span.text.strip()] == ["Overview", "Risk Factors"]
+    assert spans[-1].left_edge() > 390
+
+
+@pytest.mark.parametrize("x", [-40, 500])
+def test_coarse_read_leaves_a_line_that_runs_off_the_page_to_the_char_read(x, coarse):
+    from pageindex.flash.coarse_read import NeedsCharRead
+
+    with pytest.raises(NeedsCharRead):
+        _spans([(x, 720, 12, "Invisible prefix Visible Heading")])
 
 
 def test_coarse_read_joins_words_drawn_one_by_one(coarse):
