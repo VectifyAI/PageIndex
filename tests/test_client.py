@@ -3960,6 +3960,15 @@ def test_get_citations_cloud(cloud, monkeypatch):
         client.get_citations(answer, doc_id=[])
 
 
+@pytest.mark.parametrize("scope", [["pi-a", None], [["pi-a"]], ["pi-a", ""], ["  "], "  "])
+def test_invalid_citation_scope_is_rejected_before_lookup(served, scope):
+    client, calls, answers = served
+    answers.to = lambda method, path, kw: {"name": "a.pdf"}
+    with pytest.raises(PageIndexAPIError, match="doc_id"):
+        client.get_citations('<cite doc="a.pdf" page="1"/>', doc_id=scope)
+    assert calls == []
+
+
 def test_get_citations_quotes_and_tag_edges(cloud, monkeypatch):
     """A quoted name keeps its apostrophe, and neither field of a
     managed-chat tag runs past the tag: an unterminated name and an

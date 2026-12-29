@@ -3204,12 +3204,14 @@ class PageIndexClient:
             raise PageIndexAPIError("doc_id is empty. Pass the answer's "
                                     "document ids, or omit doc_id to "
                                     "resolve against your library.")
+        doc_ids = [doc_id] if isinstance(doc_id, str) else doc_id
+        if doc_ids is not None and any(not isinstance(d, str) or not d.strip() for d in doc_ids):
+            raise PageIndexAPIError("doc_id must contain only non-empty strings.")
         citations = _parse_citations(answer)
         if not citations:
             return []
         names: dict[str, list[str]] = {}
-        if doc_id is not None:
-            doc_ids = [doc_id] if isinstance(doc_id, str) else doc_id
+        if doc_ids is not None:
             for one_id in dict.fromkeys(doc_ids):
                 name = self.get_document(one_id)["name"]
                 names.setdefault(name, []).append(one_id)
