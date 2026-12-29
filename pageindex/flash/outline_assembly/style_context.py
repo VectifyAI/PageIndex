@@ -16,7 +16,6 @@ from .candidates import (
     HeadingCandidate,
     compare_heading_order,
     heading_order_key,
-    parent_signature,
     cached_signature,
     is_in_oo_range,
     has_style_neighbor,
@@ -93,8 +92,6 @@ def has_conflict_in_context(outline_context: "OutlineContext", other_heading_can
         return True
     if len(other_heading_candidate.numbering) <= 0 and is_in_oo_range(outline_context.auxiliary_slot, other_heading_candidate):
         return True
-    if other_heading_candidate.type != 8 and len(other_heading_candidate.numbering) > 0 and outline_context.primary_slot.size() > 0:
-        return True
     return False
 
 
@@ -102,23 +99,6 @@ def is_compatible_with_context(outline_context: "OutlineContext", other_heading_
     """Return True iff a candidate can be added to the outline context."""
     if has_conflict_in_context(outline_context, other_heading_candidate):
         return False
-    # Find the nearest predecessor by heading order.
-    text: Optional[HeadingCandidate] = None
-    for item in outline_context.state_slot:
-        if compare_heading_order(item, other_heading_candidate) <= 0:
-            if text is None or compare_heading_order(item, text) > 0:
-                text = item
-        else:
-            break
-    if text is not None:
-        candidate_block = other_heading_candidate.group_slot
-        previous_block = text.group_slot
-        if previous_block.isolated_centered and not candidate_block.isolated_centered:
-            return False
-        if not other_heading_candidate.is_prominent and heading_score(previous_block) > heading_score(candidate_block) + 0.5:
-            return False
-        if text.is_prominent and not other_heading_candidate.is_prominent and heading_score(previous_block) > heading_score(candidate_block) - 0.5:
-            return False
     style_cluster = pick_style_bucket(outline_context, other_heading_candidate)
     if not style_cluster.has_nearby_duplicate(other_heading_candidate) and has_style_neighbor(style_cluster, other_heading_candidate, 1.0):
         return True
@@ -212,16 +192,14 @@ def count_sibling_numberings(primary_item: NumberingTrie, other_heading_candidat
 class OutlineState:
     """Global state for outline assembly walks."""
 
-    __slots__ = ("state_slot", "cache_slot", "marker_slot", "previous_slot", "option_slot", "measure_slot", "style_slot", "secondary_slot", "auxiliary_slot", "tertiary_slot", "primary_slot")
+    __slots__ = ("state_slot", "cache_slot", "previous_slot", "option_slot", "measure_slot", "secondary_slot", "auxiliary_slot", "tertiary_slot", "primary_slot")
 
     def __init__(self, clusters: list[dict]):
         self.state_slot: dict = {}
         self.cache_slot = NumberingTrie()
-        self.marker_slot: dict[str, StyleCluster] = {}
         self.previous_slot = math.inf
         self.option_slot = -math.inf
         self.measure_slot = False
-        clusters_by_parent_signature: dict[str, list[StyleCluster]] = {}
         for cluster in clusters:
             heading_branch = cluster.get("labeled_anchor")
             cluster_candidates = cluster.get("cluster_candidates", [])
@@ -229,30 +207,6 @@ class OutlineState:
                 _apply_heading_to_state(self, heading_branch.heading)
             for state_candidate in cluster_candidates:
                 _apply_heading_to_state(self, state_candidate)
-                if len(state_candidate.numbering) <= 0:
-                    continue
-                key = parent_signature(state_candidate)
-                item_list = clusters_by_parent_signature.get(key)
-                if item_list is None:
-                    item_list = []
-                    clusters_by_parent_signature[key] = item_list
-                placed = None
-                for style_cluster in item_list:
-                    if not style_cluster.has_nearby_duplicate(state_candidate) and has_style_neighbor(style_cluster, state_candidate, 1.0):
-                        placed = style_cluster
-                        break
-                if placed is None and len(item_list) < 3:
-                    placed = StyleCluster()
-                    item_list.append(placed)
-                if placed is not None:
-                    placed.add(state_candidate)
-        for key, group in clusters_by_parent_signature.items():
-            group.sort(key=lambda bucket_group: -bucket_group.size())
-            best = group[0]
-            if best.size() <= 2:
-                continue
-            self.marker_slot[key] = best
-        self.style_slot: list[Optional[HeadingCandidate]] = []
         self.secondary_slot = 0
         self.auxiliary_slot: Optional[HeadingCandidate] = None
         self.tertiary_slot = 0
@@ -303,63 +257,3 @@ def _apply_heading_to_state(state: OutlineState, other_heading_candidate: Headin
 # --------------------------------------------------------------------------- #
 # Pairwise heading-depth comparator #
 # --------------------------------------------------------------------------- #
-
-
-def compare_heading_depth(heading_candidate: HeadingCandidate, other_heading_candidate: HeadingCandidate, clique: Optional[StyleCluster] = None) -> int:
-    """Compare two heading candidates for relative nesting depth. Returns ``-1`` when the first candidate should be shallower, ``1`` when it should be deeper, and ``0`` when both candidates should share a level. The decision combines special heading types, numbering depth, structural numbering, style prominence, centered layout, clique membership, and bold weight. """
-    special = heading_candidate.type in (8, 9, 10)
-    other_special = other_heading_candidate.type in (8, 9, 10)
-    if special and other_special:
-        return 0
-    if special or other_special:
-        return 1 if special else -1
-    if (heading_candidate.type == 1 and other_heading_candidate.type == 1) or (heading_candidate.type == 4 and other_heading_candidate.type == 4):
-        left_length = len(heading_candidate.numbering)
-        right_length = len(other_heading_candidate.numbering)
-        if left_length == right_length:
-            return 0
-        return 1 if left_length < right_length else -1
-    if heading_candidate.type == 2 and other_heading_candidate.type == 2:
-        return 0
-    if heading_candidate.type == 11 and len(other_heading_candidate.numbering) == 1:
-        return -1
-    heading_block = heading_candidate.group_slot
-    block = other_heading_candidate.group_slot
-    if heading_candidate.has_numbering != other_heading_candidate.has_numbering:
-        return -1 if heading_candidate.has_numbering else 1
-    if heading_candidate.has_numbering and other_heading_candidate.has_numbering and abs(first_span_of(heading_block).font_size - first_span_of(block).font_size) < 0.9:
-        return 0
-    score = heading_score(heading_block)
-    other_score = heading_score(block)
-    heading_in_clique = clique is not None and clique.contains(heading_candidate)
-    in_value = clique is not None and clique.contains(other_heading_candidate)
-    # Z-based major-gap return
-    if abs(score - other_score) > 1.9 or (abs(score - other_score) > 0.9 and (not heading_in_clique or not in_value)):
-        return 1 if score > other_score else -1
-    # uppercase-dominant comparison
-    heading_caps_heavy = is_caps_heavy(heading_block)
-    caps_heavy = is_caps_heavy(block)
-    if heading_caps_heavy != caps_heavy:
-        return 1 if heading_caps_heavy else -1
-    # paragraph-end / isolated-centered comparison
-    centered_flag = heading_block.isolated_centered
-    if centered_flag != block.isolated_centered:
-        return 1 if centered_flag else -1
-    # skew (rotation) comparison -- skipped if both type 5
-    if not (heading_candidate.type == 5 and other_heading_candidate.type == 5):
-        heading_skewed = heading_block.previous_slot > 0.99
-        skew = block.previous_slot > 0.99
-        if heading_skewed != skew:
-            return -1 if heading_skewed else 1
-    # uppercase or both in clique -> tied
-    if heading_caps_heavy or (heading_in_clique and in_value):
-        return 0
-    # clique containment asymmetric
-    if (heading_in_clique and other_heading_candidate.type != 4) or (in_value and heading_candidate.type != 4):
-        return 1 if heading_in_clique else -1
-    # Bold comparison.
-    bold = heading_block.bold_frac() > 0.5
-    other_bold = block.bold_frac() > 0.5
-    if bold != other_bold:
-        return 1 if bold else -1
-    return 0
