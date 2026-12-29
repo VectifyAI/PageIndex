@@ -2078,9 +2078,9 @@ def unify_tree(nodes, page_count=None):
 
 def create_node_mapping(tree, include_page_ranges=False, max_page=None):
     """Map node_id to node; with include_page_ranges, to {"node", "start_index",
-    "end_index"}: the node's own range as get_tree returns it, or, for a tree
-    that carries page_index only, end = next node's page_index (max_page for
-    the last node)."""
+    "end_index"}: the node's start_index (local) or page_index (cloud)
+    and its end_index. Missing ends use the next start or max_page for the
+    last node."""
     def get_all_nodes(tree):
         if isinstance(tree, dict):
             return [tree] + [node for child in tree.get('nodes') or [] for node in get_all_nodes(child)]
@@ -2091,14 +2091,13 @@ def create_node_mapping(tree, include_page_ranges=False, max_page=None):
     all_nodes = get_all_nodes(tree)
     if not include_page_ranges:
         return {node["node_id"]: node for node in all_nodes if node.get("node_id")}
+    starts = [node.get("start_index", node.get("page_index")) for node in all_nodes]
     mapping = {}
     for i, node in enumerate(all_nodes):
         if node.get("node_id"):
-            if "end_index" in node:
-                start_page, end_page = node["start_index"], node["end_index"]
-            else:
-                start_page = node["page_index"]
-                end_page = all_nodes[i + 1].get("page_index") if i + 1 < len(all_nodes) else max_page
+            start_page, end_page = starts[i], node.get("end_index")
+            if end_page is None:
+                end_page = starts[i + 1] if i + 1 < len(all_nodes) else max_page
             mapping[node["node_id"]] = {
                 "node": node,
                 "start_index": start_page,
