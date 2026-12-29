@@ -188,8 +188,8 @@ pub fn to_number(text: &str) -> f64 {
     if unsigned == "Infinity" {
         return if t.starts_with('-') { f64::NEG_INFINITY } else { f64::INFINITY };
     }
-    if t.len() > 2 && t.starts_with('0') {
-        let rest = &t[2..];
+    // `get`: no third byte, or one inside a character ("0年"), is no prefix.
+    if let Some(rest) = t.get(2..).filter(|rest| !rest.is_empty() && t.starts_with('0')) {
         match t.as_bytes()[1] {
             b'x' | b'X' if all(rest, |c| c.is_ascii_hexdigit()) => return radix_to_f64(rest, 16),
             b'o' | b'O' if all(rest, |c| ('0'..='7').contains(&c)) => return radix_to_f64(rest, 8),
@@ -292,6 +292,8 @@ mod tests {
         assert!(to_number("1e").is_nan());
         assert!(to_number("abc").is_nan());
         assert_eq!(to_number("１２"), 12.0);
+        assert!(to_number("0年度").is_nan());
+        assert!(to_number("0x").is_nan());
     }
 
     #[test]
