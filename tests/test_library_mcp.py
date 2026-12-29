@@ -231,6 +231,42 @@ def test_pageindex_mcp_over_stdio(tmp_path, monkeypatch):
     assert client.list_documents()["total"] == 1
 
 
+async def _prompts(store, asked):
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    command = StdioServerParameters(
+        command=sys.executable, args=["-m", "pageindex", "mcp", "--storage-path", store])
+    async with stdio_client(command) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            prompts, answers = (await session.list_prompts()).model_dump()["prompts"], []
+            for name, arguments in asked:
+                try:
+                    answer = await session.get_prompt(name, arguments)
+                    (message,) = answer.model_dump()["messages"]
+                    answers.append((message["role"], message["content"]["text"]))
+                except Exception as e:
+                    answers.append(str(e))
+            return prompts, answers
+
+
+def test_pageindex_mcp_offers_the_cited_answer_prompt(tmp_path):
+    import anyio
+    client = PageIndexClient(storage_path=str(tmp_path / "store"))
+    client.create_folder("Research")
+    (prompt,), answers = anyio.run(_prompts, str(tmp_path / "store"), [
+        ("cited_answer", None), ("cited_answer", {"format": ""}),
+        *(("cited_answer", {"format": name}) for name in ("markdown", "page", "box")),
+        ("cited_answer", {"format": "cite"}), ("summary", None)])
+    assert prompt["name"] == "cited_answer"
+    assert [(a["name"], a["required"]) for a in prompt["arguments"]] == [("format", False)]
+    texts = {name: ("user", client.citation_prompt(name)) for name in ("markdown", "page", "box")}
+    assert answers[:5] == [texts[name] for name in
+                           ("markdown", "markdown", "markdown", "page", "box")]
+    assert "format is markdown, page or box, not 'cite'" in answers[5]
+    assert "Unknown prompt: summary" in answers[6]
+
+
 def test_pageindex_mcp_of_one_collection(tmp_path, monkeypatch, capsys):
     import anyio
     monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (TREE, None))

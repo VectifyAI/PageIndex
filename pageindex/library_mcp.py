@@ -1,13 +1,13 @@
 """An MCP server over stdio for a collection of a local library: `pageindex mcp`. Its
 tools are the ones a local chat has (agent_tools): those that only read, and with
-`--manage` the one that deletes."""
+`--manage` the one that deletes. Its prompt is the cloud server's `cited_answer`."""
 from __future__ import annotations
 
 import json
 from typing import Any
 
 from ._version import sdk_version
-from .agent_tools import AGENT_INSTRUCTIONS, _tool_specs
+from .agent_tools import AGENT_INSTRUCTIONS, _tool_specs, fetch_citation_prompt
 from .client import PageIndexLocalClient
 from .errors import PageIndexAPIError
 
@@ -37,6 +37,29 @@ def definitions(client=None, include_management: bool = False) -> "list[dict[str
                 client, include_management, annotations=annotations)]
 
 
+_CITED_ANSWER = {
+    "name": "cited_answer",
+    "description": (
+        "Answer strictly from your PageIndex documents, with an exact page citation "
+        "behind every claim. Optional `format`: markdown (default), page or box."),
+    "arguments": [{"name": "format", "required": False, "description": (
+        "How citations are written: markdown (bracketed reference, default), page "
+        "(<cite/> tags) or box (<cite/> tags that also name the part of the page; the "
+        "model looks at each page it cites).")}],
+}
+
+
+def _prompt(name: str, arguments: "dict[str, str] | None") -> "dict[str, Any]":
+    if name != _CITED_ANSWER["name"]:
+        raise PageIndexAPIError(f"Unknown prompt: {name}")
+    written = (arguments or {}).get("format") or "markdown"
+    if written not in ("markdown", "page", "box"):
+        raise PageIndexAPIError(f"format is markdown, page or box, not {written!r}")
+    return {"description": _CITED_ANSWER["description"], "messages": [{
+        "role": "user",
+        "content": {"type": "text", "text": fetch_citation_prompt(None, written)}}]}
+
+
 def server(library, include_management: bool = False, api_key: "str | None" = None,
            collection: "str | None" = None, collection_id: "str | None" = None):
     """The tools of the collection of this name or ID, by default the default one, as
@@ -59,6 +82,7 @@ def server(library, include_management: bool = False, api_key: "str | None" = No
         reader, include_management, collection=collection_id)}
     tools = types.ListToolsResult.model_validate(
         {"tools": definitions(reader, include_management)})
+    prompts = types.ListPromptsResult.model_validate({"prompts": [_CITED_ANSWER]})
 
     async def call(name: str, arguments: "dict[str, Any] | None"):
         if name in invoke:
@@ -79,9 +103,18 @@ def server(library, include_management: bool = False, api_key: "str | None" = No
         async def call_v1(request):
             return types.ServerResult(
                 await call(request.params.name, request.params.arguments))
+
+        async def prompts_v1(_request):
+            return types.ServerResult(prompts)
+
+        async def prompt_v1(request):
+            return types.ServerResult(types.GetPromptResult.model_validate(
+                _prompt(request.params.name, request.params.arguments)))
         # Not through its decorators, which refuse a wrong argument in words of their own.
         made.request_handlers[types.ListToolsRequest] = list_v1
         made.request_handlers[types.CallToolRequest] = call_v1
+        made.request_handlers[types.ListPromptsRequest] = prompts_v1
+        made.request_handlers[types.GetPromptRequest] = prompt_v1
         return made
 
     async def list_v2(_context, _params):
@@ -89,7 +122,19 @@ def server(library, include_management: bool = False, api_key: "str | None" = No
 
     async def call_v2(_context, params):
         return await call(params.name, params.arguments)
-    return Server("pageindex", on_list_tools=list_v2, on_call_tool=call_v2, **about)
+
+    async def prompts_v2(_context, _params):
+        return prompts
+
+    async def prompt_v2(_context, params):
+        try:
+            return types.GetPromptResult.model_validate(
+                _prompt(params.name, params.arguments))
+        except PageIndexAPIError as e:  # any other error loses its message
+            from mcp import MCPError
+            raise MCPError(types.INVALID_PARAMS, str(e)) from None
+    return Server("pageindex", on_list_tools=list_v2, on_call_tool=call_v2,
+                  on_list_prompts=prompts_v2, on_get_prompt=prompt_v2, **about)
 
 
 def serve(library, include_management: bool = False, api_key: "str | None" = None,
