@@ -305,6 +305,11 @@ def test_a_folder_is_renamed_and_moved_with_what_is_in_it(client, submit, tmp_pa
         with pytest.raises(PageIndexAPIError, match=said) as raised:
             client.update_folder(**place)
         assert raised.value.status_code == status
+    for call in (lambda: client.update_folder("root", description="x"),
+                 lambda: client.delete_folder("root")):
+        with pytest.raises(PageIndexAPIError, match="root is not a folder") as raised:
+            call()
+        assert raised.value.status_code == 404
     assert client.list_folders() == before
 
     # What is made where it was is another folder.
@@ -1762,8 +1767,9 @@ def test_page_image(client, submit):
     assert whole[:2] == part[:2] == b"\xff\xd8" and whole != part
     for page, box in ((0, None), (3, None), ("1", None), (1, (0.5, 0, 0.1, 1)),
                       (1, (0, 0, 1))):
-        with pytest.raises(PageIndexAPIError, match="Failed to get page image"):
+        with pytest.raises(PageIndexAPIError, match="Failed to get page image") as raised:
             client.get_page_image(doc_id, page, box=box)
+        assert raised.value.status_code == 422
     with pytest.raises(PageIndexAPIError, match="not found"):
         client.get_page_image("pi-none", 1)
 

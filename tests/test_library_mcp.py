@@ -341,6 +341,25 @@ def test_pageindex_add(tmp_path, monkeypatch, capsys):
     assert names == ["report.pdf"]
 
 
+def test_pageindex_add_to_a_collection(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (TREE, None))
+    path, store = tmp_path / "report.pdf", str(tmp_path / "store")
+    path.write_bytes(build_pdf([LINES, "A chart of pears"]))
+    add = ["add", str(path), "--storage-path", store, "--collection"]
+    # Made the first time, and said so: the name may be mistyped.
+    assert cli.main([*add, "Papers"]) == 0
+    assert capsys.readouterr() == (
+        "report.pdf\n", "pageindex add: made the collection 'Papers'\n")
+    assert cli.main([*add, "papers"]) == 0
+    assert capsys.readouterr() == ("report.pdf\n", "")
+    client = PageIndexClient(storage_path=store)
+    papers, = client.list_collections()["collections"]
+    assert (papers["name"], papers["document_count"]) == ("Papers", 1)
+    assert client.list_documents()["total"] == 0
+    assert cli.main([*add, ""]) == 1
+    assert "name must be 1-255 characters" in capsys.readouterr().err
+
+
 def test_pageindex_mcp_of_another_programs_library(collection, tmp_path):
     import anyio
     for path in ("queued.pdf", "failed.pdf"):

@@ -1452,7 +1452,7 @@ class PageIndexClient:
             box (sequence of 4 floats, optional): (x0, y0, x1, y1) as
                 fractions of the page's width and height from its top left,
                 each from 0 to 1, with x0 < x1 and y0 < y1. Any other box
-                raises PageIndexAPIError (HTTP 422 on the cloud).
+                raises PageIndexAPIError (HTTP 422).
 
         Returns:
             bytes: The JPEG.
@@ -2894,11 +2894,11 @@ class PageIndexClient:
     def get_document(self, doc_id: str) -> dict[str, Any]:
         """
         Get document metadata: {'id', 'name', 'description', 'status',
-        'createdAt', 'pageNum', 'folderId', 'collectionId', 'metadata'}. Status
-        is one of "queued", "processing", "completed", "failed" (local
-        documents are always "completed"). 'metadata' is your own tags from
-        ``submit_document``, or None. Local also gives 'path', as
-        ``list_documents`` does.
+        'createdAt', 'pageNum', 'folderId', 'collectionId', 'path',
+        'metadata'}. Status is one of "queued", "processing", "completed",
+        "failed" (local documents are always "completed"). 'path' is as in
+        ``list_documents``, but None for a cloud document that has none.
+        'metadata' is your own tags from ``submit_document``, {} without any.
 
         'createdAt' is UTC with no timezone marker, in both modes. To show
         it in the user's timezone::

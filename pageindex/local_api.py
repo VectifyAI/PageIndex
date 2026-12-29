@@ -288,8 +288,8 @@ class LocalAPI:
         doc_name = sanitize_filename(os.path.basename(file_path))
         if not doc_name.lower().endswith(".pdf"):
             raise PageIndexAPIError(
-                "Failed to submit document: only PDF files are supported in local mode."
-            )
+                "Failed to submit document: only PDF files are supported in local mode.",
+                status_code=400)
 
         self._check_fields(metadata, collection_id, "Failed to submit document")
         if collection_id is None:
@@ -348,7 +348,8 @@ class LocalAPI:
         except Exception as e:
             raise PageIndexAPIError(
                 f"Failed to submit document: {e}",
-                status_code=409 if isinstance(e, pagedb.ConflictError) else None) from e
+                status_code=409 if isinstance(e, pagedb.ConflictError)
+                else 400 if isinstance(e, pagedb.InvalidPDFError) else None) from e
 
     def _index(self, document, file_path: str, mode: str, metadata: dict | None,
                collection_id: str | None,
@@ -359,8 +360,8 @@ class LocalAPI:
         if not any(text.strip() for text in page_texts):
             raise PageIndexAPIError(
                 "Failed to submit document: the PDF has no text. All pages are "
-                "blank or scans, and scans need PageIndex Cloud."
-            )
+                "blank or scans, and scans need PageIndex Cloud.",
+                status_code=400)
         usage = _usage()
         structure, description, job = self._outlined(
             prefix, file_path, page_texts, usage, cloud_outline)
@@ -511,7 +512,7 @@ class LocalAPI:
             "retrieval_ready": True,
             "result": [{"page_index": page.number, "markdown": page.text or ""}
                        for page in document],
-            "metadata": _ours(document).get("metadata"),
+            "metadata": _ours(document).get("metadata") or {},
             "features": {},
         }
 
@@ -539,7 +540,7 @@ class LocalAPI:
         if type(page) is not int or not 1 <= page <= document.page_count:
             raise PageIndexAPIError(
                 f"{prefix}: the document has pages 1 to {document.page_count}, "
-                f"not {page!r}.")
+                f"not {page!r}.", status_code=422)
         if box is not None:
             try:
                 x0, y0, x1, y1 = box = tuple(map(float, box))
@@ -547,7 +548,8 @@ class LocalAPI:
                 x0 = y0 = x1 = y1 = 0.0
             if not (0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1):
                 raise PageIndexAPIError(
-                    f"{prefix}: box takes 4 fractions of the page, x0 < x1 and y0 < y1.")
+                    f"{prefix}: box takes 4 fractions of the page, x0 < x1 and y0 < y1.",
+                    status_code=422)
         try:
             return document.get_page(page).render(region=box, format="jpeg", **_LARGE).data
         except Exception as e:
@@ -811,7 +813,8 @@ class LocalAPI:
         with self._lock():
             source = self._folder_path(folder_id, prefix)
             if not source:
-                raise PageIndexAPIError(f"{prefix}: the library root is not a folder.")
+                raise PageIndexAPIError(
+                    f"{prefix}: the library root is not a folder.", status_code=404)
             id_of = self._folder_ids()
             parent, _, old_name = source.rpartition("/")
             target = source if name is parent_folder_id is None else self._folder_named(
@@ -891,7 +894,8 @@ class LocalAPI:
         with self._lock():
             folder = self._folder_path(folder_id, prefix)
             if not folder:
-                raise PageIndexAPIError(f"{prefix}: the library root is not a folder.")
+                raise PageIndexAPIError(
+                    f"{prefix}: the library root is not a folder.", status_code=404)
             folders = sum(_in_folder(path, folder) for path in self._folders())
             documents = self._own().delete_folder(folder, recursive=True)
         return {"folder_id": folder_id, "deleted": True, "deleted_documents": documents,
@@ -1071,7 +1075,7 @@ def _meta(document, collection_id: str | None) -> dict[str, Any]:
         "collectionId": collection_id,
         "path": document.path,
         "folder": folder,
-        "metadata": ours.get("metadata"),
+        "metadata": ours.get("metadata") or {},
     }
 
 
@@ -1265,9 +1269,10 @@ def _comparison(key: str, sign: str, value) -> Callable[[dict], bool]:
 
 def _check_metadata(metadata, error_prefix: str) -> None:
     if not isinstance(metadata, dict):
-        raise PageIndexAPIError(f"{error_prefix}: metadata must be a dict.")
+        raise PageIndexAPIError(
+            f"{error_prefix}: metadata must be a dict.", status_code=400)
     try:
         json.dumps(metadata, allow_nan=False)
     except (TypeError, ValueError) as e:
         raise PageIndexAPIError(
-            f"{error_prefix}: metadata must be valid JSON. {e}") from e
+            f"{error_prefix}: metadata must be valid JSON. {e}", status_code=400) from e
