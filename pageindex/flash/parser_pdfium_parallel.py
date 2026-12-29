@@ -55,6 +55,7 @@ from .parser_pdfium_charlevel import (
 )
 from .phases import PageView, assign_reading_order, process_page
 from .stats import DocStats, compute_doc_stats
+from .tokens import tokenize_block
 
 # Page counts from which workers pay, by what their start costs.
 _LOADED_PAGES = 5    # workers that start with this package loaded
@@ -195,6 +196,11 @@ def _cluster(page: PageView, doc_stats: DocStats) -> None:
     ctx = BlockClusterContext(doc_stats, page.bounds, page.primary_slot, page.lines, page.tertiary_slot)
     page.blocks = cluster_lines_into_blocks(ctx)
     assign_reading_order(page, page.blocks)
+    # Tokenized here, where the pages are read in parallel, rather than on
+    # first use in the document-wide passes, which run in one process. The
+    # tokens are cached on the block, which drops them if its lines change.
+    for block in page.blocks:
+        tokenize_block(block)
 
 
 class _StatsView:
@@ -219,7 +225,9 @@ def _work(conn, origin: str, kind: str, payload, coarse: bool, page_ids, inherit
         other.close()
     if inherited:  # forked
         gc.freeze()
-        gc.enable()
+    # A worker makes a few million small objects and then ends: collecting
+    # cycles among them would cost a third of its time and free nearly nothing.
+    gc.disable()
     try:
         if os.path.realpath(origin) != os.path.realpath(__file__):
             # A fork server can have loaded another copy of this package.

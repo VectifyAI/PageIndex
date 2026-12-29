@@ -32,6 +32,24 @@ from .neighbors import (
 # --------------------------------------------------------------------------- #
 
 
+def neighbor_map_of(page) -> PageNeighborMap:
+    """The page's neighbor map, built again only when something it reads has
+    changed since the last build: the blocks, their extent, character count
+    and skew, whether each is body text, and whether its type is one the map
+    skips (classification and heading passes retype blocks between scans)."""
+    key = (page.bounds.bbox_width(), tuple(
+        (id(block), block.is_body_paragraph, block.type in (1, 2, 12), block.char_count(),
+         block.skew_frac(), block.orig_index, block.left_edge(), block.right_edge(),
+         block.top_edge(), block.bottom_edge())
+        for block in page.output_slot))
+    cached = page.neighbor_cache
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    neighbor_map = PageNeighborMap(page)
+    page.neighbor_cache = (key, neighbor_map)
+    return neighbor_map
+
+
 class PageScanState:
     """Per-page heading scan state."""
 
@@ -42,7 +60,7 @@ class PageScanState:
         self.primary_slot = page
         self.state_slot = doc.primary_slot[page.page_index - 2] if page.page_index >= 2 else None    # prev page
         self.auxiliary_slot = page.output_slot               # blocks in original order
-        self.tertiary_slot = PageNeighborMap(page)             # neighbor map
+        self.tertiary_slot = neighbor_map_of(page)             # neighbor map
         self.option_slot: list[HeadingCandidate] = []         # output candidates
         self.measure_slot: set = set()           # set of block ids already pushed
 

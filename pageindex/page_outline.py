@@ -258,7 +258,7 @@ def _local_outline(pdf: str, tier: Optional[str],
 
     from .flash import page_index_flash
     from .utils import outline_headings, outline_text
-    tree = page_index_flash(pdf, summary=False, optimize=False, flat=True)
+    tree = page_index_flash(pdf)
     # Finding no structure, Flash titles each page "Page N": no headings
     outline = [] if tree.get("toc_source") == "pages" else [
         {"title": h["title"], "page": h["page"]}

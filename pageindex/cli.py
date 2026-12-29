@@ -11,7 +11,6 @@ from .errors import PageIndexAPIError
 def _add(arguments) -> int:
     from .client import PageIndexLocalClient
     client = PageIndexLocalClient(storage_path=arguments.storage_path,
-                                  index_model=arguments.index_model,
                                   outline=arguments.outline)
     collection_id = (None if arguments.collection is None
                      else _collection(client, arguments.collection))
@@ -70,17 +69,14 @@ def main(argv: "list[str] | None" = None) -> int:
     add = commands.add_parser(
         "add", help="index PDFs on this machine",
         description="Indexes PDFs and prints the name each is kept under. Only "
-                    "--index-model and --outline cloud need an API key, in the "
-                    "environment: the model provider's, and PAGEINDEX_API_KEY.")
+                    "--outline cloud needs an API key, PAGEINDEX_API_KEY in the "
+                    "environment.")
     add.add_argument("files", nargs="+", metavar="FILE")
     add.add_argument("--storage-path", default=".pageindex", metavar="DIR",
                      help="where to keep the documents (default: %(default)s)")
     add.add_argument("--collection", metavar="NAME",
                      help="the collection to add them to, made if there is none of that "
                           "name (default: none)")
-    add.add_argument("--index-model", metavar="MODEL",
-                     help="only if you want summaries: write them, and refine each "
-                          "outline, with this model, by its LiteLLM name")
     add.add_argument("--outline", choices=("local", "cloud"), default="local",
                      help="local: make outlines on this machine. cloud: send each PDF to "
                           "the PageIndex API, which charges by the page, for its outline, "

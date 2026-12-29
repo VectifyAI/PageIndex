@@ -6317,8 +6317,8 @@ def test_a_model_that_takes_no_pictures_is_sent_none(client, tmp_path, fake_mode
     of the picture instead."""
     from conftest import build_pdf
     monkeypatch.setattr("pageindex.local_api.LocalAPI._index_flash",
-                        lambda self, path: ([{"title": "Doc", "start_index": 1,
-                                              "end_index": 1}], "d"))
+                        lambda self, path: [{"title": "Doc", "start_index": 1,
+                                             "end_index": 1}])
     path = tmp_path / "report.pdf"
     path.write_bytes(build_pdf(["A chart"]))
     client.submit_document(str(path))

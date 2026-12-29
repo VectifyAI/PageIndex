@@ -7,8 +7,11 @@ into the JSON shape that ``run_pageindex.py`` writes.
 
 from __future__ import annotations
 
+import gc
 import json
 import re
+import threading
+from contextlib import contextmanager
 import unicodedata
 from io import BytesIO
 from pathlib import Path
@@ -119,12 +122,43 @@ def page_by_block_lookup(pages, block) -> Optional[PageView]:
 # --------------------------------------------------------------------------- #
 
 
+_gc_lock = threading.Lock()
+_gc_depth = 0
+_gc_was_on = False
+
+
+@contextmanager
+def _no_collection():
+    """No cyclic garbage collection while a run builds its few million small
+    objects: the collector would walk them over and over and find almost
+    nothing to free, about a third of the run's time. Reference counting still
+    frees them; the collector comes back on, for whatever cycles were made,
+    when the last overlapping run ends."""
+    global _gc_depth, _gc_was_on
+    with _gc_lock:
+        if _gc_depth == 0:
+            _gc_was_on = gc.isenabled()
+            gc.disable()
+        _gc_depth += 1
+    try:
+        yield
+    finally:
+        with _gc_lock:
+            _gc_depth -= 1
+            if _gc_depth == 0 and _gc_was_on:
+                gc.enable()
+
+
 def extract_toc(
     doc_handle: Union[str, Path, BytesIO],
     workers: Optional[int] = None,
-    use_embedded_toc: bool = True,
 ) -> dict:
-    """Run the full pipeline. Returns a dict shaped like:: { "doc_name": "...", "doc_title": "...", "structure": [ {"title": "...", "start_index": 1, "end_index": 3, "nodes": [...]}, ... ], "has_abstract_or_references_section": False } ``has_abstract_or_references_section`` is True when any TOP-LEVEL outline entry is an abstract-keyword heading or carries the prominent-heading flag (a references-keyword heading, plain or numbered). The valid-outline branch reports False. ``workers`` sets the process count for the per-page parallel parser: None = auto (CPU count), 1 forces the sequential path; output is identical either way. ``use_embedded_toc`` consumes the PDF's embedded bookmarks when trustworthy: deep bookmarks become the frame with the detected sections they lack grafted back in, coarse ones become the chapter frame with detected nodes re-hung under them, garbage ones are ignored. On by default; pass False for the pure detected structure. ``toc_source`` is always present: ``"detected"``, ``"bookmarks"``, or ``"hybrid"``. """
+    """Run the full pipeline. Returns a dict shaped like:: { "doc_name": "...", "doc_title": "...", "structure": [ {"title": "...", "start_index": 1, "end_index": 3}, ... ], "has_abstract_or_references_section": False, "page_texts": [...], "toc_source": "detected" }: the headings found in the page layout, all at one level, in reading order. ``has_abstract_or_references_section`` is True when an outline entry is an abstract-keyword heading or carries the prominent-heading flag (a references-keyword heading, plain or numbered). The valid-outline branch reports False. ``workers`` sets the process count for the per-page parallel parser: None = auto (CPU count), 1 forces the sequential path; output is identical either way."""
+    with _no_collection():
+        return _extract_toc(doc_handle, workers)
+
+
+def _extract_toc(doc_handle, workers):
     # ----- 1-4) Parse, per-page layout, document-level stats, block
     # clustering and reading order per page -----------------------------
     pages, doc_stats = build_pages(doc_handle, workers=workers)
@@ -271,11 +305,6 @@ def extract_toc(
         "page_texts": page_texts,
         "toc_source": "detected",
     }
-    if use_embedded_toc:
-        from .embedded_toc import apply_embedded_toc
-        result["structure"], result["toc_source"] = apply_embedded_toc(
-            structure, doc_handle, len(pages), page_texts=page_texts
-        )
     return result
 
 

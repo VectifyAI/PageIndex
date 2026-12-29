@@ -13,21 +13,6 @@ import pytest
 PDF = Path(__file__).parent.parent / "examples" / "documents" / "earthmover.pdf"
 
 
-def test_read_bookmarks_same_on_pdfium_4_and_5():
-    """Users may install pypdfium2 4.x or 5.x (floor >=4.30) — the bookmark
-    reader has one branch per major and both must yield the same entries.
-    The CI pdfium-4 leg runs this against the 4.x branch; everywhere else
-    it pins the 5.x branch to the same values."""
-    from pageindex.flash.embedded_toc import read_bookmarks
-
-    pdf = Path(__file__).parent.parent / "examples" / "documents" / "attention-residuals.pdf"
-    bookmarks = read_bookmarks(str(pdf))
-    assert len(bookmarks) == 22
-    assert bookmarks[0] == {"title": "Introduction", "level": 1, "page": 2}
-    assert bookmarks[2] == {"title": "Training Deep Networks via Residuals",
-                            "level": 2, "page": 3}
-
-
 @pytest.mark.skipif(int(version("pypdfium2").split(".")[0]) < 5,
                     reason="extraction is pinned to pdfium 5.x font-name semantics")
 def test_page_text_pins_pdfium5_semantics():
@@ -169,10 +154,9 @@ def test_composite_font_widths_read_both_w_forms():
         [0.5, 0.6, 0.8, 0.7, 0.7, 0.8])
 
 
-def test_optimize_full_keyless_reports_file_errors_first(tmp_path, monkeypatch):
+def test_keyless_flash_reports_file_errors_first(tmp_path, monkeypatch):
     """No credential pre-check: a bad path is a FileNotFoundError even
-    keyless (validation runs first), and the LLM-free spellings still run
-    end to end."""
+    keyless, and a PDF is indexed end to end without one."""
     from conftest import build_pdf
     from pageindex.flash import page_index_flash
     import litellm  # noqa: F401 — first import may load a .env; delenv after it
@@ -180,13 +164,11 @@ def test_optimize_full_keyless_reports_file_errors_first(tmp_path, monkeypatch):
     monkeypatch.delenv("CHATGPT_API_KEY", raising=False)
 
     with pytest.raises(FileNotFoundError):
-        page_index_flash(str(tmp_path / "missing.pdf"), summary=False)
+        page_index_flash(str(tmp_path / "missing.pdf"))
 
     pdf = tmp_path / "doc.pdf"
     pdf.write_bytes(build_pdf(["1 Introduction", "Body text"]))
-    result = page_index_flash(str(pdf), summary=False, optimize="merge")
-    assert "structure" in result
-    result = page_index_flash(str(pdf), summary=False, optimize=False)
+    result = page_index_flash(str(pdf))
     assert "structure" in result
 
 
@@ -367,8 +349,8 @@ def test_a_stream_can_be_indexed_again():
     from pageindex.flash import page_index_flash
 
     stream = BytesIO(build_pdf(["Hello"]))
-    first = page_index_flash(stream, summary=False, optimize=False)
-    assert page_index_flash(stream, summary=False, optimize=False) == first
+    first = page_index_flash(stream)
+    assert page_index_flash(stream) == first
 
 
 def test_unusable_fork_server_falls_back_to_spawned_workers(monkeypatch):
@@ -526,7 +508,8 @@ def test_forked_workers_leave_the_shared_memory_unwritten(collecting, tmp_path, 
         gc.enable()
     assert len(pages) == 12 and at_start == [False, False]
     workers = [p.read_text().split() for p in tmp_path.iterdir()]
-    assert len(workers) == 2 and all(int(n) > frozen and on == "True" for n, on in workers)
+    # Frozen, and not collecting: a worker's objects are short-lived and it ends.
+    assert len(workers) == 2 and all(int(n) > frozen and on == "False" for n, on in workers)
 
 
 @pytest.mark.parametrize("method", _worker_methods())
@@ -622,43 +605,6 @@ def test_unguarded_script_parses_parallel_without_reexecution(tmp_path, method):
     assert res.returncode == 0, res.stderr.decode()
     assert marker.read_text() == "ran\n"
     assert b"Traceback" not in res.stderr
-
-
-def test_optimize_wins_over_deprecated_optimize_expand(tmp_path, monkeypatch):
-    """Explicit optimize= beats optimize_expand; legacy True still honors it."""
-    from conftest import build_pdf
-    from pageindex.flash import page_index_flash
-    import litellm  # noqa: F401 — first import may load a .env; delenv after it
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.delenv("CHATGPT_API_KEY", raising=False)
-
-    pdf = tmp_path / "doc.pdf"
-    pdf.write_bytes(build_pdf(["1 Introduction", "Body text"]))
-    # explicit "merge" wins even when the deprecated flag says expand
-    with pytest.warns(DeprecationWarning):
-        result = page_index_flash(str(pdf), summary=False,
-                                  optimize="merge", optimize_expand=True)
-    assert "structure" in result
-    with pytest.warns(DeprecationWarning):
-        result = page_index_flash(str(pdf), summary=False,
-                                  optimize=True, optimize_expand=False)
-    assert "structure" in result
-    # optimize=None means unset ("full"), not off
-    from pageindex.flash import api as flash_api
-    seen = {}
-
-    def fake_optimize(structure, pages, do_expand, model, concurrency=None, summary_words=0):
-        seen["do_expand"] = do_expand
-        return {"merges": 0}
-
-    monkeypatch.setattr(flash_api, "_optimize", fake_optimize)
-    monkeypatch.setattr(flash_api, "extract_toc",
-                        lambda pdf, use_embedded_toc=True: {
-                            "structure": [{"title": "T", "start_index": 1,
-                                           "end_index": 1, "nodes": []}],
-                            "page_texts": ["body"]})
-    page_index_flash(str(pdf), summary=False, optimize=None)
-    assert seen["do_expand"] is True
 
 
 def test_lone_surrogate_from_broken_tounicode_is_replaced(monkeypatch):
@@ -758,73 +704,6 @@ def test_anonymous_main_overlapping_windows_restore(monkeypatch):
     assert main.__file__ == "sentinel-file"
 
 
-def test_optimize_full_skips_expand_without_page_texts(tmp_path, monkeypatch):
-    """A bookmark-only extraction (no page_texts) skips expand; merge still runs."""
-    from conftest import build_pdf
-    from pageindex.flash import api as flash_api
-
-    monkeypatch.setenv("OPENAI_API_KEY", "k")
-    calls = {}
-
-    def fake_optimize(structure, pages, do_expand, model, concurrency=None, summary_words=0):
-        calls["pages"] = pages
-        calls["do_expand"] = do_expand
-        return {"merges": 0}
-
-    monkeypatch.setattr(flash_api, "_optimize", fake_optimize)
-    monkeypatch.setattr(flash_api, "extract_toc",
-                        lambda pdf, use_embedded_toc=True: {
-                            "structure": [{"title": "T", "start_index": 1,
-                                           "end_index": 1, "nodes": []}]})
-    pdf = tmp_path / "doc.pdf"
-    pdf.write_bytes(build_pdf(["x"]))
-    result = flash_api.page_index_flash(str(pdf), summary=False)
-    assert calls == {"pages": [], "do_expand": False}
-    assert result["optimize"] == {"merges": 0}
-
-
-def test_optimize_full_skips_expand_on_textless_pages(tmp_path, monkeypatch):
-    """Scanned PDFs yield page_texts of empty strings; expand still skips —
-    proposals against empty text are all rejected, so the calls are waste."""
-    from conftest import build_pdf
-    from pageindex.flash import api as flash_api
-
-    monkeypatch.setenv("OPENAI_API_KEY", "k")
-    calls = {}
-
-    def fake_optimize(structure, pages, do_expand, model, concurrency=None, summary_words=0):
-        calls["do_expand"] = do_expand
-        return {"merges": 0}
-
-    monkeypatch.setattr(flash_api, "_optimize", fake_optimize)
-    monkeypatch.setattr(flash_api, "extract_toc",
-                        lambda pdf, use_embedded_toc=True: {
-                            "structure": [{"title": "T", "start_index": 1,
-                                           "end_index": 2, "nodes": []}],
-                            "page_texts": ["", ""]})
-    pdf = tmp_path / "doc.pdf"
-    pdf.write_bytes(build_pdf(["x"]))
-    result = flash_api.page_index_flash(str(pdf), summary=False)
-    assert calls == {"do_expand": False}
-    assert result["optimize"] == {"merges": 0}
-
-
-def test_optimize_expand_warning_names_the_behavior_change(tmp_path,
-                                                           monkeypatch):
-    """The deprecation must say the optimize pass now runs, not just that
-    the parameter was renamed."""
-    from conftest import build_pdf
-    from pageindex.flash import api as flash_api
-
-    monkeypatch.setattr(flash_api, "extract_toc",
-                        lambda pdf, use_embedded_toc=True: {"structure": []})
-    pdf = tmp_path / "doc.pdf"
-    pdf.write_bytes(build_pdf(["x"]))
-    with pytest.warns(DeprecationWarning, match="now runs"):
-        flash_api.page_index_flash(str(pdf), summary=False,
-                                   optimize_expand=False)
-
-
 # ── run_pageindex.py flash branch (twelfth review) ──
 
 SCRIPT = Path(__file__).resolve().parent.parent / "run_pageindex.py"
@@ -855,36 +734,17 @@ def _run_flash_cli(monkeypatch, tmp_path, argv, structure, toc_source=None):
     return captured
 
 
-def test_flash_cli_summary_model_follows_config_chain(monkeypatch, tmp_path):
-    """--model must not outrank a file-supplied summary_model: the flash
-    branch resolves through ConfigLoader's chain like the standard and
-    markdown branches, and like the --summary-model help promises."""
-    import pageindex.utils as U
-
-    cfg = tmp_path / "config.yaml"
-    cfg.write_text((Path(U.__file__).parent / "config.yaml").read_text()
-                   + "\nsummary_model: yaml-summary\n")
-    orig = U.ConfigLoader.__init__
-    monkeypatch.setattr(U.ConfigLoader, "__init__",
-                        lambda self, default_path=None: orig(self, str(cfg)))
-    captured = _run_flash_cli(
-        monkeypatch, tmp_path, ["--model", "cli-model"],
-        [{"title": "T", "start_index": 1, "end_index": 1}])
-    assert captured["summary_model"] == "yaml-summary"
-    assert captured["optimize_model"] == "yaml-summary"
-
-
-@pytest.mark.parametrize("argv, summary, optimize", [
-    ([], False, False),
-    (["--optimize", "merge"], False, "merge"),
-    (["--summary"], True, "full"),
-    (["--index-model", "m"], True, "full"),
-    (["--summary-max-words", "80"], True, "full"),
-    (["--index-model", "m", "--no-summary"], False, "full")])
-def test_flash_cli_uses_a_model_only_when_asked(monkeypatch, tmp_path, argv, summary, optimize):
-    captured = _run_flash_cli(monkeypatch, tmp_path, argv,
+def test_flash_cli_indexes_the_pdf_alone(monkeypatch, tmp_path):
+    captured = _run_flash_cli(monkeypatch, tmp_path, [],
                               [{"title": "T", "start_index": 1, "end_index": 1}])
-    assert (captured["summary"], captured["optimize"]) == (summary, optimize)
+    assert captured == {}
+
+
+@pytest.mark.parametrize("flag", ["--index-model", "--model", "--summary-model"])
+def test_flash_cli_takes_no_model(monkeypatch, tmp_path, flag):
+    with pytest.raises(ValueError, match=f"{flag} requires --md_path"):
+        _run_flash_cli(monkeypatch, tmp_path, [flag, "m"],
+                       [{"title": "T", "start_index": 1, "end_index": 1}])
 
 
 def test_flash_cli_outline_has_no_levels(monkeypatch, tmp_path):
@@ -1149,7 +1009,7 @@ def test_title_printed_again_with_its_opening_is_no_running_header(tmp_path):
 
 
 def test_heading_each_section_repeats_is_no_running_header(tmp_path):
-    """The same subheading at the same place under each section's own larger
+    """The same subheading at the same place after each section's own larger
     title, sections of four pages, is a heading, not a running header."""
     from pageindex.flash.main import extract_toc
 
@@ -1161,8 +1021,7 @@ def test_heading_each_section_repeats_is_no_running_header(tmp_path):
     pdf = tmp_path / "report.pdf"
     pdf.write_bytes(_layout_pdf(pages))
     outline = extract_toc(str(pdf))["structure"]
-    assert [(node["title"], [child["title"] for child in node.get("nodes", [])]) for node in outline] == [
-        (title, ["Governance"]) for title in titles]
+    assert [node["title"] for node in outline] == [name for title in titles for name in (title, "Governance")]
 
 
 @pytest.mark.parametrize("cover", [["SKYLARK HOLDINGS INC.", "Fiscal year ended December 31, 2022"],
@@ -1201,8 +1060,8 @@ def test_section_title_under_the_contents_link_still_opens_its_section(tmp_path,
                                  ("Statements of Operations", _body("operations"), link),
                                  *[("", [("bold", note), *_body(note)], link, ("bold", notes_title)) for note in notes],
                                  ("Controls and Procedures", _body("controls"), link)]))
-    section = next(node for node in extract_toc(str(pdf))["structure"] if node["title"] == notes_title)
-    assert [node["title"] for node in section["nodes"]] == notes
+    titles = [node["title"] for node in extract_toc(str(pdf))["structure"]]
+    assert titles == ["Balance Sheets", "Statements of Operations", notes_title, *notes, "Controls and Procedures"]
 
 
 @pytest.mark.parametrize("figure", ["", "20.5% Share of restructured debt"])
@@ -1284,8 +1143,8 @@ def test_lone_19_pulls_in_no_20(tmp_path):
                                  ("Market Overview", _body("market")), ("Search Engines", _body("search engines")),
                                  ("Vector Search", _body("vector search") + timeline), ("Customers", _body("customers")),
                                  ("Appendix", appendix)]))
-    vector_search = next(node for node in extract_toc(str(pdf))["structure"] if node["title"] == "Vector Search")
-    assert [node["title"] for node in vector_search["nodes"]] == ["19 Online GPU search"]
+    titles = [node["title"] for node in extract_toc(str(pdf))["structure"]]
+    assert titles[titles.index("Vector Search") + 1:titles.index("Customers")] == ["19 Online GPU search"]
 
 
 def test_numbering_continues_only_up_to_the_next_section(tmp_path):
@@ -1310,7 +1169,7 @@ def test_numbering_continues_only_up_to_the_next_section(tmp_path):
 
 def test_slide_built_up_step_by_step_is_one_section(tmp_path):
     """A slide built up over pages repeats the page before and adds to it: a
-    heading it repeats continues its section, so each heading is one node, on
+    heading it repeats continues its section, so each heading is one entry, on
     the page it first appears."""
     from pageindex.flash.main import extract_toc
 
@@ -1328,9 +1187,8 @@ def test_slide_built_up_step_by_step_is_one_section(tmp_path):
                                             for n in range(1, 6)]) for title in slides]], landscape=True))
     structure = extract_toc(str(pdf))["structure"]
     assert [(node["title"], node["start_index"]) for node in structure] == [
-        ("How Search Works", 2), *[(title, page) for page, title in enumerate(slides, 5)]]
-    assert [(node["title"], node["start_index"]) for node in structure[0]["nodes"]] == [
-        ("Preprocessing Stage", 2), ("Query Stage", 3)]
+        ("How Search Works", 2), ("Preprocessing Stage", 2), ("Query Stage", 3),
+        *[(title, page) for page, title in enumerate(slides, 5)]]
 
 
 def test_body_paragraph_repeated_on_a_built_up_page_is_no_new_body_text(tmp_path, monkeypatch):
@@ -1388,24 +1246,6 @@ def test_title_printed_again_on_the_next_slides_continues_its_section(tmp_path, 
     assert (series_node["start_index"], series_node["end_index"], series_node.get("nodes", [])) == (6, 8, [])
 
 
-def test_bookmark_title_printed_a_page_after_its_target_is_no_child():
-    """A bookmark can target the page before its title is printed: a detected
-    heading with exactly the bookmark's title on the next page is the
-    bookmark's own heading, not a child of it, while another title there
-    stays a child, and so does one that only ends with the bookmark's title
-    (that looser match counts on the bookmark's own page only)."""
-    from pageindex.flash.embedded_toc import merge_bookmark_tree
-
-    entries = [{"title": "Overview", "level": 1, "page": 1}, {"title": "Declarations", "level": 1, "page": 5},
-               {"title": "Appendix", "level": 1, "page": 9}]
-    detected = [{"title": "Declarations", "start_index": 6, "end_index": 8, "nodes": []},
-                {"title": "Signatures", "start_index": 7, "end_index": 8, "nodes": []},
-                {"title": "A. Appendix", "start_index": 10, "end_index": 10, "nodes": []}]
-    tree = {node["title"]: node for node in merge_bookmark_tree(detected, entries, 10)}
-    assert [child["title"] for child in tree["Declarations"]["nodes"]] == ["Signatures"]
-    assert [child["title"] for child in tree["Appendix"]["nodes"]] == ["A. Appendix"]
-
-
 def test_toc_source_is_always_present(tmp_path):
     """The pure-detected path (no bookmark pass) labels its result too, so
     callers can rely on the key."""
@@ -1415,8 +1255,7 @@ def test_toc_source_is_always_present(tmp_path):
     pdf.write_bytes(_layout_pdf([("Mission", ["The launch is named Skylark."]),
                                  ("Budget", ["The budget is 420 euros."]),
                                  ("Team", ["The lead is Ada."])]))
-    result = page_index_flash(str(pdf), summary=False, optimize=False,
-                              use_embedded_toc=False)
+    result = page_index_flash(str(pdf))
     assert result["toc_source"] == "detected"
     assert [node["title"] for node in result["structure"]] == [
         "Preface", "Budget", "Team"]
@@ -1430,7 +1269,7 @@ def test_no_hierarchy_falls_back_to_page_nodes(tmp_path):
     pdf = tmp_path / "two.pdf"
     pdf.write_bytes(_layout_pdf([("Mission", ["The launch is named Skylark."]),
                                  ("Budget", ["The budget is 420 euros."])]))
-    result = page_index_flash(str(pdf), summary=False, optimize=False)
+    result = page_index_flash(str(pdf))
     assert result["toc_source"] == "pages"
     assert result["structure"] == [
         {"title": "Page 1", "node_id": "0000", "start_index": 1, "end_index": 1},
@@ -1439,22 +1278,16 @@ def test_no_hierarchy_falls_back_to_page_nodes(tmp_path):
     assert "page_texts" not in result
 
 
-def test_flat_fallback_over_limit_skips_model_passes(tmp_path, monkeypatch):
-    """A flat tree larger than the managed pipelines accept is returned
-    unsummarized: neither optimize nor summary may spend model calls on it."""
+def test_flat_fallback_over_limit_is_returned_as_page_nodes(tmp_path, monkeypatch):
+    """A flat tree larger than the managed pipelines accept is still returned,
+    one node per page, for the caller to refuse."""
     from conftest import build_pdf
     from pageindex.flash import api as flash_api
 
     monkeypatch.setattr(flash_api, "FLAT_TREE_MAX_NODES", 2)
-    monkeypatch.setattr(flash_api, "_optimize", lambda *a, **k: pytest.fail(
-        "optimize ran on a refused flat tree"))
-    monkeypatch.setattr(flash_api, "_summarize", lambda *a, **k: pytest.fail(
-        "summary ran on a refused flat tree"))
-    monkeypatch.setattr(flash_api, "_optimize_and_summarize", lambda *a, **k: pytest.fail(
-        "optimize and summary ran on a refused flat tree"))
     pdf = tmp_path / "letter.pdf"
     pdf.write_bytes(build_pdf(["Alpha body", "Beta body", "Gamma body"]))
-    result = flash_api.page_index_flash(str(pdf), summary=True, summary_model="m")
+    result = flash_api.page_index_flash(str(pdf))
     assert result["toc_source"] == "pages"
     assert [node["title"] for node in result["structure"]] == [
         "Page 1", "Page 2", "Page 3"]
@@ -1469,7 +1302,7 @@ def test_textless_pdf_is_unreadable(tmp_path):
 
     pdf = tmp_path / "scan.pdf"
     pdf.write_bytes(build_pdf(["", ""]))
-    result = page_index_flash(str(pdf), summary=False, optimize=False)
+    result = page_index_flash(str(pdf))
     assert result["structure"] == []
     assert result["toc_source"] == "unreadable"
 
@@ -1502,7 +1335,7 @@ def test_page_fallback_covers_every_page(tmp_path):
 
     pdf = tmp_path / "sparse.pdf"
     pdf.write_bytes(build_pdf(["", "Alpha body", "", "Delta body"]))
-    result = page_index_flash(str(pdf), summary=False, optimize=False)
+    result = page_index_flash(str(pdf))
     assert result["toc_source"] == "pages"
     assert [(n["title"], n["start_index"], n["end_index"])
             for n in result["structure"]] == [
@@ -1518,7 +1351,7 @@ def test_page_nodes_are_leaves(tmp_path):
 
     pdf = tmp_path / "flat.pdf"
     pdf.write_bytes(build_pdf(["Alpha body", "Beta body"]))
-    structure = page_index_flash(str(pdf), summary=False, optimize=False)["structure"]
+    structure = page_index_flash(str(pdf))["structure"]
     assert [n["title"] for n in get_leaf_nodes(structure)] == ["Page 1", "Page 2"]
 
 
@@ -1538,7 +1371,7 @@ def test_every_page_is_in_a_node(tmp_path):
         document = pdfium.PdfDocument(str(pdf))
         pages = len(document)
         document.close()
-        structure = page_index_flash(str(pdf), summary=False, optimize=False)["structure"]
+        structure = page_index_flash(str(pdf))["structure"]
         covered = {page for node in structure
                    for page in range(node["start_index"], node["end_index"] + 1)}
         assert covered == set(range(1, pages + 1)), pdf.name
@@ -1550,19 +1383,9 @@ def test_every_page_is_in_a_node(tmp_path):
         assert first["node_id"] == "0001", pdf.name
 
 
-def test_preface_page_is_retrievable(tmp_path, monkeypatch):
-    """The page a late-starting hierarchy skips reaches the client's tree text."""
-    import pageindex.utils
+def test_preface_page_is_retrievable(tmp_path):
+    """The page a late-starting outline skips reaches the client's tree text."""
     from pageindex import PageIndexClient
-    from pageindex.flash import api as flash_api
-
-    async def no_summary(*args, **kwargs):
-        return None
-    monkeypatch.setattr(flash_api, "_optimize", lambda *a, **k: {"merges": 0})
-    monkeypatch.setattr(flash_api, "_summarize", no_summary)
-    monkeypatch.setattr(flash_api, "_optimize_and_summarize", no_summary)
-    monkeypatch.setattr(pageindex.utils, "llm_completion",
-                        lambda model, prompt, **kw: "A memo.")
     pdf = tmp_path / "memo.pdf"
     pdf.write_bytes(_layout_pdf([("Mission", ["The launch is named Skylark."]),
                                  ("Budget", ["The budget is 420 euros."]),
@@ -1581,7 +1404,7 @@ def test_non_latin_document_is_indexed(name):
     from pageindex.flash import page_index_flash
     from pageindex.flash.api import flash_rejection_reason
 
-    result = page_index_flash(str(FLASH_DATA / name), summary=False, optimize=False)
+    result = page_index_flash(str(FLASH_DATA / name))
     assert result["structure"]
     assert flash_rejection_reason(result) is None
 
@@ -1589,7 +1412,7 @@ def test_non_latin_document_is_indexed(name):
 def test_japanese_headings_are_kept():
     from pageindex.flash.main import extract_toc
 
-    result = extract_toc(str(FLASH_DATA / "ja_report.pdf"), use_embedded_toc=False)
+    result = extract_toc(str(FLASH_DATA / "ja_report.pdf"))
     assert [n["title"] for n in result["structure"]] == [
         "財務ハイライト", "リスク要因", "今後の見通し"]
 
@@ -1597,8 +1420,7 @@ def test_japanese_headings_are_kept():
 def test_cross_script_headings_are_kept():
     from pageindex.flash.main import extract_toc
 
-    result = extract_toc(str(FLASH_DATA / "zh_body_en_headings.pdf"),
-                         use_embedded_toc=False)
+    result = extract_toc(str(FLASH_DATA / "zh_body_en_headings.pdf"))
     assert [n["title"] for n in result["structure"]] == [
         "Financial Review", "Risk Factors", "Business Outlook"]
 
@@ -1607,7 +1429,7 @@ def test_cross_script_headings_are_kept():
 def test_non_latin_headings_are_detected(name):
     from pageindex.flash.main import extract_toc
 
-    result = extract_toc(str(FLASH_DATA / name), use_embedded_toc=False)
+    result = extract_toc(str(FLASH_DATA / name))
     assert result["toc_source"] == "detected"
     assert len(result["structure"]) == 3
 
@@ -1618,24 +1440,6 @@ def test_landscape_deck_title_is_the_slide_heading(tmp_path):
     pdf = tmp_path / "deck.pdf"
     pdf.write_bytes(_deck_pdf())
     assert extract_toc(str(pdf))["doc_title"] == DECK_TITLES[0]
-
-
-def test_flash_cli_summary_concurrency_reaches_the_indexer(monkeypatch, tmp_path):
-    captured = _run_flash_cli(monkeypatch, tmp_path, ["--summary-concurrency", "8"],
-                              [{"title": "A", "start_index": 1, "end_index": 1}])
-    assert captured["summary_concurrency"] == 8
-
-
-def test_flash_cli_summary_max_words_reaches_the_indexer(monkeypatch, tmp_path):
-    captured = _run_flash_cli(monkeypatch, tmp_path, ["--summary-max-words", "80"],
-                              [{"title": "A", "start_index": 1, "end_index": 1}])
-    assert captured["summary_max_words"] == 80
-
-
-def test_flash_cli_summary_reasoning_effort_reaches_the_indexer(monkeypatch, tmp_path):
-    captured = _run_flash_cli(monkeypatch, tmp_path, ["--summary-reasoning-effort", "low"],
-                              [{"title": "A", "start_index": 1, "end_index": 1}])
-    assert captured["summary_reasoning_effort"] == "low"
 
 
 def test_cli_has_no_mode_but_flash(monkeypatch, tmp_path):

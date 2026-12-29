@@ -45,9 +45,9 @@ def local_client(tmp_path):
 
 @pytest.fixture
 def stub_index(local_client, monkeypatch):
-    """Documents are given STRUCTURE for an outline, and a description."""
-    monkeypatch.setattr(local_client._api, "_index_flash", lambda path: (
-        json.loads(json.dumps(STRUCTURE)), "A test document."))
+    """Documents are given STRUCTURE for an outline."""
+    monkeypatch.setattr(local_client._api, "_index_flash",
+                        lambda path: json.loads(json.dumps(STRUCTURE)))
 
 
 @pytest.fixture
@@ -75,11 +75,6 @@ def test_a_key_that_no_request_can_send_is_refused_unquoted(arguments):
     assert api._headers() == {"api_key": "pi-SECRET-123"}
 
 
-def test_cloud_rejects_local_args():
-    with pytest.raises(PageIndexAPIError, match="model, summary_model"):
-        PageIndexClient(api_key="k", model="m", summary_model="s")
-
-
 def test_local_client_does_not_touch_disk(tmp_path):
     storage = tmp_path / "store"
     PageIndexClient(storage_path=str(storage))
@@ -102,32 +97,22 @@ def test_retrieve_model_stays_as_configured(tmp_path):
 
 
 def test_model_resolution_covers_every_generation(tmp_path):
-    """New names win over old, specific over general, ``model`` sets every
-    role, and the built-in defaults close each chain. One row per released
-    surface: 0.2.8 (model only), 0.3.0.dev (model + retrieve_model),
-    0.2.10.dev (all three legacy names), the current pair, plus the
-    umbrella and mixed forms. An index model that is not used is not named."""
-    from pageindex.utils import DEFAULT_CHAT_MODEL, DEFAULT_INDEX_MODEL
+    """New names win over old, and the built-in default closes the chain. One
+    row per released surface: 0.2.8 (model only), 0.3.0.dev (model +
+    retrieve_model), the current name. No client has an index model."""
+    from pageindex.utils import DEFAULT_CHAT_MODEL
     cases = [
-        ({}, None, None, DEFAULT_CHAT_MODEL),
-        ({"chat_model": "c"}, None, None, "c"),
-        ({"optimize": "full"},
-         DEFAULT_INDEX_MODEL, DEFAULT_INDEX_MODEL, DEFAULT_CHAT_MODEL),
-        ({"model": "m"}, "m", "m", "m"),
-        ({"model": "m", "retrieve_model": "r"}, "m", "m", "r"),
-        ({"model": "m", "summary_model": "s", "retrieve_model": "r"},
-         "m", "s", "r"),
-        ({"index_model": "i", "chat_model": "c"}, "i", "i", "c"),
-        ({"model": "m", "index_model": "i"}, "i", "i", "m"),
-        ({"summary_model": "s"},
-         DEFAULT_INDEX_MODEL, "s", DEFAULT_CHAT_MODEL),
+        ({}, DEFAULT_CHAT_MODEL),
+        ({"chat_model": "c"}, "c"),
+        ({"model": "m"}, "m"),
+        ({"model": "m", "retrieve_model": "r"}, "r"),
     ]
-    for kwargs, index, summary, chat in cases:
+    for kwargs, chat in cases:
         client = PageIndexClient(storage_path=str(tmp_path / "s"), **kwargs)
-        assert (client.index_model, client.model) == (index, index), kwargs
-        assert client.summary_model == summary, kwargs
         assert client.chat_model == chat, kwargs
         assert client.retrieve_model == client.chat_model, kwargs
+        for gone in ("index_model", "summary_model", "model"):
+            assert not hasattr(client, gone), (kwargs, gone)
 
 
 def test_explicit_mode_clients(tmp_path, monkeypatch):
@@ -148,7 +133,7 @@ def test_explicit_mode_clients(tmp_path, monkeypatch):
         PageIndexCloudClient("")
 
     local = PageIndexLocalClient(model="m", storage_path=str(tmp_path / "s"))
-    assert local.model == "m" and isinstance(local, PageIndexClient)
+    assert local.chat_model == "m" and isinstance(local, PageIndexClient)
     with pytest.raises(TypeError):
         PageIndexLocalClient("k")
 
@@ -184,11 +169,8 @@ def test_local_pinned_class_takes_index_slot(tmp_path, monkeypatch):
     vocabulary it already takes flat; a cloud index= is refused in the
     class's name, never a cloud client."""
     from pageindex import PageIndexLocalClient
-    client = PageIndexLocalClient(
-        index={"model": "i", "storage_path": str(tmp_path / "a")})
-    assert client.index_model == "i"
+    client = PageIndexLocalClient(index={"storage_path": str(tmp_path / "a")})
     assert client.storage_path == str(tmp_path / "a")
-    assert PageIndexLocalClient(index="i").index_model == "i"
     # The mode= disagreement fires before any environment read.
     monkeypatch.setattr("pageindex.client._env_cloud_key", lambda *a: (
         pytest.fail("environment read before the mode cross-check")))
@@ -206,7 +188,7 @@ def test_cloud_pinned_class_takes_index_slot(monkeypatch):
     assert PageIndexCloudClient(index={"api_key": "k"}).api_key == "k"
     monkeypatch.setenv("PAGEINDEX_API_KEY", "pi-env")
     assert PageIndexCloudClient(index="cloud").api_key == "pi-env"
-    for local in ("local", "i-model", {"model": "m"}, {"storage_path": "/x"}):
+    for local in ("local", {"storage_path": "/x"}):
         with pytest.raises(PageIndexAPIError,
                            match="PageIndexCloudClient pins cloud documents"):
             PageIndexCloudClient(index=local)
@@ -285,24 +267,14 @@ def test_mode_words_normalize_like_the_label(monkeypatch):
     assert not PageIndexClient(api_key="k", chat={"mode": "Cloud"})._local_chat
 
 
-def test_cloud_index_args_still_rejected():
-    with pytest.raises(PageIndexAPIError, match="index_model"):
-        PageIndexClient(api_key="k", index_model="m")
-    # ``model`` claims both sides, so the index side rejects it — the
-    # error points at the chat-side spelling that stays available.
-    with pytest.raises(PageIndexAPIError, match="stay yours"):
-        PageIndexClient(api_key="k", model="m")
-
-
 def test_index_slot_spellings(tmp_path, monkeypatch):
-    client = PageIndexClient(index="i-model")
-    assert client.index_model == "i-model" and client._local_chat
-    assert not hasattr(client, "api_key")
+    client = PageIndexClient(index="local")
+    assert client._local_chat and not hasattr(client, "api_key")
+    # A local outline is made without a model, so no model name is an index.
+    with pytest.raises(PageIndexAPIError, match='is not "cloud" or "local"'):
+        PageIndexClient(index="i-model")
 
-    full = PageIndexClient(index={"model": "i", "summary_model": "s",
-                                  "backend": {"api_key": "b"},
-                                  "storage_path": str(tmp_path / "s")})
-    assert (full.index_model, full.summary_model) == ("i", "s")
+    full = PageIndexClient(index={"storage_path": str(tmp_path / "s")})
     assert full.storage_path == str(tmp_path / "s")
 
     inline = PageIndexClient(index={"api_key": "pi-k"})
@@ -329,12 +301,12 @@ def test_storage_says_where_documents_live(tmp_path, monkeypatch):
     assert PageIndexClient(storage="cloud", mode="cloud").api_key == "pi-env"
 
     folder = tmp_path / "s"
-    for client in (PageIndexClient(storage=str(folder), index="i", chat="openai/m"),
-                   PageIndexClient(storage=folder, index={"model": "i"}),
-                   PageIndexClient(storage=str(folder), index_model="i"),
-                   PageIndexLocalClient(storage=str(folder), index="i")):
+    for client in (PageIndexClient(storage=str(folder), index="local", chat="openai/m"),
+                   PageIndexClient(storage=folder, index={"mode": "local"}),
+                   PageIndexClient(storage=str(folder)),
+                   PageIndexLocalClient(storage=str(folder), index="local")):
         assert str(client.storage_path) == str(folder)
-        assert client.index_model == "i" and not hasattr(client, "api_key")
+        assert not hasattr(client, "api_key")
     monkeypatch.chdir(tmp_path)
     assert PageIndexClient(storage="local").storage_path == PageIndexClient().storage_path
     # A folder that is itself named cloud stays reachable.
@@ -350,8 +322,7 @@ def test_storage_refuses_what_disagrees_with_it(monkeypatch):
             ({"storage": "cloud", "mode": "local"}, 'mode="local" disagrees with storage="cloud"'),
             ({"storage": "./x", "mode": "cloud"}, 'mode="cloud" disagrees with storage="./x"'),
             ({"storage": "./x", "index": "cloud"}, 'storage="./x" disagrees with index='),
-            ({"storage": "cloud", "index": "i"}, 'storage="cloud" disagrees with index='),
-            ({"storage": "cloud", "api_key": "k", "index_model": "i"}, "nothing to configure"),
+            ({"storage": "cloud", "index": "local"}, 'storage="cloud" disagrees with index='),
             ({"storage": "./x", "storage_path": "./y"}, "use storage="),
             ({"storage": "./x", "index": {"storage_path": "./y"}}, "use storage="),
             ({"storage": "./x", "chat": "cloud"}, 'and drop storage="./x"'),
@@ -372,17 +343,15 @@ def _search_key(client):
 
 
 @pytest.mark.parametrize("local", [
-    {"storage": "local"}, {"storage": "./x"}, {"storage": "./x", "index": "i"},
-    {"storage_path": "./x"}, {"storage_path": "./x", "index_model": "i"},
-    {"mode": "local"}, {"mode": " Local ", "index_model": "i"}, {"index": "local"},
-    {"index": {"mode": "local"}}, {"index": {"storage_path": "./x", "model": "i"}}])
+    {"storage": "local"}, {"storage": "./x"}, {"storage": "./x", "index": "local"},
+    {"storage_path": "./x"}, {"mode": "local"}, {"mode": " Local "}, {"index": "local"},
+    {"index": {"mode": "local"}}, {"index": {"storage_path": "./x"}}])
 def test_a_key_beside_any_word_of_local_is_only_for_relevance_search(local):
     client = PageIndexClient("k", **local)
     assert _search_key(client) == "k" and not hasattr(client, "api_key")
     without = PageIndexClient(**local)
     assert _search_key(without) is None
-    assert (client.storage_path, client.index_model) == (
-        without.storage_path, without.index_model)
+    assert client.storage_path == without.storage_path
 
 
 def test_which_search_a_local_library_gets(monkeypatch):
@@ -410,6 +379,29 @@ def test_base_url_goes_with_a_key_from_the_environment(monkeypatch):
     monkeypatch.setenv("PAGEINDEX_API_KEY", "pi-env")
     client = PageIndexClient(base_url="https://api.example/")
     assert client._api._search_api.BASE_URL == "https://api.example"
+
+
+@pytest.mark.parametrize("arg", ["index_model", "summary_model", "summary_max_words",
+                                 "summary_concurrency", "summary_reasoning_effort",
+                                 "use_embedded_toc", "optimize", "index_backend"])
+def test_the_index_side_names_no_model(arg):
+    """A local outline is made without a model, a cloud one by the PageIndex
+    pipeline: no index-side model or summary argument is taken, on either side."""
+    from pageindex import PageIndexLocalClient
+    with pytest.raises(TypeError, match=arg):
+        PageIndexClient(api_key="k", **{arg: "x"})
+    with pytest.raises(TypeError, match=arg):
+        PageIndexLocalClient(**{arg: "x"})
+    with pytest.raises(PageIndexAPIError, match="a local outline is made without a model"):
+        PageIndexClient(index="gpt-4o")
+
+
+def test_model_names_the_chat_model_on_either_side(tmp_path):
+    from pageindex import PageIndexLocalClient
+    assert PageIndexClient(api_key="k", model="m").chat_model == "m"
+    assert PageIndexLocalClient(storage_path=str(tmp_path / "s"), model="m").chat_model == "m"
+    with pytest.raises(PageIndexAPIError, match="model= names the chat model"):
+        PageIndexClient(api_key="k", model="m", chat="n")
 
 
 def test_cloud_documents_have_relevance_search_only():
@@ -470,14 +462,13 @@ def test_chat_slot_spellings():
 def test_slot_flat_equivalence(tmp_path):
     """The slots are the grouped spelling of the flat arguments — same
     names, same resolution."""
-    flat = PageIndexClient(index_model="i", chat_model="c",
+    flat = PageIndexClient(chat_model="c",
                            chat_backend={"k": 1},
                            storage_path=str(tmp_path / "a"))
     slot = PageIndexClient(
-        index={"model": "i", "storage_path": str(tmp_path / "a")},
+        index={"storage_path": str(tmp_path / "a")},
         chat={"model": "c", "backend": {"k": 1}})
-    for attr in ("model", "index_model", "summary_model", "chat_model",
-                 "chat_backend", "storage_path", "_local_chat"):
+    for attr in ("chat_model", "chat_backend", "storage_path", "_local_chat"):
         assert getattr(flat, attr) == getattr(slot, attr), attr
 
 
@@ -492,8 +483,7 @@ def test_slots_take_any_mapping():
 
 def test_same_side_double_spelling_rejected():
     for kwargs in ({"api_key": "k", "index": {"api_key": "k"}},
-                   {"index": "m", "index_model": "m"},
-                   {"index": "m", "storage_path": "/x"},
+                   {"index": "local", "storage_path": "/x"},
                    {"chat": "m", "chat_model": "m"}):
         with pytest.raises(PageIndexAPIError, match="two spellings"):
             PageIndexClient(**kwargs)
@@ -503,7 +493,7 @@ def test_same_side_double_spelling_rejected():
 
 def test_slot_validation_errors(monkeypatch):
     for bad, msg in [({}, "empty dict"),
-                     ({"api_key": "k", "model": "m"}, "mixes cloud and local"),
+                     ({"api_key": "k", "storage_path": "/x"}, "mixes cloud and local"),
                      ({"nope": 1}, "Unknown index keys"),
                      ({"api_key": ""}, "non-empty string")]:
         with pytest.raises(PageIndexAPIError, match=msg):
@@ -515,7 +505,7 @@ def test_slot_validation_errors(monkeypatch):
         PageIndexClient(index=5)
     with pytest.raises(PageIndexAPIError, match="string or a dict"):
         PageIndexClient(chat=5)
-    with pytest.raises(PageIndexAPIError, match="empty string"):
+    with pytest.raises(PageIndexAPIError, match='is not "cloud" or "local"'):
         PageIndexClient(index="  ")
     with pytest.raises(PageIndexAPIError, match="empty string"):
         PageIndexClient(chat=" ")
@@ -651,7 +641,6 @@ def test_empty_values_refused_never_silent():
     for kwargs in ({"chat_model": ""}, {"chat_model": " "},
                    {"retrieve_model": ""},
                    {"chat_backend": {}}, {"model": ""},
-                   {"index_model": ""}, {"index_backend": {}},
                    {"storage_path": ""}):
         with pytest.raises(PageIndexAPIError, match="configures nothing"):
             PageIndexClient(**kwargs)
@@ -670,26 +659,20 @@ def test_empty_values_refused_never_silent():
     with pytest.raises(PageIndexAPIError, match="empty dict"):
         PageIndexClient(api_key="pi-k", chat={"model": None})
     with pytest.raises(PageIndexAPIError, match="empty dict"):
-        PageIndexClient(index={"model": None})
+        PageIndexClient(index={"storage_path": None})
 
 
 def test_model_umbrella_names_split_for_slots(tmp_path):
-    """model= sets both roles, so no slot can absorb it — the error
-    teaches a rewrite that works: the model inside the slot, the flat
-    role name for the other side."""
+    """model= is another name for chat_model, so it cannot sit beside chat=;
+    beside index= it is the chat model all the same."""
     for kwargs in ({"model": "m", "chat": {"backend": {"base_url": "u"}}},
-                   {"model": "m", "index": {"storage_path": "/x"}},
                    {"model": "m", "chat": "c"}):
-        with pytest.raises(PageIndexAPIError,
-                           match="name the model inside the slot"):
+        with pytest.raises(PageIndexAPIError, match="names the chat model"):
             PageIndexClient(**kwargs)
-    # Following the remedy constructs a working client.
-    client = PageIndexClient(
-        index={"model": "m", "storage_path": str(tmp_path)}, chat_model="m")
-    assert client.index_model == client.chat_model == "m"
-    client = PageIndexClient(
-        index_model="m", chat={"model": "m", "backend": {"base_url": "u"}})
-    assert client.index_model == client.chat_model == "m"
+    client = PageIndexClient(model="m", index={"storage_path": str(tmp_path)})
+    assert client.chat_model == "m"
+    client = PageIndexClient(chat={"model": "m", "backend": {"base_url": "u"}})
+    assert client.chat_model == "m"
 
 
 def test_post_construction_chat_model_switches_whole_client():
@@ -726,20 +709,15 @@ def test_argument_type_errors_are_pageindex_errors():
                         ({"chat": {"backend": "x"}},
                          r'chat\["backend"\] must be a dict'),
                         ({"chat_backend": "x"}, "chat_backend must be a dict"),
-                        ({"chat_model": 5}, "chat_model must be a str"),
-                        ({"index_backend": ["x"]},
-                         "index_backend must be a dict")):
+                        ({"chat_model": 5}, "chat_model must be a str")):
         with pytest.raises(PageIndexAPIError, match=msg):
             PageIndexClient(**kwargs)
 
 
 def test_strings_are_stripped_in_every_spelling():
-    for client in (PageIndexClient(index=" i-model ", chat=" openai/m "),
-                   PageIndexClient(index={"model": " i-model "},
-                                   chat={"model": " openai/m "}),
-                   PageIndexClient(index_model=" i-model ",
-                                   chat_model=" openai/m ")):
-        assert client.index_model == "i-model"
+    for client in (PageIndexClient(index=" local ", chat=" openai/m "),
+                   PageIndexClient(chat={"model": " openai/m "}),
+                   PageIndexClient(chat_model=" openai/m ")):
         assert client.chat_model == "openai/m"
 
 
@@ -792,36 +770,8 @@ def test_a_kept_tree_keeps_each_index_self_consistent(local_client, tmp_path,
         ("Alpha", 2, 2, "alpha"), ("Beta", 3, 3, "beta")]
 
 
-def test_flash_description_reads_only_the_top_level(tmp_path, monkeypatch):
-    """A parent's summary already covers its subtree, so the description
-    prompt carries the top level alone."""
-    from conftest import build_pdf
-    local_client = PageIndexClient(storage_path=str(tmp_path / "store"), index_model="m")
-    pdf = tmp_path / "report.pdf"
-    pdf.write_bytes(build_pdf(["Alpha body", "Beta body"]))
-    structure = [{"title": "Report", "start_index": 1, "end_index": 2,
-                  "summary": "report summary",
-                  "nodes": [{"title": "Alpha", "start_index": 1, "end_index": 2,
-                             "summary": "alpha summary"}]}]
-    monkeypatch.setattr(pageindex.flash, "page_index_flash",
-                        lambda pdf, **kw: {"structure": structure})
-    prompts = []
-    monkeypatch.setattr(pageindex.utils, "llm_completion",
-                        lambda model, prompt, **kw: prompts.append(prompt) or "d")
-    local_client.submit_document(str(pdf), mode="flash")
-    assert len(prompts) == 1
-    assert "report summary" in prompts[0] and "alpha summary" not in prompts[0]
-
-
-@pytest.mark.parametrize("settings, uses_model", [
-    ({}, False), ({"chat_model": "c"}, False), ({"use_embedded_toc": False}, False),
-    ({"optimize": "merge"}, False),
-    ({"index_model": "m"}, True), ({"model": "m"}, True), ({"summary_model": "m"}, True),
-    ({"optimize": "full"}, True), ({"summary_max_words": 80}, True),
-    ({"summary_concurrency": 4}, True), ({"summary_reasoning_effort": "low"}, True),
-    ({"index_backend": {"api_key": "k"}}, True)])
-def test_flash_indexing_calls_a_model_only_when_one_is_named_or_set_up(
-        tmp_path, monkeypatch, settings, uses_model):
+@pytest.mark.parametrize("settings", [{}, {"chat_model": "c"}, {"model": "m"}])
+def test_flash_indexing_calls_no_model(tmp_path, monkeypatch, settings):
     from conftest import build_pdf
     pdf = tmp_path / "long.pdf"
     pdf.write_bytes(build_pdf([[(72, 740 - 14 * i, 10, f"{fruit} line {i} " * 6) for i in range(45)]
@@ -837,53 +787,9 @@ def test_flash_indexing_calls_a_model_only_when_one_is_named_or_set_up(
     client = PageIndexClient(storage_path=str(tmp_path / "store"), **settings)
     doc_id = client.submit_document(str(pdf))["doc_id"]
     tree = client._api.get_tree(doc_id)
-    assert tree and bool(called) == uses_model
-    assert all(("summary" in node) == uses_model for node in tree)
-    assert client.get_document(doc_id)["description"] == ("d" if uses_model else None)
-
-
-def test_local_submit_reports_the_indexing_token_usage(tmp_path, monkeypatch):
-    """Every model call of one submit, async summaries and the sync
-    description alike, is summed into its own result's usage."""
-    import litellm
-    from types import SimpleNamespace
-    from conftest import build_pdf
-    local_client = PageIndexClient(storage_path=str(tmp_path / "store"),
-                                   index_model="gpt-6-luna")
-    pdf = tmp_path / "long.pdf"
-    pdf.write_bytes(build_pdf([[(72, 740 - 14 * i, 10, f"{fruit} line {i} " * 6) for i in range(45)]
-                               for fruit in ("apples", "bananas")]))
-    calls = {"async": 0, "sync": 0}
-
-    def reply(content):
-        return SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content=content),
-                                     finish_reason="stop")],
-            usage=SimpleNamespace(prompt_tokens=10, completion_tokens=3,
-                                  prompt_tokens_details=SimpleNamespace(cached_tokens=4,
-                                                                        cache_write_tokens=1),
-                                  completion_tokens_details=SimpleNamespace(reasoning_tokens=2)))
-
-    async def acompletion(**kw):
-        calls["async"] += 1
-        return reply('{"summary": "s", "subsections": []}')
-
-    def completion(**kw):
-        calls["sync"] += 1
-        return reply("d")
-    monkeypatch.setattr(litellm, "acompletion", acompletion)
-    monkeypatch.setattr(litellm, "completion", completion)
-
-    for _ in range(2):
-        pdf.write_bytes(pdf.read_bytes() + b"\n%")  # another file
-        calls.update({"async": 0, "sync": 0})
-        usage = local_client.submit_document(str(pdf))["usage"]
-        n = calls["async"] + calls["sync"]
-        assert calls["async"] and calls["sync"] == 1
-        assert usage == {"prompt_tokens": 10 * n, "completion_tokens": 3 * n,
-                         "total_tokens": 13 * n,
-                         "prompt_tokens_details": {"cached_tokens": 4 * n, "cache_write_tokens": n},
-                         "completion_tokens_details": {"reasoning_tokens": 2 * n}}
+    assert tree and not called
+    assert all("summary" not in node and "nodes" not in node for node in tree)
+    assert client.get_document(doc_id)["description"] is None
 
 
 def test_unify_tree_edges():
@@ -1008,26 +914,19 @@ def test_submit_duplicate_name_gets_suffix(local_client, sample_pdf, stub_index)
 
 
 def test_submit_flash(tmp_path, sample_pdf, monkeypatch):
-    local_client = PageIndexClient(storage_path=str(tmp_path / "store"), index_model="m")
-    calls = {}
-    def fake_flash(pdf, summary=True, summary_model=None, **kwargs):
-        calls["summary"] = summary
-        calls["summary_model"] = summary_model
-        calls["optimize"] = kwargs.get("optimize")
-        calls["optimize_model"] = kwargs.get("optimize_model")
-        return {"doc_name": "sample.pdf",
-                "structure": [{"title": "Flash Root", "start_index": 1,
-                               "end_index": 2, "summary": "s", "nodes": []}]}
+    local_client = PageIndexClient(storage_path=str(tmp_path / "store"))
+    calls = []
+    def fake_flash(*args, **kwargs):
+        calls.append((args[1:], kwargs))
+        return {"doc_name": "sample.pdf", "toc_source": "detected",
+                "structure": [{"title": "Flash Root", "node_id": "0000",
+                               "start_index": 1, "end_index": 2}]}
     monkeypatch.setattr(pageindex.flash, "page_index_flash", fake_flash)
-    monkeypatch.setattr(pageindex.utils, "llm_completion",
-                        lambda model, prompt, **kw: "Flash description.")
     doc_id = local_client.submit_document(sample_pdf, mode="flash")["doc_id"]
-    assert calls == {"summary": True, "summary_model": local_client.summary_model,
-                     "optimize": "full",
-                     "optimize_model": local_client.summary_model}
+    assert calls == [((), {})]  # the PDF alone
     root, = local_client._api.get_tree(doc_id)
     assert root["node_id"] == "0000"
-    assert local_client.get_document(doc_id)["description"] == "Flash description."
+    assert local_client.get_document(doc_id)["description"] is None
 
 
 def test_submit_defaults_to_flash(local_client, sample_pdf, monkeypatch):
@@ -1060,12 +959,6 @@ def test_submit_rejects_structure_beyond_stored_pages(local_client, sample_pdf,
     assert local_client.list_documents()["total"] == 0
 
 
-def test_page_index_flash_rejects_unknown_optimize():
-    from pageindex.flash import page_index_flash
-    with pytest.raises(ValueError, match="optimize must be"):
-        page_index_flash("never-opened.pdf", optimize="off")
-
-
 def test_llm_completion_refuses_unknown_provider(monkeypatch):
     """A first segment LiteLLM does not know (a HuggingFace repo id like
     Qwen/...) is refused with the openai/ escape before the retry loop,
@@ -1087,26 +980,6 @@ def test_submit_missing_llm_key_fails_loud(local_client, sample_pdf, monkeypatch
     with pytest.raises(PageIndexAPIError, match="OPENAI_API_KEY"):
         local_client.submit_document(sample_pdf)
     assert local_client.list_documents()["total"] == 0
-
-
-@pytest.mark.parametrize("status", [401, None])
-def test_submit_shows_an_explained_llm_failure_alone(local_client, sample_pdf,
-                                                     monkeypatch, status):
-    """An exhausted ladder with a status (a claude-code/ login included)
-    names its cause, so the traceback shows the submit error alone; one
-    without, such as a bug, keeps its chain. Neither
-    carries run_off_loop's no-running-loop RuntimeError."""
-    def fail(pdf, **kwargs):
-        raise pageindex.utils.LLMRetriesExhausted("LLM call failed",
-                                                  status_code=status)
-    monkeypatch.setattr(pageindex.flash, "page_index_flash", fail)
-    with pytest.raises(PageIndexAPIError, match="LLM call failed") as err:
-        local_client.submit_document(sample_pdf)
-    ladder = err.value.__context__
-    assert isinstance(ladder, pageindex.utils.LLMRetriesExhausted)
-    assert err.value.__cause__ is (None if status else ladder)
-    assert err.value.__suppress_context__
-    assert ladder.__context__ is None
 
 
 def test_submit_rejections(local_client, sample_pdf, tmp_path):
@@ -1146,13 +1019,7 @@ def test_encrypted_pdf_raises_api_error(local_client, sample_pdf, tmp_path):
         local_client.submit_document(str(enc))
 
 
-def test_submit_from_running_event_loop(local_client, sample_pdf, monkeypatch):
-    def fake_index(*args):
-        asyncio.run(asyncio.sleep(0))
-        return json.loads(json.dumps(STRUCTURE)), "A test document."
-
-    monkeypatch.setattr(local_client._api, "_index_flash", fake_index)
-
+def test_submit_from_running_event_loop(local_client, sample_pdf):
     async def submit():
         return local_client.submit_document(sample_pdf)
 
@@ -1202,7 +1069,7 @@ def test_document_management(local_client, indexed_doc):
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3}000)?",
                         doc["createdAt"])
     assert doc["name"] == "sample.pdf"
-    assert doc["description"] == "A test document."
+    assert doc["description"] is None
     assert doc["status"] == "completed"
     assert doc["pageNum"] == 2
     assert doc["folderId"] is None
@@ -4554,39 +4421,6 @@ def test_collection_context(served):
 
 # ── backend: the indexing lane ──
 
-def test_backend_scopes_the_index_lane(tmp_path, monkeypatch):
-    """index_backend reaches the indexing lane's LiteLLM call kwargs
-    verbatim — bare and provider-prefixed models alike — scoped to the
-    operation, bypassing the env pre-check."""
-    pytest.importorskip("litellm")
-    import litellm
-    from types import SimpleNamespace
-    from pageindex.local_api import LocalAPI
-    from pageindex.utils import _llm_backend, llm_completion
-
-    api = LocalAPI(storage_path=str(tmp_path / "s"), summary_model="s",
-                   index_backend={"api_key": "ik", "api_base": "http://b"})
-    assert api._with_backend(None, ("m", "s"), _llm_backend.get) == {
-        "api_key": "ik", "api_base": "http://b"}
-    assert _llm_backend.get() is None
-
-    reply = SimpleNamespace(choices=[SimpleNamespace(
-        message=SimpleNamespace(content="ok"), finish_reason="stop")])
-    captured = {}
-    monkeypatch.setattr(litellm, "completion",
-                        lambda **kw: (captured.update(kw), reply)[1])
-    monkeypatch.setattr(litellm, "validate_environment",
-                        lambda *a, **k: pytest.fail("env pre-check ran"))
-    for model, wire in (("anthropic/claude-x", "anthropic/claude-x"),
-                        ("gpt-4o", "openai/gpt-4o"),
-                        ("my-finetune-v2", "openai/my-finetune-v2")):
-        captured.clear()
-        api._with_backend(None, (model,), lambda: llm_completion(model, "p"))
-        assert captured["model"] == wire
-        assert captured["api_key"] == "ik"
-        assert captured["api_base"] == "http://b"
-
-
 def test_index_lane_makes_no_key_prejudgment(monkeypatch):
     """Credentials are LiteLLM's call at completion time: keyless
     environments reach the wire untouched for every provider shape."""
@@ -4652,12 +4486,9 @@ def test_custom_provider_map_passes_provider_precheck(monkeypatch):
     assert _litellm_model("my-llm/model-a") == "my-llm/model-a"
 
 
-def test_index_backend_is_local_only_chat_backend_selects_own_model():
-    """index_backend has nothing to configure on cloud (the managed
-    pipeline indexes); chat_backend is a chat-side argument, so on a
-    cloud client it selects own-model chat like chat_model does."""
-    with pytest.raises(PageIndexAPIError, match="index_backend"):
-        PageIndexClient(api_key="pi-k", index_backend={"api_key": "x"})
+def test_chat_backend_selects_own_model():
+    """chat_backend is a chat-side argument, so on a cloud client it selects
+    own-model chat like chat_model does."""
     client = PageIndexClient(api_key="pi-k", chat_backend={"api_key": "x"})
     assert client._local_chat and client.chat_backend == {"api_key": "x"}
 
@@ -5709,50 +5540,6 @@ def test_expand_keeps_same_page_children_when_merging_is_off(monkeypatch):
     assert not any(n.get("_same_page") for n in children)
 
 
-def test_flash_summaries_start_while_expand_is_still_deciding(tmp_path, monkeypatch):
-    """With expand on, summaries run on the same loop: a leaf expand cannot
-    touch is already being summarized when the model answers about X. Every
-    node is summarized exactly once and the tree matches the merge+expand
-    pass run on its own."""
-    from conftest import build_pdf
-    import copy
-    import pageindex.flash.api as flash_api
-    import pageindex.tree_optimize as tree_optimize
-
-    tree, pages, _ = _expand_fixture()
-    pdf = tmp_path / "doc.pdf"
-    pdf.write_bytes(build_pdf(["x"]))
-    monkeypatch.setattr(flash_api, "extract_toc", lambda pdf, **kw: {
-        "structure": copy.deepcopy(tree), "page_texts": list(pages)})
-    started, replied_after, models = [], [], []
-
-    async def propose(model, prompt):
-        models.append(("expand", model))
-        await asyncio.sleep(0.05)
-        replied_after.append(len(started))
-        return {"subsections": [{"title": "Sub One", "page": 4},
-                                {"title": "Sub Two", "page": 8}]}
-    monkeypatch.setattr(tree_optimize, "ask_model", propose)
-
-    async def summarize(model, prompt, **params):
-        models.append(("summary", model))
-        started.append(prompt)
-        await asyncio.sleep(0.01)
-        return '{"points": [], "summary": "ok"}'
-    monkeypatch.setattr(pageindex.utils, "llm_acompletion", summarize)
-
-    result = flash_api.page_index_flash(str(pdf), summary_model="m", optimize_model="x")
-    assert replied_after[0] >= 1
-    assert result["optimize"]["expands"] == 1
-    nodes = list(pageindex.utils._subtree(result["structure"]))
-    assert [n["summary"] for n in nodes] == ["ok"] * 5 and len(started) == 5
-    assert set(models) == {("expand", "x"), ("summary", "m")}
-    shape = lambda nodes: [(n["title"], n["start_index"], n["end_index"],
-                            shape(n.get("nodes") or [])) for n in nodes]
-    alone = flash_api.page_index_flash(str(pdf), summary=False)
-    assert shape(result["structure"]) == shape(alone["structure"])
-
-
 def test_mode_declaration_top_level(monkeypatch):
     """mode= states where documents live; always optional, always
     checked, and mode="cloud" alone reads the env key."""
@@ -5774,15 +5561,15 @@ def test_mode_declaration_top_level(monkeypatch):
 
     # mode= beside index= is the same cross-check: agreement passes,
     # disagreement errors, and the vocabulary check still comes first.
-    assert PageIndexClient(mode="local", index="m").index_model == "m"
+    assert not hasattr(PageIndexClient(mode="local", index="local"), "api_key")
     assert PageIndexClient(mode="cloud",
                            index={"api_key": "pi-x"}).api_key == "pi-x"
     with pytest.raises(PageIndexAPIError, match="disagrees with index="):
-        PageIndexClient(mode="cloud", index="m")
+        PageIndexClient(mode="cloud", index="local")
     with pytest.raises(PageIndexAPIError, match="disagrees with index="):
         PageIndexClient(mode="local", index={"api_key": "k"})
     with pytest.raises(PageIndexAPIError, match='"cloud" or "local"'):
-        PageIndexClient(mode="banana", index="m")
+        PageIndexClient(mode="banana", index="local")
 
 
 def test_mode_declaration_in_index_dict(monkeypatch):
@@ -5790,12 +5577,12 @@ def test_mode_declaration_in_index_dict(monkeypatch):
     assert PageIndexClient(index={"mode": "cloud"}).api_key == "pi-env"
     assert PageIndexClient(
         index={"mode": "cloud", "api_key": "pi-x"}).api_key == "pi-x"
-    declared = PageIndexClient(index={"mode": "local", "model": "i"})
-    assert declared.index_model == "i"
+    declared = PageIndexClient(index={"mode": "local", "storage_path": "./i"})
+    assert declared.storage_path == "./i"
     assert not hasattr(PageIndexClient(index={"mode": "local"}), "api_key")
 
     with pytest.raises(PageIndexAPIError, match='mode "cloud" but carries'):
-        PageIndexClient(index={"mode": "cloud", "model": "i"})
+        PageIndexClient(index={"mode": "cloud", "storage_path": "./i"})
     with pytest.raises(PageIndexAPIError, match='mode "local" but carries'):
         PageIndexClient(index={"mode": "local", "api_key": "k"})
     with pytest.raises(PageIndexAPIError, match='"cloud" or "local"'):
@@ -6053,9 +5840,7 @@ def test_indexers_accept_normalizable_extensions(
     pdf = tmp_path / name
     pdf.write_bytes(Path(sample_pdf).read_bytes())
     if mode == "flash":
-        result = pageindex.flash.page_index_flash(
-            str(pdf), summary=False, optimize=False
-        )
+        result = pageindex.flash.page_index_flash(str(pdf))
     else:
         monkeypatch.setattr(page_index_module, "tree_parser", AsyncMock(return_value=[
             {"title": "Hello", "start_index": 1, "end_index": 2},
@@ -6094,174 +5879,6 @@ def test_summary_prompts_cap_words_and_omit_points(monkeypatch):
     asyncio.run(pageindex.utils.summarize_tree(tree(), pdf_pages, small_node_tokens=0,
                                                max_words=80))
     assert len(prompts) == 3 and all("within 80 words" in p for p in prompts)
-
-
-def test_page_index_flash_plumbs_summary_max_words(tmp_path, monkeypatch):
-    """summary_max_words reaches the prompts on both summary paths: the
-    plain one and the one overlapped with expand."""
-    from conftest import build_pdf
-    import copy
-    import pageindex.flash.api as flash_api
-    import pageindex.tree_optimize as tree_optimize
-
-    tree, pages, _ = _expand_fixture()
-    pdf = tmp_path / "doc.pdf"
-    pdf.write_bytes(build_pdf(["x"]))
-    monkeypatch.setattr(flash_api, "extract_toc", lambda pdf, **kw: {
-        "structure": copy.deepcopy(tree), "page_texts": list(pages)})
-
-    async def propose(model, prompt):
-        return {"subsections": [{"title": "Sub One", "page": 4},
-                                {"title": "Sub Two", "page": 8}]}
-    monkeypatch.setattr(tree_optimize, "ask_model", propose)
-    prompts = []
-
-    async def capture(model, prompt, **params):
-        prompts.append(prompt)
-        return '{"summary": "ok"}'
-    monkeypatch.setattr(pageindex.utils, "llm_acompletion", capture)
-
-    for optimize in (False, "full"):
-        prompts.clear()
-        flash_api.page_index_flash(str(pdf), summary_model="m", optimize=optimize,
-                                   summary_max_words=80)
-        assert prompts and all("within 80 words" in p for p in prompts), optimize
-
-
-def test_page_index_flash_prices_expand_with_the_run_summary_length(tmp_path, monkeypatch):
-    from conftest import build_pdf
-    import copy
-    import pageindex.flash.api as flash_api
-    import pageindex.tree_optimize as tree_optimize
-    from pageindex.utils import SUMMARY_MAX_WORDS
-
-    tree, pages, _ = _expand_fixture()
-    pdf = tmp_path / "doc.pdf"
-    pdf.write_bytes(build_pdf(["x"]))
-    monkeypatch.setattr(flash_api, "extract_toc", lambda pdf, **kw: {
-        "structure": copy.deepcopy(tree), "page_texts": list(pages)})
-
-    async def propose(model, prompt):
-        return {"subsections": []}
-    monkeypatch.setattr(tree_optimize, "ask_model", propose)
-
-    async def summarize(model, prompt, **params):
-        return '{"summary": "ok"}'
-    monkeypatch.setattr(pageindex.utils, "llm_acompletion", summarize)
-    seen, real = [], tree_optimize.optimize
-
-    async def spy(*a, **kw):
-        seen.append(kw.get("summary_words"))
-        return await real(*a, **kw)
-    monkeypatch.setattr(tree_optimize, "optimize", spy)
-
-    for kwargs, words in (({}, SUMMARY_MAX_WORDS), ({"summary_max_words": 80}, 80),
-                          ({"summary": False}, 0)):
-        seen.clear()
-        flash_api.page_index_flash(str(pdf), summary_model="m", optimize="full", **kwargs)
-        assert seen == [words], kwargs
-
-
-def test_page_index_flash_splits_shared_pages_on_both_summary_paths(tmp_path, monkeypatch):
-    from conftest import build_pdf
-    import copy
-    import pageindex.flash.api as flash_api
-    import pageindex.tree_optimize as tree_optimize
-
-    pdf = tmp_path / "doc.pdf"
-    pdf.write_bytes(build_pdf(["x"]))
-    tree = [{"title": "Alpha", "start_index": 1, "end_index": 2},
-            {"title": "Beta", "start_index": 2, "end_index": 2}]
-    pages = ["Alpha\n" + "oakwood " * 300 + "\n",
-             "pinecone " * 300 + "\nBeta\n" + "elmtree " * 300 + "\n"]
-    monkeypatch.setattr(flash_api, "extract_toc", lambda pdf, **kw: {
-        "structure": copy.deepcopy(tree), "page_texts": list(pages)})
-
-    async def propose(model, prompt):
-        return {"subsections": []}
-    monkeypatch.setattr(tree_optimize, "ask_model", propose)
-    prompts = []
-
-    async def capture(model, prompt, **params):
-        prompts.append(prompt)
-        return '{"summary": "ok"}'
-    monkeypatch.setattr(pageindex.utils, "llm_acompletion", capture)
-
-    for optimize in (False, "full"):
-        prompts.clear()
-        flash_api.page_index_flash(str(pdf), summary_model="m", optimize=optimize)
-        alpha, beta = sorted(prompts, key=lambda p: "Alpha" not in p)
-        assert "pinecone" in alpha and "elmtree" not in alpha, optimize
-        assert "elmtree" in beta and "pinecone" not in beta, optimize
-
-
-def test_flash_summaries_send_the_reasoning_effort_and_expand_does_not(tmp_path, monkeypatch):
-    from conftest import build_pdf
-    import copy
-    import pageindex.flash.api as flash_api
-    import pageindex.tree_optimize as tree_optimize
-
-    tree, pages, _ = _expand_fixture()
-    pdf = tmp_path / "doc.pdf"
-    pdf.write_bytes(build_pdf(["x"]))
-    monkeypatch.setattr(flash_api, "extract_toc", lambda pdf, **kw: {
-        "structure": copy.deepcopy(tree), "page_texts": list(pages)})
-    sent = []
-
-    async def capture(model, prompt, **params):
-        expand = prompt.startswith("You are splitting")
-        sent.append(("expand" if expand else "summary", params))
-        return '{"subsections": []}' if expand else '{"summary": "ok"}'
-    monkeypatch.setattr(pageindex.utils, "llm_acompletion", capture)
-    monkeypatch.setattr(tree_optimize, "llm_acompletion", capture)
-
-    for model, optimize, effort, backend, expected in (
-            ("gpt-5.1", False, None, None, "none"),
-            ("gpt-5.1", "full", None, None, "none"),
-            ("gpt-5.1", "full", None, {"reasoning_effort": "high"}, None),
-            ("gpt-5-mini", "full", None, None, "minimal"),
-            ("o4-mini", "full", "high", None, "high"),
-            ("openrouter/openai/gpt-5.1", "full", None, None, "none"),
-            ("gpt-9-preview", "full", None, None, "none"),
-            ("gpt-9-preview", "full", None, {"thinking": {"type": "enabled"}}, None)):
-        sent.clear()
-        token = pageindex.utils._llm_backend.set(backend)
-        try:
-            flash_api.page_index_flash(str(pdf), summary_model=model, optimize=optimize,
-                                       summary_reasoning_effort=effort)
-        finally:
-            pageindex.utils._llm_backend.reset(token)
-        assert {p.get("reasoning_effort") for kind, p in sent if kind == "summary"} == {expected}
-        expands = [p for kind, p in sent if kind == "expand"]
-        assert bool(expands) == (optimize == "full")
-        assert all("reasoning_effort" not in p for p in expands)
-
-    # a model LiteLLM's packaged map lacks is learned before the default
-    # reads it, its download started before the PDF is read; both weigh a
-    # chosen effort, judged after the read where the map decides it
-    # (test_flash_reads_the_pdf_while_the_map_decides_a_chosen_effort)
-    order, efforts = [], []
-    monkeypatch.setattr(pageindex.utils, "start_learning_if_effort_dropped",
-                        lambda model, effort=None: order.append("start") or efforts.append(effort))
-    monkeypatch.setattr(flash_api, "extract_toc", lambda pdf, **kw: order.append("read") or {
-        "structure": copy.deepcopy(tree), "page_texts": list(pages)})
-    monkeypatch.setattr(pageindex.utils, "learn_model_if_effort_dropped",
-                        lambda model, effort=None: order.append("learn") or efforts.append(effort))
-    monkeypatch.setattr(pageindex.utils, "default_summary_reasoning_effort",
-                        lambda model: order.append("default"))
-    flash_api.page_index_flash(str(pdf), summary_model="m", optimize=False)
-    assert order == ["start", "read", "learn", "default"]
-    order.clear()
-    efforts.clear()
-    flash_api.page_index_flash(str(pdf), summary_model="m", optimize=False,
-                               summary_reasoning_effort=" high ")
-    assert order == ["start", "read", "learn"] and efforts == ["high", "high"]
-
-    order.clear()
-    monkeypatch.setattr(pageindex.utils, "default_summary_reasoning_effort",
-                        lambda model: pytest.fail("looked up with summaries off"))
-    flash_api.page_index_flash(str(pdf), summary=False, optimize=False)
-    assert "start" not in order
 
 
 def test_summary_effort_ladder_follows_litellms_map(monkeypatch):
@@ -6386,439 +6003,6 @@ def test_effort_checks_read_the_backend_as_the_call_carries_it():
         chosen_effort("azure/gpt-4o", "low")
     assert under({"allowed_openai_params": ["reasoning_effort"]}, chosen_effort,
                  "azure/gpt-4o", "low") == {"reasoning_effort": "low"}
-
-
-def test_flash_summaries_drop_a_default_effort_the_server_refuses(tmp_path, monkeypatch):
-    """A default effort refused (400 or 422) steps up the ladder, then to
-    none sent, once a prompt goes through a step up, calls refused after
-    the step included; a prompt refused at every step keeps it; another
-    refusal (a prompt too long for the model, or one a content filter
-    stopped) or a chosen effort
-    is never resent without it, nor is any on claude-code/, which checks
-    its effort up front (dropped, the calls would leave its workflow)."""
-    from conftest import build_pdf
-    import copy
-    import pageindex.flash.api as flash_api
-    import pageindex.tree_optimize as tree_optimize
-
-    tree, pages, _ = _expand_fixture()
-    pdf = tmp_path / "doc.pdf"
-    pdf.write_bytes(build_pdf(["x"]))
-    monkeypatch.setattr(flash_api, "extract_toc", lambda pdf, **kw: {
-        "structure": copy.deepcopy(tree), "page_texts": list(pages)})
-
-    class Refused(Exception):
-        def __init__(self, status_code):
-            super().__init__("unsupported value")
-            self.status_code = status_code
-    sent = []
-
-    def run(optimize, refuse, effort=None, concurrency=1, status=400, model="gpt-9-preview",
-            remember=False, error=None):
-        sent.clear()
-        if not remember:  # a document of its own process
-            monkeypatch.setattr(pageindex.utils, "_refusals", {})
-
-        async def server(model, prompt, **params):
-            if prompt.startswith("You are splitting"):
-                return '{"subsections": []}'
-            sent.append(params.get("reasoning_effort"))
-            if refuse(params):
-                await asyncio.sleep(0.001 * len(sent))   # later refusals land after the drop
-                raise error or Refused(status)
-            return '{"summary": "ok"}'
-        monkeypatch.setattr(pageindex.utils, "llm_acompletion", server)
-        monkeypatch.setattr(tree_optimize, "llm_acompletion", server)
-        return flash_api.page_index_flash(
-            str(pdf), summary_model=model, optimize=optimize,
-            summary_concurrency=concurrency, summary_reasoning_effort=effort)
-
-    def summaries(nodes):
-        return [s for n in nodes for s in [n.get("summary"), *summaries(n.get("nodes") or [])]]
-
-    for optimize in (False, "full"):
-        run(optimize, lambda params: "reasoning_effort" in params)
-        assert len(sent) > 3 and sent[:3] == ["none", "low", None] and set(sent[3:]) == {None}
-        run(optimize, lambda params: params.get("reasoning_effort") == "none")
-        assert len(sent) > 3 and sent[:2] == ["none", "low"] and set(sent[2:]) == {"low"}
-        run(optimize, lambda params: params.get("reasoning_effort") == "none", status=422)
-        assert len(sent) > 3 and sent[:2] == ["none", "low"] and set(sent[2:]) == {"low"}
-        from litellm.exceptions import ContentPolicyViolationError, ContextWindowExceededError
-        for error in (ContextWindowExceededError, ContentPolicyViolationError):
-            run(optimize, lambda params: len(sent) == 1,
-                error=error("stopped", "gpt-9-preview", "openai"))
-            assert len(sent) > 1 and set(sent) == {"none"}, error
-        run(optimize, lambda params: len(sent) <= 3)
-        assert len(sent) > 4 and sent[:3] == ["none", "low", None] and set(sent[3:]) == {"none"}
-        run(optimize, lambda params: "reasoning_effort" in params, model="gpt-5-nano")
-        assert len(sent) > 3 and sent[:3] == ["minimal", "low", None] and set(sent[3:]) == {None}
-        # a step refused later goes on from there, not from the ladder's top
-        run(optimize, lambda params: params.get("reasoning_effort") == "none" or (
-            params.get("reasoning_effort") == "low" and len(sent) > 3))
-        assert sent[:5] == ["none", "low", "low", "low", None] and set(sent[5:]) <= {None}
-        # the process remembers a refusal: its next document starts past it
-        run(optimize, lambda params: params.get("reasoning_effort") == "none")
-        run(optimize, lambda params: params.get("reasoning_effort") == "none", remember=True)
-        assert set(sent) == {"low"}
-        answered = summaries(run(optimize, lambda params: False, concurrency=4)["structure"])
-        dropped = run(optimize, lambda params: "reasoning_effort" in params, concurrency=4)
-        assert sent.count("none") > 1 and summaries(dropped["structure"]) == answered
-        with pytest.raises(Refused):
-            run(optimize, lambda params: True, status=401)
-        assert None not in sent
-        # the error names the refusal instead of only pointing at context limits
-        with pytest.raises(RuntimeError,
-                           match="Summary generation failed.*first failure: unsupported value"):
-            run(optimize, lambda params: "reasoning_effort" in params, effort="high")
-        assert set(sent) == {"high"}
-        run(optimize, lambda params: len(sent) == 1, model="claude-code/haiku")
-        assert len(sent) > 2 and set(sent) == {"none"}
-
-
-def test_flash_refuses_a_chosen_effort_the_model_cannot_honor(tmp_path, monkeypatch):
-    """A chosen effort that can't reach the model as chosen raises before
-    any model call: a "none" on a model known not to turn its thinking
-    off, a level LiteLLM's map says the model doesn't take (naming the
-    least it takes), one LiteLLM drops even with allowed_openai_params. The
-    default there runs at what the model takes; a chosen "none" on a model
-    that can, or may, turn it off still runs, and a model LiteLLM doesn't
-    know on an OpenAI-format API gets it as is."""
-    from conftest import build_pdf
-    import copy
-    import pageindex.flash.api as flash_api
-    import pageindex.tree_optimize as tree_optimize
-
-    tree, pages, _ = _expand_fixture()
-    pdf = tmp_path / "doc.pdf"
-    pdf.write_bytes(build_pdf(["x"]))
-    reads = []
-    monkeypatch.setattr(flash_api, "extract_toc", lambda pdf, **kw: reads.append(pdf) or {
-        "structure": copy.deepcopy(tree), "page_texts": list(pages)})
-    calls = []
-
-    async def capture(model, prompt, **params):
-        calls.append(params)
-        return '{"subsections": []}' if prompt.startswith("You are splitting") else '{"summary": "ok"}'
-    monkeypatch.setattr(pageindex.utils, "llm_acompletion", capture)
-    monkeypatch.setattr(tree_optimize, "llm_acompletion", capture)
-
-    for model in ("anthropic/claude-opus-5-5", "bedrock/global.anthropic.claude-fable-5-1",
-                  "claude-code/sonnet"):
-        with pytest.raises(ValueError, match="can't turn thinking off|takes no"):
-            flash_api.page_index_flash(str(pdf), summary_model=model,
-                                       summary_reasoning_effort="none")
-        assert not calls, model
-    for model, effort, match in (
-            ("gpt-5-nano", "none", "takes no summary_reasoning_effort='none'.*'minimal', the least"),
-            ("azure/gpt-5-nano", "none", "'minimal', the least"),
-            ("gpt-6.1-sol", "none", "'low', the least"),
-            ("gpt-5-nano", "xhigh", "pass a level it takes"),
-            ("gpt-5.5-pro", "none", "pass a level it takes"),
-            ("gpt-4o", "high", "it takes no reasoning effort"),
-            ("azure/gpt-5-mini-prod", "none", "LiteLLM drops it")):
-        with pytest.raises(ValueError, match=match):
-            flash_api.page_index_flash(str(pdf), summary_model=model,
-                                       summary_reasoning_effort=effort)
-        assert not calls and not reads, model  # before the PDF is read
-    # one read from the config too
-    real = pageindex.utils.ConfigLoader._load_yaml
-    with monkeypatch.context() as m:
-        m.setattr(pageindex.utils.ConfigLoader, "_load_yaml", staticmethod(
-            lambda path: {**real(path), "index_model": "anthropic/claude-opus-5-5"}))
-        with pytest.raises(ValueError, match="can't turn thinking off"):
-            flash_api.page_index_flash(str(pdf), summary_reasoning_effort="none")
-    assert not calls and not reads
-    forced = {"allowed_openai_params": ["reasoning_effort"]}
-    least = {"anthropic/claude-opus-5-5": "low", "gpt-5-nano": "minimal"}  # the defaults
-    for model, effort, summary in (("anthropic/claude-opus-5-5", None, {}),
-                                   ("gpt-5-nano", None, {}),
-                                   ("anthropic/claude-haiku-5-5", "none", {}),
-                                   ("anthropic/claude-opus-6", "none", {}),
-                                   ("gpt-6-luna", "none", {}),
-                                   ("gpt-5-nano", "minimal", {}),
-                                   ("azure/test-prod-deployment", "low", forced),
-                                   ("azure_ai/claude-test-deployment", "low", {}),
-                                   ("mistral/test-unmapped-mistral", "low", {})):
-        flash_api.page_index_flash(str(pdf), summary_model=model,
-                                   summary_reasoning_effort=effort)
-        assert {"reasoning_effort": effort or least[model], **summary} in calls, model
-        assert all(params.get("allowed_openai_params") == summary.get("allowed_openai_params")
-                   for params in calls if "reasoning_effort" in params), model
-        calls.clear()
-
-
-def test_flash_reads_the_pdf_while_the_map_decides_a_chosen_effort(tmp_path, monkeypatch):
-    """A chosen effort LiteLLM refuses for a model its packaged map lacks is
-    judged once the PDF is read, the published map downloading meanwhile:
-    "xhigh" goes to an Azure GPT-6 the map says takes it and raises for one
-    it says doesn't, still before any model call. A model the packaged map
-    knows is judged before the read, downloading nothing, as is one the
-    map, downloaded, still lacks."""
-    import copy
-    import threading
-    from conftest import build_pdf
-    import pageindex.flash.api as flash_api
-    import pageindex.tree_optimize as tree_optimize
-    from pageindex import utils
-
-    tree, pages, _ = _expand_fixture()
-    pdf = tmp_path / "doc.pdf"
-    pdf.write_bytes(build_pdf(["x"]))
-    reads, fetched, calls = [], [], []
-
-    def read(pdf, **kw):
-        reading.set()
-        reads.append(pdf)
-        return {"structure": copy.deepcopy(tree), "page_texts": list(pages)}
-
-    def get(url, timeout):  # the map arrives only once the PDF is being read
-        fetched.append(url)
-        reading.wait(5)
-        return httpx.Response(200, json=entries, request=httpx.Request("GET", url))
-
-    async def capture(model, prompt, **params):
-        calls.append(params)
-        return '{"subsections": []}' if prompt.startswith("You are splitting") else '{"summary": "ok"}'
-    monkeypatch.setattr(flash_api, "extract_toc", read)
-    monkeypatch.setattr(httpx, "get", get)
-    monkeypatch.setattr(utils, "llm_acompletion", capture)
-    monkeypatch.setattr(tree_optimize, "llm_acompletion", capture)
-    monkeypatch.setattr(utils, "_MAP_SET_BY_USER", False)
-    monkeypatch.setattr(utils, "_MAP_WAIT", 1)
-    monkeypatch.setattr(utils, "_retry_published_at", float("inf"))
-    monkeypatch.setattr(utils, "_filled", False)
-
-    with pytest.raises(ValueError, match="'minimal', the least"):
-        flash_api.page_index_flash(str(pdf), summary_model="gpt-5-nano", optimize=False,
-                                   summary_reasoning_effort="none")
-    assert not reads and not fetched
-    for model, takes in (("azure/gpt-6.9-test-flash-takes", True),
-                         ("azure/gpt-6.9-test-flash-refuses", False)):
-        reading, entries = threading.Event(), {model: {
-            "litellm_provider": "azure", "mode": "chat", "supports_reasoning": True,
-            "supports_xhigh_reasoning_effort": takes}}
-        monkeypatch.setattr(utils, "_published", None)
-        reads.clear(), fetched.clear(), calls.clear()
-        if takes:
-            flash_api.page_index_flash(str(pdf), summary_model=model,
-                                       summary_reasoning_effort="xhigh")
-            assert {p.get("reasoning_effort") for p in calls} == {None, "xhigh"}  # expand, summaries
-        else:
-            with pytest.raises(ValueError, match="LiteLLM's model map says"):
-                flash_api.page_index_flash(str(pdf), summary_model=model,
-                                           summary_reasoning_effort="xhigh")
-            assert not calls  # expand's neither
-        assert len(reads) == 1 and len(fetched) == 1, model
-    # the map in, a deployment name it can't know is judged before the read
-    reads.clear(), fetched.clear(), calls.clear()
-    with pytest.raises(ValueError, match="LiteLLM drops it"):
-        flash_api.page_index_flash(str(pdf), summary_model="azure/gpt-5-mini-prod",
-                                   summary_reasoning_effort="none")
-    assert not reads and not fetched and not calls
-
-
-def test_summary_max_words_reaches_the_local_indexer():
-    """index["summary_max_words"] and the flat argument both land on the
-    local indexer; a non-int refuses in the constructor like every slot."""
-    from pageindex import PageIndexLocalClient
-    assert PageIndexLocalClient(index={"summary_max_words": 80})._api._summary_max_words == 80
-    assert PageIndexLocalClient(summary_max_words=80)._api._summary_max_words == 80
-    assert PageIndexLocalClient()._api._summary_max_words is None
-    with pytest.raises(PageIndexAPIError, match=r'index\["summary_max_words"\] must be a'):
-        PageIndexLocalClient(index={"summary_max_words": "80"})
-
-
-def test_an_index_backend_effort_reaches_the_model_as_chosen(tmp_path, sample_pdf,
-                                                             monkeypatch):
-    """A reasoning_effort in index_backend reaches the indexing calls as
-    chosen: a level LiteLLM's map says a model the submit calls doesn't
-    take fails it before any model call (flash calls the summary model
-    alone, standard the index model too), and a model LiteLLM doesn't know
-    on an OpenAI-format API gets it as is, beside the caller's own allowed
-    params."""
-    pytest.importorskip("litellm")
-    from pageindex import PageIndexLocalClient
-    seen = []
-    monkeypatch.setattr(pageindex.flash, "page_index_flash",
-                        lambda p, **kw: seen.append(pageindex.utils._call_kwargs(
-                            kw["summary_model"], {})) or {
-                            "structure": [{"title": "T", "start_index": 1,
-                                           "end_index": 1, "summary": "s", "nodes": []}]})
-    monkeypatch.setattr(pageindex.utils, "llm_completion",
-                        lambda model, prompt, **kw: "d.")
-    monkeypatch.chdir(tmp_path)  # the default .pageindex store lands here
-    with pytest.raises(PageIndexAPIError,
-                       match=r"takes no index_backend\[\"reasoning_effort\"\]='none'.*'minimal'"):
-        PageIndexLocalClient(index_model="gpt-5-nano", index_backend={
-            "reasoning_effort": "none"}).submit_document(sample_pdf)
-    assert not seen
-    for backend, allowed in (({"reasoning_effort": "low"}, ["reasoning_effort"]),
-                             ({"reasoning_effort": "low", "allowed_openai_params": ["seed"]},
-                              ["seed", "reasoning_effort"])):
-        PageIndexLocalClient(index_model="azure/test-prod-deployment", index_backend=backend,
-                             storage_path=str(tmp_path / allowed[0])).submit_document(sample_pdf)
-        assert seen.pop() == {**backend, "allowed_openai_params": allowed}
-    PageIndexLocalClient(index_model="gpt-6-luna", index_backend={
-        "reasoning_effort": "none"}).submit_document(sample_pdf)
-    assert seen.pop() == {"reasoning_effort": "none"}
-    legacy = PageIndexLocalClient(index_model="gpt-4o", summary_model="gpt-5-nano",
-                                  index_backend={"reasoning_effort": "minimal"},
-                                  storage_path=str(tmp_path / "legacy"))
-    legacy.submit_document(sample_pdf)
-    assert seen.pop() == {"reasoning_effort": "minimal"}
-
-
-def test_index_backend_kwargs_reach_each_model_as_its_own(tmp_path, monkeypatch):
-    """What carries index_backend's reasoning_effort to one model stays off
-    the other model's calls, and a call's own
-    allowed_openai_params join the backend's instead of replacing them."""
-    pytest.importorskip("litellm")
-    import litellm
-    from types import SimpleNamespace
-    from pageindex.local_api import LocalAPI
-    from pageindex.utils import llm_acompletion, llm_completion
-
-    captured = {}
-
-    def completion(**kw):
-        captured[kw["model"]] = kw
-        return SimpleNamespace(choices=[SimpleNamespace(
-            message=SimpleNamespace(content="ok"), finish_reason="stop")])
-
-    async def acompletion(**kw):
-        return completion(**kw)
-    monkeypatch.setattr(litellm, "completion", completion)
-    monkeypatch.setattr(litellm, "acompletion", acompletion)
-    azure, claude = "azure/test-prod-deployment", "anthropic/claude-haiku-5-5"
-    api = LocalAPI(storage_path=str(tmp_path / "s"), summary_model=claude,
-                   index_backend={"api_key": "k", "reasoning_effort": "low"})
-    api._with_backend(None, (azure, claude),
-                      lambda: [llm_completion(model, "p") for model in (azure, claude)])
-    assert captured[azure]["allowed_openai_params"] == ["reasoning_effort"]
-    assert captured[claude]["reasoning_effort"] == "low"
-    assert "allowed_openai_params" not in captured[claude]
-    api = LocalAPI(storage_path=str(tmp_path / "s"), summary_model=azure,
-                   index_backend={"service_tier": "flex",
-                                  "allowed_openai_params": ["service_tier"]})
-    api._with_backend(None, (azure,), lambda: asyncio.run(llm_acompletion(
-        azure, "p", reasoning_effort="none", allowed_openai_params=["reasoning_effort"])))
-    assert captured[azure]["service_tier"] == "flex"
-    assert captured[azure]["allowed_openai_params"] == ["service_tier", "reasoning_effort"]
-
-
-def test_flash_knobs_reach_the_local_indexer(tmp_path, sample_pdf, monkeypatch):
-    """summary_concurrency, summary_max_words, use_embedded_toc and optimize
-    are settable on the client, flat or in the index slot, and land on
-    page_index_flash the way the CLI's flags do ("off" is no optimize pass
-    at all)."""
-    from pageindex import PageIndexLocalClient
-    captured = {}
-    monkeypatch.setattr(pageindex.flash, "page_index_flash",
-                        lambda p, **kw: captured.update(kw) or {
-                            "structure": [{"title": "T", "start_index": 1,
-                                           "end_index": 1, "summary": "s", "nodes": []}]})
-    monkeypatch.setattr(pageindex.utils, "llm_completion",
-                        lambda model, prompt, **kw: "d.")
-    monkeypatch.chdir(tmp_path)  # the default .pageindex store lands here
-
-    def run(**kwargs):
-        captured.clear()
-        with open(sample_pdf, "ab") as pdf:
-            pdf.write(b"\n%")  # another file
-        PageIndexLocalClient(**kwargs).submit_document(sample_pdf)
-        return (captured.get("summary_concurrency"), captured.get("summary_max_words"),
-                captured["use_embedded_toc"], captured["optimize"],
-                captured.get("summary_reasoning_effort"))
-
-    assert run(summary_concurrency=8, summary_max_words=80, use_embedded_toc=False,
-               optimize="merge", summary_reasoning_effort="low") == (
-        8, 80, False, "merge", "low")
-    assert run(index={"summary_concurrency": 8, "summary_max_words": 80,
-                      "use_embedded_toc": False, "optimize": "off",
-                      "summary_reasoning_effort": "low"}) == (8, 80, False, False, "low")
-    assert run(index="m") == (None, None, True, "full", None)
-    assert run() == (None, None, True, False, None)
-    for kwargs, msg in (({"index": {"use_embedded_toc": "no"}},
-                         r'index\["use_embedded_toc"\] must be a bool'),
-                        ({"optimize": "sometimes"},
-                         r'optimize must be "full", "merge" or "off"'),
-                        ({"summary_reasoning_effort": 5}, "summary_reasoning_effort must be a str"),
-                        ({"summary_reasoning_effort": " "}, "summary_reasoning_effort is empty"),
-                        ({"summary_concurrency": "8"}, "summary_concurrency must be a"),
-                        ({"summary_concurrency": -1},
-                         "summary_concurrency must be a positive int"),
-                        ({"index": {"summary_max_words": -5}},
-                         r'index\["summary_max_words"\] must be a positive int')):
-        with pytest.raises(PageIndexAPIError, match=msg):
-            PageIndexLocalClient(**kwargs)
-
-
-def test_page_index_flash_refuses_bad_summary_knobs():
-    """Only a positive int is a cap: NaN deadlocks the summary lane, a
-    fraction lifts expand's cap, a negative fails deep inside the run."""
-    import pageindex.flash.api as flash_api
-    for name, value in (("summary_concurrency", -1), ("summary_concurrency", 0),
-                        ("summary_concurrency", float("nan")),
-                        ("summary_concurrency", 2.5), ("summary_max_words", -5)):
-        with pytest.raises(ValueError, match=f"{name} must be a positive int"):
-            flash_api.page_index_flash("never-read.pdf", **{name: value})
-
-
-def test_summary_concurrency_caps_both_lanes_on_every_path(tmp_path, monkeypatch):
-    """A user who lowers summary_concurrency for a tight quota gets the whole
-    indexing lane lowered: the summaries and expand's own gate, whether they
-    overlap or run one after the other."""
-    from conftest import build_pdf
-    import pageindex.flash.api as flash_api
-    import pageindex.tree_optimize as tree_optimize
-
-    body = "body " * 250
-    pages = [body] * 30
-
-    def roots():
-        return [{"title": f"X{i}", "start_index": 1 + 10 * i, "end_index": 10 + 10 * i,
-                 "node_id": f"000{i}"} for i in range(3)]
-    pdf = tmp_path / "doc.pdf"
-    pdf.write_bytes(build_pdf(["x"]))
-    monkeypatch.setattr(flash_api, "extract_toc", lambda pdf, **kw: {
-        "structure": roots(), "page_texts": list(pages)})
-    in_flight = {"expand": 0, "summary": 0}
-    peak = {"expand": 0, "summary": 0}
-    want = {}
-
-    async def track(lane):
-        in_flight[lane] += 1
-        peak[lane] = max(peak[lane], in_flight[lane])
-        await asyncio.sleep(0.02)
-        # Hold until the expected overlap is reached, so a slow runner that
-        # starts the calls far apart cannot read as a lower peak.
-        deadline = asyncio.get_running_loop().time() + 5
-        while peak[lane] < want[lane] and asyncio.get_running_loop().time() < deadline:
-            await asyncio.sleep(0.005)
-        in_flight[lane] -= 1
-
-    async def propose(model, prompt):
-        await track("expand")
-        return {"subsections": []}
-    monkeypatch.setattr(tree_optimize, "ask_model", propose)
-
-    async def summarize(model, prompt, **params):
-        await track("summary")
-        return '{"summary": "ok"}'
-    monkeypatch.setattr(pageindex.utils, "llm_acompletion", summarize)
-
-    def run(expected, **kwargs):
-        want.update(expand=expected[0], summary=expected[1])
-        peak.update(expand=0, summary=0)
-        flash_api.page_index_flash(str(pdf), summary_model="m", **kwargs)
-        assert (peak["expand"], peak["summary"]) == expected
-
-    run((1, 1), summary_concurrency=1)
-    run((3, 3))  # control: the three overlap
-    run((1, 0), summary=False, summary_concurrency=1)
-    run((3, 0), summary=False)
-    run((0, 1), optimize="merge", summary_concurrency=1)
-    run((0, 3), optimize="merge")
 
 
 def test_count_tokens_falls_back_to_the_default_tokenizer(monkeypatch):

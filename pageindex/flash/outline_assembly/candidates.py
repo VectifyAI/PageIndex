@@ -94,13 +94,12 @@ class HeadingCandidate:
 
 
 class OutlineNode:
-    """Heading plus child outline nodes."""
+    """A heading of the outline."""
 
-    __slots__ = ("heading", "child_nodes")
+    __slots__ = ("heading",)
 
     def __init__(self, heading: HeadingCandidate):
         self.heading = heading
-        self.child_nodes: list["OutlineNode"] = []
 
 
 # --------------------------------------------------------------------------- #
@@ -148,16 +147,6 @@ def heading_signature(heading_candidate: HeadingCandidate) -> str:
             if is_char_token(token):
                 heading += token.str.lower()
     return heading
-
-
-def parent_signature(heading_candidate: HeadingCandidate) -> str:
-    """Return the signature of the candidate's parent numbering prefix."""
-    secondary_item = f"{heading_candidate.type}|"
-    for candidate_item in range(len(heading_candidate.numbering) - 1):
-        if candidate_item > 0:
-            secondary_item += ","
-        secondary_item += str(heading_candidate.numbering[candidate_item])
-    return secondary_item
 
 
 def cached_signature(primary_item: "StyleCluster", other_heading_candidate: HeadingCandidate) -> str:
