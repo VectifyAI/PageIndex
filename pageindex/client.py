@@ -185,16 +185,6 @@ def _yaml_names_chat(loader) -> bool:
                for key in ("chat_model", "retrieve_model", "model"))
 
 
-def _uses_index_model(loader, index_conf: dict, overrides: dict) -> bool:
-    # Named in code or in config.yaml, or implied by a setting only a model has.
-    return (any(overrides.get(key) or loader._default_dict.get(key)
-                for key in ("index_model", "summary_model", "model"))
-            or index_conf.get("optimize") == "full"
-            or any(key in index_conf for key in
-                   ("index_backend", "summary_max_words", "summary_concurrency",
-                    "summary_reasoning_effort")))
-
-
 def _needs_model(surface: str) -> PageIndexAPIError:
     # The stock chat_model default is not the user's choice: never send
     # it on an Anthropic-native surface as if it were one.
@@ -203,9 +193,7 @@ def _needs_model(surface: str) -> PageIndexAPIError:
         "configure chat_model on the client.")
 
 
-_LOCAL_INDEX_KEYS = ("model", "summary_model", "backend", "storage_path",
-                     "summary_max_words", "summary_concurrency",
-                     "summary_reasoning_effort", "use_embedded_toc", "optimize")
+_LOCAL_INDEX_KEYS = ("storage_path",)
 
 # Near-synonyms of "cloud" that would otherwise parse as model names —
 # a silent wrong mode. They error, pointing at the real word.
@@ -253,11 +241,8 @@ def _env_cloud_key(spelling: str, inline: str = "api_key=...") -> str:
 # checked in the constructor, so a wrong type or an empty value refuses
 # there as a PageIndexAPIError — never later, never silently.
 _ARG_TYPES: "dict[str, tuple[type, ...]]" = {
-    "model": (str,), "index_model": (str,), "summary_model": (str,),
-    "chat_model": (str,), "retrieve_model": (str,), "summary_max_words": (int,),
-    "summary_concurrency": (int,), "summary_reasoning_effort": (str,),
-    "use_embedded_toc": (bool,), "optimize": (str,),
-    "storage_path": (str, os.PathLike), "index_backend": (dict,),
+    "model": (str,), "chat_model": (str,), "retrieve_model": (str,),
+    "storage_path": (str, os.PathLike),
     "chat_backend": (dict,)}
 
 
@@ -361,11 +346,10 @@ def _resolve_index_slot(index) -> "tuple[_CloudKey, dict[str, Any]]":
                 f'index="{index}" is not a mode word — the cloud spelling '
                 'is index="cloud" (key from PAGEINDEX_API_KEY) or '
                 'index={"api_key": ...}.')
-        if index.strip():
-            return None, {"index_model": index}
         raise PageIndexAPIError(
-            "index is an empty string — pass a local index model name, "
-            'or "cloud".')
+            f'index={index!r} is not "cloud" or "local": a local outline is '
+            "made without a model, so there is none to name. Name your chat "
+            "model with chat_model=.")
     if isinstance(index, Mapping):
         # None-valued keys mean "absent", exactly like the flat arguments.
         conf: dict[str, Any] = {name: value for name, value in index.items()
@@ -408,8 +392,7 @@ def _resolve_index_slot(index) -> "tuple[_CloudKey, dict[str, Any]]":
                 'index declares mode "cloud" but carries local keys '
                 f"({', '.join(sorted(conf))}) — the cloud pipeline does "
                 'its own indexing; cloud takes "api_key" only.')
-        rename = {"model": "index_model", "backend": "index_backend"}
-        return None, {rename.get(name, name): value for name, value in conf.items()}
+        return None, conf
     raise PageIndexAPIError("index must be a string or a dict.")
 
 
@@ -512,16 +495,11 @@ class PageIndexClient:
             ``chat=``. A folder that is itself named cloud or local is
             ``"./cloud"`` or ``"./local"``. The documents are kept in PageDB; a
             folder that has those of 0.8.13 or earlier is refused.
-        index (str | dict, optional): Usually left out: a local document's
-            outline is then made without a model, and has no summaries.
-            Name a model only to have node summaries. The index side, grouped —
-            ``"cloud"`` / ``"pageindex-cloud"`` (cloud, key from the
-            environment), ``"local"``, a local index model name, or a
-            dict: ``{"api_key": ...}`` for cloud, ``{"model",
-            "summary_model", "backend", "storage_path",
-            "summary_max_words", "summary_concurrency",
-            "summary_reasoning_effort", "use_embedded_toc", "optimize"}``
-            for local. An
+        index (str | dict, optional): Usually left out. Where documents are
+            indexed, grouped — ``"cloud"`` / ``"pageindex-cloud"`` (cloud, key
+            from the environment), ``"local"``, or a dict: ``{"api_key": ...}``
+            for cloud, ``{"storage_path": ...}`` for local. A local document's
+            outline is made without a model. An
             optional ``"mode"`` key (``"cloud"`` / ``"local"``) states
             the side and must agree with the other keys; ``{"mode":
             "cloud"}`` alone reads the key from the environment. Not
@@ -539,27 +517,6 @@ class PageIndexClient:
             against the other arguments. ``mode="cloud"`` alone
             reads the key from the ``PAGEINDEX_API_KEY`` environment variable. Always
             optional: the arguments themselves already carry the mode.
-        index_model (str, optional): Local mode only — usually left out:
-            with none named, flash indexing calls no model. The LLM named
-            here writes node summaries and a description, and splits
-            large nodes. A setting only an index model has (``index_backend``,
-            ``summary_max_words``, ``summary_concurrency``,
-            ``summary_reasoning_effort``, ``optimize="full"``) then uses
-            the SDK default (fast and cheap). ``claude-code/<model>`` (e.g.
-            ``claude-code/haiku``) indexes on your own Claude subscription
-            through Claude Code, flash mode only, with backend settings
-            not applying (``pip install 'pageindex[claude]'``; for your
-            own use — a product serving other people needs an API key).
-            There a reasoning effort must be a level Claude Code lists for
-            the model (one listing none drops it), checked before any
-            prompt goes out. The default ``"none"`` asks for low effort
-            and turns thinking off where the model allows it; a
-            ``"none"`` you pass raises. The summaries run as the agents
-            of one Claude Code workflow, up to 64 at a time by default
-            (``PAGEINDEX_CLAUDE_CODE_WORKFLOW`` sets how many; 0 runs
-            each call in a process of its own, as do prompts over 10,000
-            characters and plans without workflows, such as Pro by
-            default).
         chat_model (str, optional): Your own model for the chat surfaces
             (``chat``, ``chat_completions``; a value you set also
             carries onto ``chat(protocol="messages")`` and the two
@@ -578,97 +535,20 @@ class PageIndexClient:
             treat the untouched stock default as no choice.
             ``claude-code/<model>`` runs the answer lane (and
             ``protocol="chat_completions"``) on your own Claude
-            subscription through Claude Code, same terms as
-            ``index_model``'s; ``claude_agent_config()`` carries it as the
+            subscription through Claude Code (``pip install
+            'pageindex[claude]'``; for your own use — a product serving
+            other people needs an API key); ``claude_agent_config()`` carries it as the
             bare alias for your own Claude Code login, while the other
             protocol lanes and ``anthropic_runner_config()``, which drive
             an API, refuse it. Defaults to the
             SDK default (strong); reads ``None`` on a cloud client where
             the managed chat answers.
-        model (str, optional): Local mode only — one model for both roles:
-            sets the default for ``index_model`` and ``chat_model`` at
-            once. The role-specific arguments win over it. (Also the
-            0.2.8-era name for the indexing model — old configs keep
-            working unchanged.)
-        summary_model (str, optional): Local mode only — legacy: overrides
-            the model used for node summaries and document descriptions;
-            ``index_model`` covers this.
-        summary_max_words (int, optional): Local flash mode only — the word
-            cap each model-written node summary is asked to stay within;
-            a leaf node shorter than that keeps its own text. Defaults to 150.
-        summary_concurrency (int, optional): Local flash mode only — cap on
-            simultaneous indexing model calls per lane: the summaries, and
-            expand up to its own ceiling of 32. The lanes overlap, so up to
-            cap + min(32, cap) calls run at once. Defaults to 128.
-        summary_reasoning_effort (str, optional): Local flash mode only —
-            the reasoning effort sent with each node-summary call, over any
-            in ``index_backend`` (``"none"``, ``"low"``, ``"high"``, ...):
-            a level LiteLLM's model map says the model doesn't take raises
-            before any model call, as chat does (``"none"`` on gpt-5-nano
-            names ``"minimal"``), a model LiteLLM doesn't know on an
-            OpenAI-format API (``azure/``, or a provider LiteLLM lists as
-            OpenAI-compatible, such as ``groq/``) gets it as is (a level
-            LiteLLM drops even then raises too), and one it doesn't know
-            elsewhere, ``openai/`` included, goes as LiteLLM takes it,
-            which may drop the effort unless LiteLLM's published map knows
-            the model. A global ``litellm.drop_params = True`` turns these
-            checks off: LiteLLM then drops a level the model doesn't take,
-            unseen. Defaults to the least
-            thinking the model takes, trying ``"none"``, ``"minimal"``,
-            ``"low"`` in turn (a Claude model under ``anthropic/``,
-            ``bedrock/``, ``vertex_ai/``, ``azure_ai/`` or ``databricks/``:
-            ``thinking`` ``disabled``, then ``between_tools``, then
-            ``"low"``): a level LiteLLM would not send is skipped,
-            ``"minimal"`` is tried only where LiteLLM's model map lists
-            it, a model LiteLLM doesn't know on an OpenAI-format API gets
-            the effort as is, and a level the server refuses (HTTP 400 or
-            422) gives way to the next, then to none sent, once a prompt goes
-            through a step down; the process then skips it (never on
-            ``claude-code/``, whose effort is checked up front).
-            ``"none"`` also raises on a model whose thinking can't be
-            turned off (Claude Opus 5.5 and Fable under those routes) and
-            on any ``claude-code/`` model; the default runs them at
-            ``"low"``.
-            Expand keeps the model's own default.
-        use_embedded_toc (bool, optional): Local mode only — whether flash
-            indexing consumes the PDF's embedded bookmarks when they look
-            trustworthy. Defaults to True.
-        optimize (str, optional): Local mode only — the flash tree
-            refinement pass: ``"full"`` (merge + model expand, the
-            default with an index model), ``"merge"`` (deterministic merge
-            only) or ``"off"`` (the default without one).
+        model (str, optional): Another name for ``chat_model``; the 0.2.8-era
+            configs that name it keep working.
         retrieve_model (str, optional): Legacy name for ``chat_model`` —
             same meaning everywhere, cloud clients included.
         storage_path (str or os.PathLike, optional): Local mode only —
             the older name for a folder in ``storage``.
-        index_backend (dict, optional): Local mode only — connection
-            overrides for the indexing lane's LLM calls. Keys are
-            LiteLLM's own connection params — ``api_key``, ``api_base``,
-            ``api_version``, ``aws_*``, … — passed through verbatim. A
-            ``reasoning_effort`` here reaches every indexing call as
-            chosen: a level LiteLLM's model map says the indexing model
-            doesn't take raises before any model call, as chat does, a
-            model LiteLLM doesn't know on an OpenAI-format API (``azure/``,
-            or a provider LiteLLM lists as OpenAI-compatible) gets it as
-            is (a level LiteLLM drops even then raises too), and one it
-            doesn't know elsewhere, ``openai/`` included, goes as LiteLLM
-            takes it, which may drop the effort unless its map knows the
-            model. A global ``litellm.drop_params = True`` turns these
-            checks off: LiteLLM then drops a level the model doesn't take,
-            unseen. Where
-            LiteLLM's own rule says a model takes
-            ``prompt_cache_options`` (its model map's flag, else its
-            GPT-5.6-on name rule) and the route's map entry, where it has
-            one, prices a cache write above input, indexing sends
-            ``prompt_cache_options={"mode": "explicit"}``, which writes
-            nothing (OpenAI's GPT-5.6 on, direct or through gateways such
-            as OpenRouter; with a ``base_model`` here, as LiteLLM prices
-            that), and stops on a server that refuses it (HTTP 400 or
-            422). A cache choice here wins: ``prompt_cache_options``
-            (``{"mode": "implicit"}`` keeps the model's default caching,
-            which pays for the writes and lets a document indexed again
-            within the cache's lifetime, 30 minutes on OpenAI, read them
-            back), ``prompt_cache_key`` or ``prompt_cache_retention``.
         chat_backend (dict, optional): Default connection overrides for
             the chat surfaces — a chat-side argument like ``chat_model``,
             so on a cloud client it selects own-model chat. A call's own
@@ -706,9 +586,7 @@ class PageIndexClient:
             ``api_key`` or the ``PAGEINDEX_API_KEY`` environment variable (or
             ``.env``). The document and its outline are kept in ``storage``
             only: the cloud's copies are deleted once they are. The headings
-            stay as the cloud gives them, so ``use_embedded_toc`` and
-            ``optimize`` do nothing to them, and the index model, when there
-            is one, writes their summaries.
+            stay as the cloud gives them.
             ``submit_document(outline=...)`` changes it for one document.
             Cloud documents always have theirs made in the cloud.
 
@@ -735,18 +613,10 @@ class PageIndexClient:
         index: Optional[Union[Mapping[str, Any], str]] = None,
         chat: Optional[Union[Mapping[str, Any], str]] = None,
         mode: Optional[str] = None,
-        index_model: Optional[str] = None,
         chat_model: Optional[str] = None,
         model: Optional[str] = None,
-        summary_model: Optional[str] = None,
-        summary_max_words: Optional[int] = None,
-        summary_concurrency: Optional[int] = None,
-        summary_reasoning_effort: Optional[str] = None,
-        use_embedded_toc: Optional[bool] = None,
-        optimize: Optional[str] = None,
         retrieve_model: Optional[str] = None,
         storage_path: Optional[Union[str, os.PathLike[str]]] = None,
-        index_backend: Optional[dict[str, Any]] = None,
         chat_backend: Optional[dict[str, Any]] = None,
         instructions: Optional[str] = None,
         search: Optional[str] = None,
@@ -772,19 +642,10 @@ class PageIndexClient:
             from .cloud_api import clean_key
             self._local_key, api_key = clean_key(api_key), None
         # Each side picks one spelling — its slot, or the flat arguments.
-        # ``model`` sets every role, so it claims both sides.
         index_flat: dict[str, Any] = {
             name: value for name, value in
             (("api_key", api_key),
-             ("index_model", index_model),
-             ("summary_model", summary_model),
-             ("summary_max_words", summary_max_words),
-             ("summary_concurrency", summary_concurrency),
-             ("summary_reasoning_effort", summary_reasoning_effort),
-             ("use_embedded_toc", use_embedded_toc),
-             ("optimize", optimize),
-             ("index_backend", index_backend),
-             ("storage_path", storage_path), ("model", model))
+             ("storage_path", storage_path))
             if value is not None}
         chat_flat: dict[str, Any] = {
             name: value for name, value in
@@ -792,12 +653,9 @@ class PageIndexClient:
              ("retrieve_model", retrieve_model),
              ("chat_backend", chat_backend), ("model", model))
             if value is not None}
-        if model is not None and (index is not None or chat is not None):
+        if model is not None and chat is not None:
             raise PageIndexAPIError(
-                "model= sets both roles at once, so no slot can absorb "
-                'it — name the model inside the slot ({"model": ...}) '
-                "and use index_model= / chat_model= for a side written "
-                "flat.")
+                "model= names the chat model, as chat= does: pass one of them.")
         if index is not None and index_flat:
             raise PageIndexAPIError(
                 "index= and the flat index-side arguments "
@@ -881,13 +739,6 @@ class PageIndexClient:
                     raise PageIndexAPIError(
                         f"{shown} is empty — it configures nothing. Pass a "
                         "real value, or drop the argument.")
-                if name == "optimize" and value not in ("full", "merge", "off"):
-                    raise PageIndexAPIError(
-                        f'{shown} must be "full", "merge" or "off", got {value!r}.')
-                if (name in ("summary_max_words", "summary_concurrency")
-                        and isinstance(value, int) and value < 1):
-                    raise PageIndexAPIError(
-                        f"{shown} must be a positive int, got {value!r}.")
 
         _check_search(search, cloud=cloud_key is not None)
         _check_outline(outline, cloud=cloud_key is not None)
@@ -922,7 +773,7 @@ class PageIndexClient:
             if chat_mode == "own":
                 from .utils import ConfigLoader
                 overrides = {name: value for name, value in chat_conf.items()
-                             if name in ("chat_model", "retrieve_model")
+                             if name in ("model", "chat_model", "retrieve_model")
                              and value}
                 loader = ConfigLoader()
                 opt = loader.load(overrides or None)
@@ -951,16 +802,11 @@ class PageIndexClient:
                     f"read the local store. {exits}, or set your own chat "
                     "model instead.")
             from .utils import ConfigLoader
-            overrides = {name: value for name, value in
-                         {**index_conf, **chat_conf}.items()
-                         if name in ("model", "index_model", "summary_model",
-                                     "chat_model", "retrieve_model")
+            overrides = {name: value for name, value in chat_conf.items()
+                         if name in ("model", "chat_model", "retrieve_model")
                          and value}
             loader = ConfigLoader()
             opt = loader.load(overrides or None)
-            uses_model = _uses_index_model(loader, index_conf, overrides)
-            self.model = self.index_model = opt.index_model if uses_model else None
-            self.summary_model = opt.summary_model if uses_model else None
             self._chat_model = opt.chat_model
             self._chat_model_stock = (not (overrides.get("chat_model")
                                            or overrides.get("retrieve_model")
@@ -971,14 +817,6 @@ class PageIndexClient:
             from .local_api import LocalAPI
             self._api = LocalAPI(
                 storage_path=self.storage_path,
-                summary_model=self.summary_model,
-                index_backend=index_conf.get("index_backend"),
-                summary_max_words=index_conf.get("summary_max_words"),
-                summary_concurrency=index_conf.get("summary_concurrency"),
-                use_embedded_toc=index_conf.get("use_embedded_toc", True),
-                optimize=index_conf.get(
-                    "optimize", "full" if self.summary_model else "off"),
-                summary_reasoning_effort=index_conf.get("summary_reasoning_effort"),
                 search_api=self._relevance_search(search),
             )
             if outline == "cloud":
@@ -4374,32 +4212,19 @@ class PageIndexLocalClient(PageIndexClient):
         storage: Optional[Union[str, os.PathLike[str]]] = None,
         index: Optional[Union[Mapping[str, Any], str]] = None,
         chat: Optional[Union[Mapping[str, Any], str]] = None,
-        index_model: Optional[str] = None,
         chat_model: Optional[str] = None,
         model: Optional[str] = None,
-        summary_model: Optional[str] = None,
-        summary_max_words: Optional[int] = None,
-        summary_concurrency: Optional[int] = None,
-        summary_reasoning_effort: Optional[str] = None,
-        use_embedded_toc: Optional[bool] = None,
-        optimize: Optional[str] = None,
         retrieve_model: Optional[str] = None,
         storage_path: Optional[Union[str, os.PathLike[str]]] = None,
-        index_backend: Optional[dict[str, Any]] = None,
         chat_backend: Optional[dict[str, Any]] = None,
         instructions: Optional[str] = None,
         search: Optional[str] = None,
         outline: Optional[Literal["local", "cloud"]] = None,
     ):
         super().__init__(api_key, storage=storage, index=index, chat=chat,
-                         index_model=index_model, chat_model=chat_model,
-                         model=model, summary_model=summary_model,
-                         summary_max_words=summary_max_words,
-                         summary_concurrency=summary_concurrency,
-                         summary_reasoning_effort=summary_reasoning_effort,
-                         use_embedded_toc=use_embedded_toc, optimize=optimize,
+                         chat_model=chat_model, model=model,
                          retrieve_model=retrieve_model, storage_path=storage_path,
-                         index_backend=index_backend, chat_backend=chat_backend,
+                         chat_backend=chat_backend,
                          instructions=instructions, search=search, outline=outline)
 
 

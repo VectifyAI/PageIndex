@@ -610,24 +610,6 @@ def test_standard_index_gives_toc_and_split_parents_intros(tmp_path, monkeypatch
         ("C2", 20, 40), ("C2 (intro)", 20, 25), ("C2.a", 25, 32), ("C2.b", 32, 40)]
 
 
-def test_flash_gives_parents_their_intro_nodes(tmp_path, monkeypatch):
-    import pageindex.flash.api as flash_api
-    pdf = tmp_path / "doc.pdf"
-    pdf.write_bytes(build_pdf(["x"]))
-    monkeypatch.setattr(flash_api, "extract_toc", lambda pdf, **kw: {
-        "structure": [{"title": "R", "node_id": "0000", "start_index": 1, "end_index": 6, "nodes": [
-            {"title": "A", "node_id": "0001", "start_index": 3, "end_index": 4},
-            {"title": "X", "node_id": "0002", "start_index": 5, "end_index": 6}]}],
-        "page_texts": ["Cover", "Foreword", "A\nalpha", "alpha", "X\nbody", "body"]})
-
-    result = flash_api.page_index_flash(str(pdf), summary=False, optimize=False)
-
-    assert [(n["title"], n["node_id"], n["start_index"], n["end_index"])
-            for n in utils._subtree(result["structure"])] == [
-        ("R", "0000", 1, 6), ("R (intro)", "0001", 1, 2), ("A", "0002", 3, 4),
-        ("X", "0003", 5, 6)]
-
-
 def test_flash_preface_runs_onto_a_page_its_first_heading_does_not_open(tmp_path, monkeypatch):
     import pageindex.flash.api as flash_api
     pdf = tmp_path / "doc.pdf"
@@ -637,7 +619,7 @@ def test_flash_preface_runs_onto_a_page_its_first_heading_does_not_open(tmp_path
         monkeypatch.setattr(flash_api, "extract_toc", lambda pdf, third=third, **kw: {
             "structure": [{"title": "A", "node_id": "0000", "start_index": 3, "end_index": 4}],
             "page_texts": ["Cover", "Contents", third, "alpha"]})
-        preface = flash_api.page_index_flash(str(pdf), summary=False, optimize=False)["structure"][0]
+        preface = flash_api.page_index_flash(str(pdf))["structure"][0]
         ends.append((preface["title"], preface["node_id"], preface["end_index"]))
     assert ends == [("Preface", "0000", 2), ("Preface", "0000", 3)]
 

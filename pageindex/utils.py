@@ -2157,6 +2157,41 @@ def print_wrapped(text, width=100):
     for line in text.splitlines():
         print(textwrap.fill(line, width=width))
 
+def outline_to_structure(headings: list[dict], n_pages: int) -> list[dict]:
+    """An outline's headings, each ``{"title", "page"}`` and a ``"level"`` from 1 when
+    it nests, as a tree: a section runs onto the page the next heading starts on, a
+    parent to the end of its last descendant, and the last to the document's end."""
+    roots: list[dict] = []
+    stack: list[dict] = []
+    order: list[dict] = []
+    for heading in headings:
+        node = {"title": heading["title"], "node_id": "", "start_index": heading["page"],
+                "end_index": heading["page"], "nodes": []}
+        while len(stack) >= heading.get("level", 1):
+            stack.pop()
+        (stack[-1]["nodes"] if stack else roots).append(node)
+        stack.append(node)
+        order.append(node)
+    for index, node in enumerate(order):
+        boundary = order[index + 1]["start_index"] if index + 1 < len(order) else n_pages
+        node["end_index"] = max(node["start_index"], boundary)
+
+    def promote(nodes: list[dict]) -> int:
+        end = 0
+        for node in nodes:
+            if node["nodes"]:
+                node["end_index"] = max(node["end_index"], promote(node["nodes"]))
+            end = max(end, node["end_index"])
+        return end
+
+    promote(roots)
+    for index, node in enumerate(order):
+        node["node_id"] = str(index).zfill(4)
+        if not node["nodes"]:
+            del node["nodes"]
+    return roots
+
+
 def outline_headings(tree, level=1):
     """A tree's headings in reading order, each {'title', 'level', 'page'}:
     its depth and its first page."""

@@ -6,7 +6,6 @@ import dataclasses
 import json
 import logging
 import os
-import sys
 import tempfile
 import time
 from types import SimpleNamespace
@@ -121,36 +120,6 @@ def fake_sdk_version(monkeypatch, installed):
     monkeypatch.setattr(importlib.metadata, "version", version)
     monkeypatch.setattr(cc, "_claude_client",
                         lambda options: pytest.fail("the CLI would start"))
-
-
-@pytest.mark.parametrize("workflow", [False, True])
-@pytest.mark.parametrize("installed", ["0.1.53", "0.2.165", None])
-def test_indexing_names_an_old_or_missing_agent_sdk(
-        monkeypatch, tmp_path, sample_pdf, installed, workflow):
-    """Before 0.2.158 the route failed deep inside, on a TypeError about
-    verbatim_prompts; below 0.2.166 it is unverified."""
-    fake_sdk_version(monkeypatch, installed)
-    if workflow:  # the default: its session starts as indexing does
-        monkeypatch.delenv("PAGEINDEX_CLAUDE_CODE_WORKFLOW")
-    if installed is None:  # no module either
-        monkeypatch.setitem(sys.modules, "claude_agent_sdk", None)
-    client = PageIndexLocalClient(storage_path=str(tmp_path / "s"),
-                                  index_model="claude-code/haiku")
-    with pytest.raises(PageIndexAPIError, match=SDK_FIX):
-        client.submit_document(sample_pdf)
-
-
-@pytest.mark.parametrize("workflow", [False, True])
-def test_indexing_names_a_broken_agent_sdk(monkeypatch, tmp_path, sample_pdf, workflow):
-    """Its metadata passes the floor but the import fails."""
-    fake_sdk_version(monkeypatch, "0.2.168")
-    if workflow:
-        monkeypatch.delenv("PAGEINDEX_CLAUDE_CODE_WORKFLOW")
-    monkeypatch.setitem(sys.modules, "claude_agent_sdk", None)
-    client = PageIndexLocalClient(storage_path=str(tmp_path / "s"),
-                                  index_model="claude-code/haiku")
-    with pytest.raises(PageIndexAPIError, match=r"pip install 'pageindex\[claude\]'"):
-        client.submit_document(sample_pdf)
 
 
 @needs_claude
@@ -301,21 +270,6 @@ def test_an_effort_claude_code_does_not_list_is_refused_before_any_prompt(monkey
         assert asyncio.run(llm_acompletion(f"claude-code/{model}", "P",
                                            reasoning_effort=effort)) == "ok"
     assert sessions[-1].options.effort == "high"
-
-
-@needs_claude
-def test_flash_checks_a_claude_code_summary_effort_before_expand_bills(
-        monkeypatch, sample_pdf):
-    from pageindex.flash.api import page_index_flash
-    sessions = fake_cli(monkeypatch, result("ok"), models=[
-        {"value": "haiku", "supportedEffortLevels": ["low", "high"]}])
-    with pytest.raises(PageIndexAPIError, match="haiku takes reasoning_effort none, low, high, not"):
-        page_index_flash(sample_pdf, summary_model="claude-code/haiku",
-                         summary_reasoning_effort="minimal")
-    (check,) = sessions  # the check alone: no expand or summary run
-    assert check.prompt is None and check.closed
-    asyncio.run(cc.claude_code_check("claude-code/haiku", "low"))
-    assert sessions[-1].prompt is None and sessions[-1].closed
 
 
 @needs_claude
@@ -624,21 +578,6 @@ def test_a_scope_that_closes_as_its_workflow_launches_leaves_none_running(monkey
     assert seen.workflows == ["runs"] and seen.prompts == []
 
 
-@needs_claude
-def test_flash_refuses_bad_arguments_before_a_workflow_starts(monkeypatch, sample_pdf):
-    """Else on a long PDF the session's launch goes out while it is read."""
-    from pageindex.flash.api import page_index_flash
-    seen = fake_workflow(monkeypatch)
-    monkeypatch.setenv("PAGEINDEX_CLAUDE_CODE_WORKFLOW", "1")
-    with pytest.raises(ValueError, match="takes no summary_reasoning_effort='none'"):
-        page_index_flash(sample_pdf, summary_model="claude-code/haiku",
-                         summary_reasoning_effort="none")
-    with pytest.raises(ValueError, match="summary_concurrency must be"):
-        page_index_flash(sample_pdf, summary_model="claude-code/haiku",
-                         summary_concurrency=0)
-    assert seen.workflows == [] and seen.order == []
-
-
 def test_claude_code_summaries_keep_their_default_effort_under_a_backend():
     """The backend doesn't apply there; a None would put expand in the
     summaries' workflow and the summaries off low."""
@@ -817,41 +756,6 @@ def test_as_claude_mcp_drops_it_for_the_apps_own_sessions(
     claude_agent_config() builds its server through as_claude_mcp()."""
     chat_client.as_claude_mcp()
     assert_drops_only_the_probe_warning(asyncio_log, caplog)
-
-
-@needs_claude
-def test_flash_indexing_on_claude_code(monkeypatch, tmp_path, sample_pdf):
-    usage = {"input_tokens": 5, "cache_read_input_tokens": 100,
-             "cache_creation_input_tokens": 20, "output_tokens": 7,
-             "output_tokens_details": {"thinking_tokens": 4}}
-    sessions = fake_cli(monkeypatch, result("A two-page fruit memo.", usage=usage))
-    client = PageIndexLocalClient(storage_path=str(tmp_path / "s"),
-                                  index_model="claude-code/haiku")
-    doc = client.submit_document(sample_pdf)
-    assert client.get_document(doc["doc_id"])["description"] == "A two-page fruit memo."
-    assert sessions and all(s.options.model == "haiku" for s in sessions)
-    # every run's usage reaches submit_document's tally, as LiteLLM calls' do
-    runs = len(sessions)
-    assert doc["usage"] == {
-        "prompt_tokens": 125 * runs, "completion_tokens": 7 * runs,
-        "total_tokens": 132 * runs,
-        "prompt_tokens_details": {"cached_tokens": 100 * runs,
-                                  "cache_write_tokens": 20 * runs},
-        "completion_tokens_details": {"reasoning_tokens": 4 * runs}}
-
-
-@needs_claude
-def test_a_refused_index_call_still_counts_its_usage(monkeypatch, tmp_path,
-                                                      sample_pdf):
-    sessions = fake_cli(monkeypatch, result(
-        "refused", is_error=True, status=400,
-        usage={"input_tokens": 5, "output_tokens": 7}))
-    client = PageIndexLocalClient(storage_path=str(tmp_path / "s"),
-                                  index_model="claude-code/haiku")
-    doc = client.submit_document(sample_pdf)
-    assert sessions
-    assert doc["usage"]["prompt_tokens"] == 5 * len(sessions)
-    assert doc["usage"]["completion_tokens"] == 7 * len(sessions)
 
 
 # ── chat ──

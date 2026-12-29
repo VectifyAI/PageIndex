@@ -1,0 +1,30 @@
+[package]
+name = "pageindex-lite"
+version = "0.1.0"
+edition = "2021"
+description = "PageIndex Lite: a flat outline of a PDF from its layout, without a model."
+license = "MIT"
+publish = false
+
+[lib]
+name = "pageindex_lite"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = []
+# The Python extension module, pageindex_lite._native.
+python = ["dep:pyo3"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+indexmap = "2"
+pyo3 = { version = "0.30", features = ["extension-module"], optional = true }
+unicode-normalization = "=0.1.24"
+rayon = "1.12.0"
+rustc-hash = "2"
+
+[profile.release]
+debug = 1
+lto = "fat"
+codegen-units = 1

@@ -369,8 +369,6 @@ def safe_column_index(block) -> int:
 def try_classify_heading(page_scan: PageScanState, other_block: Block) -> Optional[HeadingCandidate]:
     """Try to build a candidate for a block, then apply rejection gates."""
     candidate = classify_heading(page_scan, other_block)
-    if len(candidate.numbering) > 1:
-        return None
     if candidate.type in (8, 9, 10):
         return candidate
     if candidate.type == 12:

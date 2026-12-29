@@ -115,48 +115,9 @@ class LocalAPI:
     ``storage_path`` has. ``search_api``, a CloudAPI, is for Relevance Search; without one
     it is Keyword Search."""
 
-    def __init__(self, storage_path: str, summary_model: str | None = None,
-                 index_backend: dict | None = None,
-                 summary_max_words: int | None = None,
-                 summary_concurrency: int | None = None,
-                 use_embedded_toc: bool = True,
-                 optimize: str = "full",
-                 summary_reasoning_effort: str | None = None,
-                 library: Path | None = None, search_api=None):
+    def __init__(self, storage_path: str, library: Path | None = None, search_api=None):
         self._library = library or library_at(storage_path)
         self._search_api = search_api
-        self._summary_model = summary_model
-        self._index_backend = index_backend
-        self._summary_max_words = summary_max_words
-        self._summary_reasoning_effort = summary_reasoning_effort
-        self._summary_concurrency = summary_concurrency
-        self._use_embedded_toc = use_embedded_toc
-        self._optimize = optimize
-
-    def _with_backend(self, usage, models, func, *args):
-        """Scope the indexing lane's connection overrides and the `usage`
-        tally around one operation — runs inside whatever thread
-        run_off_loop picked. A reasoning effort among the overrides goes to
-        each of `models`, the ones the operation calls, as chosen_effort
-        carries it to that one, or fails first."""
-        from .integrations.claude_agent_sdk import is_claude_code
-        from .utils import _llm_backend, _llm_effort, _llm_usage, chosen_effort
-        backend = self._index_backend
-        effort = (backend or {}).get("reasoning_effort")
-        token = _llm_backend.set(backend)  # chosen_effort reads it
-        usage_token = _llm_usage.set(usage)
-        effort_token = None
-        try:
-            effort_token = _llm_effort.set({
-                model: chosen_effort(model, effort, name='index_backend["reasoning_effort"]')
-                for model in dict.fromkeys(models)
-                if effort and model and not is_claude_code(model)})
-            return func(*args)
-        finally:
-            if effort_token is not None:
-                _llm_effort.reset(effort_token)
-            _llm_usage.reset(usage_token)
-            _llm_backend.reset(token)
 
     # ── the database ──
 
@@ -310,7 +271,7 @@ class LocalAPI:
                 if cloud_outline is not None and not (ours.get("tier") and _serves(
                         ours, tier or ("standard" if outline_structure else None),
                         outline_structure)):
-                    self._replace_outline(document, cloud_outline, usage)
+                    self._replace_outline(document, cloud_outline)
                 return {"doc_id": document.id, "name": document.name, "usage": usage}
             try:
                 return self._index(document, file_path, mode, metadata, collection_id,
@@ -367,8 +328,7 @@ class LocalAPI:
                 "blank or scans, and scans need PageIndex Cloud.",
                 status_code=400)
         usage = _usage()
-        structure, description, job = self._outlined(
-            prefix, file_path, page_texts, usage, cloud_outline)
+        structure, job = self._outlined(prefix, file_path, page_texts, cloud_outline)
 
         with self._lock():
             self._check_fields(metadata, collection_id, prefix)
@@ -378,46 +338,36 @@ class LocalAPI:
                     f"{prefix}: it was deleted meanwhile.", status_code=404)
             document.set_outline(_encodable(remove_fields(structure, fields=["text"])))
             # Last: from here on the document is there for others.
-            _keep(document, description=description, createdAt=_now_iso(),
+            _keep(document, createdAt=_now_iso(),
                   metadata=metadata, mode=mode,
                   **{key: job[key] for key in ("tier", "outline_structure") if job})
         return {"doc_id": doc_id, "name": document.name, "usage": usage}
 
-    def _outlined(self, prefix: str, file_path: str, page_texts: list[str], usage: dict,
+    def _outlined(self, prefix: str, file_path: str, page_texts: list[str],
                   cloud_outline: Callable[[str], dict] | None,
-                  ) -> tuple[list, str | None, dict[str, Any]]:
-        """The PDF's tree, its description, and the cloud's job when it made them, or
-        {}."""
-        from .flash.embedded_toc import bookmarks_to_structure
-        from .utils import LLMRetriesExhausted, run_off_loop
-        outline, job = [], {}
+                  ) -> tuple[list, dict[str, Any]]:
+        """The PDF's outline, as a tree, and the cloud's job when it made it, or {}."""
+        from .utils import outline_to_structure
+        job = {}
         try:
             if cloud_outline is not None:
                 job = cloud_outline(file_path)
-                outline = [{"page_texts": page_texts, "structure": bookmarks_to_structure(
-                    [{"level": 1, **heading} for heading in job["result"]["outline"]],
-                    len(page_texts))}]
-            structure, description = run_off_loop(
-                self._with_backend, usage, (self._summary_model,),
-                self._index_flash, file_path, *outline)
+                structure = outline_to_structure(job["result"]["outline"], len(page_texts))
+            else:
+                structure = self._index_flash(file_path)
         except PageIndexAPIError:
             raise
-        except LLMRetriesExhausted as e:
-            # with a status its message names the cause; the chain stays on __context__
-            raise PageIndexAPIError(f"{prefix}: {e}") from (
-                None if e.status_code else e)
         except Exception as e:
             raise PageIndexAPIError(f"{prefix}: {e}") from e
         self._check_page_bounds(structure, len(page_texts), prefix)
-        return structure, description, job
+        return structure, job
 
-    def _replace_outline(self, document, cloud_outline: Callable[[str], dict],
-                         usage: dict) -> None:
+    def _replace_outline(self, document, cloud_outline: Callable[[str], dict]) -> None:
         from .utils import remove_fields
         prefix = "Failed to submit document"
-        structure, description, job = self._outlined(
+        structure, job = self._outlined(
             prefix, str(document.file_path), [page.text or "" for page in document],
-            usage, cloud_outline)
+            cloud_outline)
         with self._lock():
             # As it is now: it may have been moved, or deleted, meanwhile.
             document, _ = self._require_doc(document.id, prefix)
@@ -425,7 +375,7 @@ class LocalAPI:
             document.set_outline(_encodable(remove_fields(structure, fields=["text"])))
             _keep(document, **{
                 "createdAt": document.created_at, **ours,
-                "description": description or ours.get("description"), "mode": "cloud",
+                "mode": "cloud",
                 "tier": job["tier"], "outline_structure": job["outline_structure"]})
 
     @staticmethod
@@ -445,36 +395,15 @@ class LocalAPI:
                 )
             stack.extend(node.get("nodes") or [])
 
-    def _index_flash(self, file_path: str,
-                     outline: dict | None = None) -> tuple[list, str | None]:
-        """Flash's headings at one level, or the ``outline`` given as it is, with
-        its summaries."""
+    def _index_flash(self, file_path: str) -> list:
+        """Flash's headings, at one level."""
         from .flash import page_index_flash
         from .flash.api import flash_rejection_reason
-        from .utils import (create_clean_structure_for_description,
-                            generate_doc_description, write_node_id)
-        result = page_index_flash(file_path, summary=self._summary_model is not None,
-                                  summary_model=self._summary_model,
-                                  optimize=False if outline or self._optimize == "off"
-                                  else self._optimize,
-                                  optimize_model=self._summary_model,
-                                  summary_concurrency=self._summary_concurrency,
-                                  summary_max_words=self._summary_max_words,
-                                  summary_reasoning_effort=self._summary_reasoning_effort,
-                                  use_embedded_toc=self._use_embedded_toc,
-                                  outline=outline, flat=outline is None)
-        structure = result.get("structure", [])
-        reason = flash_rejection_reason(result) if outline is None else None
+        result = page_index_flash(file_path)
+        reason = flash_rejection_reason(result)
         if reason:
             raise PageIndexAPIError(f"Failed to submit document: {reason}")
-        write_node_id(structure)
-        if self._summary_model is None or not structure:
-            return structure, None
-        description = generate_doc_description(
-            create_clean_structure_for_description(structure, top_level_only=True),
-            model=self._summary_model,
-        )
-        return structure, description
+        return result.get("structure", [])
 
     # ── tree / ocr ──
 

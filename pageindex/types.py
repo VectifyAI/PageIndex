@@ -2,9 +2,9 @@
 
 The slots are the grouped spelling of the flat constructor arguments —
 the same arguments with the side prefix factored out of the names
-(``index={"model": ...}`` is ``index_model=``), one spelling per side.
+(``chat={"model": ...}`` is ``chat_model=``), one spelling per side.
 A dict declares its
-side by its keys (cloud takes a key, local takes models); an optional
+side by its keys (cloud takes a key, local a storage path); an optional
 ``"mode"`` field states the side explicitly and must agree with the
 other keys. The ``"pageindex-cloud"`` string is the label spelling for
 "this side is managed" — a synonym of ``"cloud"``.
@@ -30,14 +30,6 @@ class LocalIndexConfig(TypedDict, total=False):
     """Documents indexed and stored locally."""
 
     mode: Literal["local"]
-    model: str
-    summary_model: str
-    summary_max_words: int
-    summary_concurrency: int
-    summary_reasoning_effort: str
-    use_embedded_toc: bool
-    optimize: Literal["full", "merge", "off"]
-    backend: dict
     storage_path: Union[str, os.PathLike[str]]
 
 

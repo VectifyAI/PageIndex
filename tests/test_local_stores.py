@@ -26,10 +26,8 @@ from pageindex.local_search import passages
 TEXT = [(40, 740 - 14 * line, 10, f"Line {line}: the harvest costs of apples.")
         for line in range(40)]
 CHART = "A chart of pears"
-TREE = [{"title": "Fruit", "node_id": "0000", "start_index": 1, "end_index": 2,
-         "summary": "About fruit.",
-         "nodes": [{"title": "Pears", "node_id": "0001", "start_index": 2,
-                    "end_index": 2, "nodes": []}]}]
+TREE = [{"title": "Fruit", "node_id": "0000", "start_index": 1, "end_index": 1},
+        {"title": "Pears", "node_id": "0001", "start_index": 2, "end_index": 2}]
 _INDEX_FLASH = LocalAPI._index_flash
 
 
@@ -39,9 +37,9 @@ def _folder_ids(client):
 
 @pytest.fixture(autouse=True)
 def _outline(monkeypatch):
-    """Documents are given TREE for an outline, and a description."""
-    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (
-        json.loads(json.dumps(TREE)), "A test document."))
+    """Documents are given TREE for an outline."""
+    monkeypatch.setattr(LocalAPI, "_index_flash",
+                        lambda self, path: json.loads(json.dumps(TREE)))
 
 
 @pytest.fixture
@@ -172,7 +170,7 @@ def test_a_document_is_not_listed_until_it_is_indexed(client, submit, monkeypatc
     def index(self, path):
         seen.append((client.list_documents()["total"],
                      len(_run(client, "list_documents")["documents"])))
-        return json.loads(json.dumps(TREE)), None
+        return json.loads(json.dumps(TREE))
     monkeypatch.setattr(LocalAPI, "_index_flash", index)
     submit()
     assert seen == [(0, 0)] and client.list_documents()["total"] == 1
@@ -191,7 +189,7 @@ def test_a_file_sent_twice_at_once_is_submitted_one_after_the_other(
             pass
         if fails:
             raise RuntimeError("no outline")
-        return json.loads(json.dumps(TREE)), None
+        return json.loads(json.dumps(TREE))
     monkeypatch.setattr(LocalAPI, "_index_flash", index)
 
     def send():
@@ -215,10 +213,8 @@ def test_what_is_kept_of_a_document(client, submit):
     document = client.get_document(doc_id)
     assert (document["name"], document["description"], document["status"],
             document["pageNum"], document["metadata"]["year"]) == (
-        "report.pdf", "A test document.", "completed", 2, 2026)
-    root, = client._api.get_tree(doc_id)
-    assert (root["title"], root["summary"], root["nodes"][0]["title"]) == (
-        "Fruit", "About fruit.", "Pears")
+        "report.pdf", None, "completed", 2, 2026)
+    assert [node["title"] for node in client._api.get_tree(doc_id)] == ["Fruit", "Pears"]
     assert [page["page"] for page in client.get_page_content(doc_id, "1-2")] == [1, 2]
     client.delete_document(doc_id)
     with pytest.raises(PageIndexAPIError, match="not found"):
@@ -993,7 +989,7 @@ def test_a_collection_deleted_meanwhile_takes_no_document(client, submit, monkey
 
     def index(self, path):
         client.delete_collection(papers)
-        return json.loads(json.dumps(TREE)), None
+        return json.loads(json.dumps(TREE))
     monkeypatch.setattr(LocalAPI, "_index_flash", index)
     with pytest.raises(PageIndexAPIError, match="Collection not found"):
         submit(collection_id=papers)
@@ -1468,7 +1464,6 @@ def test_update_document(client, submit):
         "collectionId": None, "path": "Archive/report.pdf"}
     document = client.get_document(doc_id)
     assert document["metadata"] == {"year": 2025, "team": "a"}
-    assert document["description"] == "A test document."
     client.update_document(doc_id, folder_id="root")
     assert client.get_document(doc_id)["path"] == "report.pdf"
     for change in ({"folder_id": "Nowhere"}, {"metadata": "year"}):
@@ -1518,15 +1513,11 @@ def test_a_mistyped_folder_path_is_answered_with_the_nearest_folders(client, sub
     assert "NOT_FOUND" in held and "Clients/Acme" not in held
 
 
-def test_a_document_without_a_description_is_listed_with_its_beginning(client, submit,
-                                                                       monkeypatch):
-    submit("described.pdf")
-    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (TREE, None))
+def test_a_document_without_a_description_is_listed_with_its_beginning(client, submit):
     submit("plain.pdf")
-    plain, described = _run(client, "list_documents")["documents"]
+    plain, = _run(client, "list_documents")["documents"]
     assert plain["preview"].startswith("Line 0: the harvest costs of apples. Line 1")
     assert len(plain["preview"]) == 300 and "description" not in plain
-    assert described["description"] and "preview" not in described
 
 
 def test_a_chat_held_to_some_documents_sees_only_those(client, submit):
@@ -1551,11 +1542,12 @@ def test_search_documents(client, submit):
     submit("pears.pdf", [CHART, CHART])
     found = _run(client, "search_documents", questions=["the cost of it", "pear", "zebra"])
     costs, pears, zebra = found["results"]
+    assert costs["documents"][0].pop("preview").startswith(
+        "Line 0: the harvest costs of apples.")
     assert costs["documents"] == [{"name": "apples.pdf", "path": "Research/apples.pdf",
                                    "page_count": 2, "matching_pages": [1],
                                    "created_at": _run(client, "get_document", path=
                                                       "Research/apples.pdf")["created_at"],
-                                   "description": "A test document.",
                                    "metadata": {"year": 2026}}]
     assert _paths(pears) == ["pears.pdf", "Research/apples.pdf"]
     assert zebra == {"question": "zebra", "documents": []}
@@ -1589,15 +1581,6 @@ def test_search_documents_leaves_out_those_that_match_far_less(client, submit):
     assert any("top_k" in option for option in found["next_steps"]["options"])
     every = _run(client, "search_documents", top_k=5, **question)
     assert _paths(every["results"][0]) == ["orchard.pdf", "visitors.pdf"]
-
-
-def test_search_documents_by_their_descriptions(client, submit, monkeypatch):
-    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (
-        json.loads(json.dumps(TREE)), "A handbook of photosynthesis."))
-    submit("scan.pdf")
-    found, = _run(client, "search_documents", questions=["photosynthesis"])["results"]
-    document, = found["documents"]
-    assert (document["name"], document["matching_pages"]) == ("scan.pdf", [])
 
 
 def test_a_pdfs_own_title_does_not_name_it(client, tmp_path):
@@ -1802,7 +1785,7 @@ def test_a_picture_page_is_shown_as_drawn_when_its_document_was_added(
 
 def test_a_process_forked_while_a_pdf_is_read_reads_pdfs(sample_pdf):
     def read(pdf):
-        return page_index_flash(pdf, summary=False, optimize=False)
+        return page_index_flash(pdf)
     read(sample_pdf)  # macOS ends a child that is the first to load what PDFium uses
     held, done = threading.Event(), threading.Event()
 
@@ -2110,28 +2093,21 @@ def test_a_locally_made_outline_has_no_levels(monkeypatch, tmp_path):
     monkeypatch.setattr(LocalAPI, "_index_flash", _INDEX_FLASH)
     fruit, pears, prices = ([(40, 740, 20, title), *TEXT[4:]]
                             for title in ("Fruit", "Pears", "Prices"))
-    writer = PdfWriter()
-    writer.append_pages_from_reader(
-        PdfReader(BytesIO(build_pdf([fruit, TEXT, pears, prices]))))
-    chapter = writer.add_outline_item("Fruit", 0)
-    writer.add_outline_item("Pears", 2, parent=chapter)
-    writer.add_outline_item("Prices", 3)
     path = tmp_path / "report.pdf"
-    with path.open("wb") as file:
-        writer.write(file)
+    path.write_bytes(build_pdf([fruit, TEXT, pears, prices]))
     client = PageIndexClient(storage_path=str(tmp_path / "store"))
     doc_id = client.submit_document(path)["doc_id"]
 
     assert [(node["title"], node["node_id"], node["start_index"], node["end_index"])
             for node in client._api.get_tree(doc_id)] == [
-        ("Fruit", "0000", 1, 2), ("Pears", "0001", 3, 4), ("Prices", "0002", 4, 4)]
+        ("Preface", "0000", 1, 2), ("Pears", "0001", 3, 3), ("Prices", "0002", 4, 4)]
     outline = client.get_outline(doc_id, format="json")
     assert outline["outline_structure"] == "flat"
     assert outline["result"]["outline"] == [
-        {"title": "Fruit", "page": 1}, {"title": "Pears", "page": 3},
+        {"title": "Preface", "page": 1}, {"title": "Pears", "page": 3},
         {"title": "Prices", "page": 4}]
     assert client.get_outline(doc_id)["result"]["outline"] == (
-        "p.1 Fruit\np.3 Pears\np.4 Prices")
+        "p.1 Preface\np.3 Pears\np.4 Prices")
     assert PageOutlineClient(mode="local").outline(path, format="json")[
         "result"] == outline["result"]
     with pytest.raises(PageIndexAPIError, match='outline="cloud"'):
@@ -2236,26 +2212,15 @@ def test_pageindex_add_has_outlines_made_in_the_cloud(cloud, tmp_path, monkeypat
     assert outline["result"]["outline"][1] == {"title": "Pears", "page": 2}
 
 
-def test_an_outline_made_in_the_cloud_is_summarized_here_as_it_is(cloud, tmp_path,
-                                                                  monkeypatch):
-    from pageindex import utils
-    prompts = []
-
-    async def summarize(model, prompt, **options):
-        prompts.append(prompt)
-        return "A summary."
-    monkeypatch.setattr(utils, "llm_acompletion", summarize)
-    monkeypatch.setattr(utils, "llm_completion", lambda *a, **k: "A description.")
-    client = cloud.client(outline="cloud", index_model="gpt-4o")
+def test_an_outline_made_in_the_cloud_is_kept_here_as_it_is(cloud, tmp_path):
+    client = cloud.client(outline="cloud")
     path = tmp_path / "report.pdf"
     path.write_bytes(build_pdf([TEXT, CHART, TEXT]))
     doc_id = client.submit_document(path, outline_structure="hierarchical")["doc_id"]
     fruit, prices = client._api.get_tree(doc_id)
     assert [fruit["title"], fruit["nodes"][0]["title"], prices["title"]] == [
         "Fruit", "Pears", "Prices"]
-    assert fruit["summary"] == prices["summary"] == "A summary."
-    assert any("harvest costs" in prompt for prompt in prompts)
-    assert client.get_document(doc_id)["description"] == "A description."
+    assert "summary" not in fruit and client.get_document(doc_id)["description"] is None
 
     cloud.headings = []  # a letter, say
     path.write_bytes(build_pdf([TEXT, CHART]))

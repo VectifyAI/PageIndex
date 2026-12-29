@@ -162,7 +162,7 @@ def load_pages(pdf_path):
     """Per-page text, and per-page lines in reading order, as flash reads them."""
     from .flash.api import _page_lines
     from .flash.main import extract_toc
-    text = extract_toc(pdf_path, use_embedded_toc=False)["page_texts"]
+    text = extract_toc(pdf_path)["page_texts"]
     return text, _page_lines(text)
 
 
@@ -1006,16 +1006,14 @@ async def optimize(structure, pages, lines, model=None, routing=ROUTING_COST,
 
 
 def optimize_tree(doc, pdf_path=None, model=None, do_expand=None, **kwargs):
-    """Legacy, and will be removed: ``page_index_flash()`` optimizes the tree it
-    builds. Synchronous entry point over a loaded structure dict or a JSON path.
+    """Legacy, and will be removed. Synchronous entry point over a loaded structure dict or a JSON path.
 
     `doc` is the {"structure": [...]} dict produced by the tree builders (other
     keys are preserved). Without `pdf_path` only merge runs; expand needs the
     page text. Returns the run summary; the refined tree is doc["structure"].
     """
     warnings.warn(
-        "optimize_tree() is legacy, and will be removed in a future release. "
-        "page_index_flash() optimizes the tree it builds.",
+        "optimize_tree() is legacy, and will be removed in a future release.",
         FutureWarning, stacklevel=2)
     if isinstance(doc, str):
         doc = json.load(open(doc))

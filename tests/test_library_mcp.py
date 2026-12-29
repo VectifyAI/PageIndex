@@ -191,7 +191,7 @@ def test_which_search_the_command_gets(monkeypatch):
 
 
 def test_a_refused_relevance_search_names_the_command_s_way_out(monkeypatch, tmp_path):
-    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (TREE, None))
+    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: TREE)
     client = PageIndexClient(storage_path=str(tmp_path / "store"))
     (tmp_path / "report.pdf").write_bytes(build_pdf([LINES, "A chart of pears"]))
     client.submit_document(str(tmp_path / "report.pdf"))
@@ -222,7 +222,7 @@ async def _talk(*options):
 
 def test_pageindex_mcp_over_stdio(tmp_path, monkeypatch):
     import anyio
-    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (TREE, None))
+    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: TREE)
     client = PageIndexClient(storage_path=str(tmp_path / "store"))
     client.create_folder("Research")
     (tmp_path / "report.pdf").write_bytes(build_pdf([LINES, "A chart of pears"]))
@@ -279,7 +279,7 @@ def test_pageindex_mcp_offers_the_cited_answer_prompt(tmp_path):
 
 def test_pageindex_mcp_of_one_collection(tmp_path, monkeypatch, capsys):
     import anyio
-    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (TREE, None))
+    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: TREE)
     store = str(tmp_path / "store")
     client = PageIndexClient(storage_path=store)
     papers = client.create_collection("Papers")["collection"]["id"]
@@ -302,7 +302,7 @@ def test_pageindex_mcp_of_one_collection(tmp_path, monkeypatch, capsys):
 
 def test_an_mcp_client_deletes_documents_only_with_manage(tmp_path, monkeypatch):
     import anyio
-    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (TREE, None))
+    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: TREE)
     client = PageIndexClient(storage_path=str(tmp_path / "store"))
     (tmp_path / "report.pdf").write_bytes(build_pdf([LINES, "A chart of pears"]))
     client.submit_document(str(tmp_path / "report.pdf"))
@@ -324,7 +324,7 @@ def test_manage_is_not_for_another_programs_library(library, collection, tmp_pat
 
 
 def test_pageindex_add(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (TREE, None))
+    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: TREE)
     good, bad = tmp_path / "report.pdf", tmp_path / "notes.txt"
     good.write_bytes(build_pdf([LINES, "A chart of pears"]))
     bad.write_text("notes")
@@ -342,7 +342,7 @@ def test_pageindex_add(tmp_path, monkeypatch, capsys):
 
 
 def test_pageindex_add_to_a_collection(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (TREE, None))
+    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: TREE)
     path, store = tmp_path / "report.pdf", str(tmp_path / "store")
     path.write_bytes(build_pdf([LINES, "A chart of pears"]))
     add = ["add", str(path), "--storage-path", store, "--collection"]
@@ -363,7 +363,7 @@ def test_pageindex_add_to_a_collection(tmp_path, monkeypatch, capsys):
 @pytest.mark.parametrize("first, then", [("Caf\u00e9", "Cafe\u0301"), ("Cafe\u0301", "Caf\u00e9")])
 def test_pageindex_add_to_a_collection_in_either_unicode_form(
         first, then, tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: (TREE, None))
+    monkeypatch.setattr(LocalAPI, "_index_flash", lambda self, path: TREE)
     path, store = tmp_path / "report.pdf", str(tmp_path / "store")
     path.write_bytes(build_pdf([LINES, "A chart of pears"]))
     add = ["add", str(path), "--storage-path", store, "--collection"]
