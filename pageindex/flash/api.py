@@ -129,10 +129,38 @@ def flash_rejection_reason(result: dict) -> str | None:
     return None
 
 
+def _lite():
+    """``pageindex_lite``, the Rust port of this package with its own PDF
+    reader, when it is installed and ``PAGEINDEX_LITE`` is not ``0``."""
+    if os.environ.get("PAGEINDEX_LITE", "").strip() == "0":
+        return None
+    try:
+        import pageindex_lite
+    except ImportError:
+        return None
+    return pageindex_lite
+
+
+def _extract(pdf) -> dict:
+    """extract_toc's result for ``pdf``: from pageindex_lite when it is
+    there, else from the Python pipeline. Either way the PDF is checked
+    first, so a missing, empty or encrypted file fails the same way."""
+    lite = _lite()
+    with PDFIUM_LOCK:  # against another thread that indexes too
+        handle = _validate_pdf(pdf)
+        if lite is None:
+            return extract_toc(handle)
+    if isinstance(handle, (str, Path)):
+        data, name = Path(handle).read_bytes(), Path(str(handle)).name
+    else:
+        data, name = handle.getvalue(), "document.pdf"
+    # The GIL is released inside; pages are read and laid out in parallel.
+    return lite.extract_toc(data, name)
+
+
 def page_index_flash(pdf) -> dict:
     """A PDF's outline from its page layout, with no model: its headings at one level, in reading order. Args: pdf: path to a PDF file (``str`` or ``pathlib.Path``) or an in-memory binary stream (``io.BytesIO``). Returns: dict with keys ``doc_name``, ``doc_title``, ``structure`` (a list of ``{"title", "node_id", "start_index", "end_index"}`` dicts, page indexes 1-based; each section runs to the page the next one starts on, or the page before it when the next heading opens its page; an outline that starts after page 1 is preceded by a ``Preface`` node covering the pages before it, and the first section's page too unless that heading opens it) and ``has_abstract_or_references_section`` (True when an entry is an abstract or references heading). ``toc_source`` says where the structure came from: ``"detected"`` (the layout), ``"pages"`` (no heading found, so one node per page titled ``Page N``, a structure the local client and CLI refuse past ``FLAT_TREE_MAX_NODES`` pages) or ``"unreadable"`` (no page carries text; ``structure`` is empty)."""
-    with PDFIUM_LOCK:  # against another thread that indexes too
-        result = extract_toc(_validate_pdf(pdf))
+    result = _extract(pdf)
     page_texts = result.pop("page_texts", None) or []
     structure = result.get("structure", [])
     if not structure:

@@ -612,6 +612,7 @@ def test_standard_index_gives_toc_and_split_parents_intros(tmp_path, monkeypatch
 
 def test_flash_preface_runs_onto_a_page_its_first_heading_does_not_open(tmp_path, monkeypatch):
     import pageindex.flash.api as flash_api
+    monkeypatch.setenv("PAGEINDEX_LITE", "0")  # the Python extract_toc is the one stubbed
     pdf = tmp_path / "doc.pdf"
     pdf.write_bytes(build_pdf(["x"]))
     ends = []
