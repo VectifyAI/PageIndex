@@ -373,6 +373,7 @@ def test_out_of_range_pages_reported_as_ranges(client, store_path):
                             pages="1,5-9")
     assert not is_error
     assert "Pages 5-9 were out of range" in partial["next_steps"]["summary"]
+    assert any("search_pages()" in option for option in partial["next_steps"]["options"])
 
     spread, is_error = run(client, "read_pages", mode="text", path="report.pdf",
                            pages="1,5,9")

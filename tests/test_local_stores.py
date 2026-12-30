@@ -1890,9 +1890,10 @@ def test_text_without_pictures_says_when_to_look_at_them(client, submit):
 
     def told(**asked):
         result = _run(client, "read_pages", path="report.pdf", **asked)
-        return "text looks incomplete" in json.dumps(result["next_steps"])
+        return "for just the pages that hold the answer" in json.dumps(result["next_steps"])
     assert told(pages="1", mode="text")
-    assert not told(pages="1-2", mode="text")  # page 2's picture is attached
+    assert told(pages="1-2", mode="text")
+    assert not told(pages="2", mode="text")  # its picture is attached
     assert not told(pages="1")
 
 

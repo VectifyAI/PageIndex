@@ -1503,7 +1503,8 @@ def _read_text(client, collection_id: Optional[str], path: str, pages: str,
             remaining.append(page)
 
     options = [
-        "Request additional pages as needed",
+        "If these pages do not hold the answer, keep looking: read the pages around them, "
+        "or find others with search_pages(), asking in other words",
     ]
     extra: dict[str, Any] = {}
     if _pictures:
@@ -1651,10 +1652,12 @@ def _read_pages(client, collection_id: Optional[str], path: str, pages: str,
     payload, is_error = read(
         client, collection_id, path, pages,
         wait_for_completion=wait_for_completion, _allowed_ids=_allowed_ids)
-    if read is _read_text and not is_error and "picture_pages" not in payload:
+    if (read is _read_text and not is_error
+            and payload.get("attached_picture_pages") != payload["returned_pages"]):
         payload["next_steps"]["options"].append(
-            'See a page\'s picture with read_pages(mode="image") when its text looks '
-            "incomplete or it has tables or charts")
+            "This text finds the pages, but it can be wrong or incomplete, most of all in "
+            "tables and charts: before you answer from a page or cite it, see its picture "
+            'with read_pages(mode="image"), for just the pages that hold the answer')
     return payload, is_error
 
 
