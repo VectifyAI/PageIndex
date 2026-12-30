@@ -127,9 +127,35 @@ pub fn read_doc_input(
     options: SpanOptions,
 ) -> Result<DocInput, crate::Error> {
     let doc = load_document(pdf)?;
-    let pages = farser::read_loaded_pages(&doc, read)?;
+    let mut pages = farser::read_loaded_pages(&doc, read)?;
+    // Runs as painted have right-to-left text from its last letter; the
+    // reader's merged lines have it in reading order.
+    if !read.merge_lines && pages.iter().any(has_rtl) {
+        let merged = farser::ReadOptions {
+            merge_lines: true,
+            ..read
+        };
+        for (page, lines) in pages
+            .iter_mut()
+            .zip(farser::read_loaded_pages(&doc, merged)?)
+        {
+            if has_rtl(page) {
+                *page = lines;
+            }
+        }
+    }
     let fonts = DocFonts::from_doc(&doc);
     Ok(doc_input(name, &pages, &fonts, options))
+}
+
+/// Whether the page has Hebrew or Arabic script, their presentation forms
+/// included.
+fn has_rtl(page: &PageItems) -> bool {
+    page.items.iter().any(|item| {
+        item.text
+            .chars()
+            .any(|c| matches!(c as u32, 0x590..=0x8FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFC))
+    })
 }
 
 /// Load a PDF as the reader does.
@@ -979,4 +1005,67 @@ fn emit(j: Joined<'_>, options: SpanOptions) -> Option<SpanInput> {
         skew: Num(j.skew),
         font_family: String::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use farser::lopdf::{dictionary, Document, Object, Stream};
+
+    /// One page showing `codes` of a font whose code n is `letters[n - 1]`.
+    fn pdf(letters: &str, codes: &[u8]) -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let map: String = letters
+            .chars()
+            .enumerate()
+            .map(|(i, c)| format!("<{:02X}> <{:04X}>\n", i + 1, c as u32))
+            .collect();
+        let cmap = format!(
+            "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
+             1 begincodespacerange <00> <FF> endcodespacerange\n\
+             {} beginbfchar\n{map}endbfchar\nendcmap end end",
+            letters.chars().count()
+        );
+        let to_unicode = doc.add_object(Stream::new(dictionary! {}, cmap.into_bytes()));
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "TrueType", "BaseFont" => "Arial",
+            "FirstChar" => 1, "LastChar" => letters.chars().count() as i64,
+            "Widths" => vec![Object::Integer(600); letters.chars().count()],
+            "ToUnicode" => to_unicode,
+        });
+        let shown: String = codes.iter().map(|c| format!("{c:02X}")).collect();
+        let content = format!("BT /F1 20 Tf 50 100 Td <{shown}> Tj ET");
+        let contents = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+        let pages = doc.new_object_id();
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => contents,
+            "MediaBox" => vec![0.into(), 0.into(), 300.into(), 200.into()],
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+        });
+        doc.objects.insert(
+            pages,
+            dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }.into(),
+        );
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn texts(pdf: &[u8]) -> Vec<String> {
+        let input = read_doc_input(pdf, "a.pdf", crate::READ, SpanOptions::default()).unwrap();
+        input.pages[0]
+            .spans
+            .iter()
+            .map(|span| span.text.clone())
+            .collect()
+    }
+
+    #[test]
+    fn right_to_left_text_is_in_reading_order() {
+        // Painted from the left, as a PDF has it: the word's last letter first.
+        assert_eq!(texts(&pdf("مرحبا", &[5, 4, 3, 2, 1])), ["مرحبا"]);
+        assert_eq!(texts(&pdf("olleh", &[1, 2, 3, 4, 5])), ["olleh"]);
+    }
 }
