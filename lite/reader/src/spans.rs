@@ -140,12 +140,39 @@ pub fn read_doc_input(
             .zip(farser::read_loaded_pages(&doc, merged)?)
         {
             if has_rtl(page) {
-                *page = lines;
+                *page = with_main_fonts(lines, page);
             }
         }
     }
     let fonts = DocFonts::from_doc(&doc);
     Ok(doc_input(name, &pages, &fonts, options))
+}
+
+/// A merged line carries the font of its first run: give each of `lines`
+/// the font most of its characters are painted in, from the page's `runs`.
+fn with_main_fonts(mut lines: PageItems, runs: &PageItems) -> PageItems {
+    for line in &mut lines.items {
+        let mut fonts: Vec<(&TextItem, usize)> = Vec::new();
+        for run in &runs.items {
+            let on_line = (run.y - line.y).abs() < 0.5 * line.height.abs()
+                && (line.x..=line.x + line.width).contains(&(run.x + 0.5 * run.width));
+            if !on_line {
+                continue;
+            }
+            let chars = run.text.chars().filter(|c| !c.is_whitespace()).count();
+            match fonts.iter_mut().find(|(first, _)| first.font_tag == run.font_tag) {
+                Some(font) => font.1 += chars,
+                None => fonts.push((run, chars)),
+            }
+        }
+        // on a tie the font seen first: max_by_key keeps the last
+        if let Some((run, _)) = fonts.into_iter().rev().max_by_key(|font| font.1) {
+            line.font.clone_from(&run.font);
+            line.font_tag.clone_from(&run.font_tag);
+            line.is_bold = run.is_bold;
+        }
+    }
+    lines
 }
 
 /// Whether the page has Hebrew or Arabic script, their presentation forms
@@ -1014,6 +1041,13 @@ mod tests {
 
     /// One page showing `codes` of a font whose code n is `letters[n - 1]`.
     fn pdf(letters: &str, codes: &[u8]) -> Vec<u8> {
+        let shown: String = codes.iter().map(|c| format!("{c:02X}")).collect();
+        page(letters, &format!("BT /F1 20 Tf 50 100 Td <{shown}> Tj ET"))
+    }
+
+    /// One page with `content`. Its fonts F1 (Arial) and F2 (Times-Roman)
+    /// have code n as `letters[n - 1]`, every glyph 0.6 em wide.
+    fn page(letters: &str, content: &str) -> Vec<u8> {
         let mut doc = Document::with_version("1.5");
         let map: String = letters
             .chars()
@@ -1027,20 +1061,20 @@ mod tests {
             letters.chars().count()
         );
         let to_unicode = doc.add_object(Stream::new(dictionary! {}, cmap.into_bytes()));
-        let font = doc.add_object(dictionary! {
-            "Type" => "Font", "Subtype" => "TrueType", "BaseFont" => "Arial",
-            "FirstChar" => 1, "LastChar" => letters.chars().count() as i64,
-            "Widths" => vec![Object::Integer(600); letters.chars().count()],
-            "ToUnicode" => to_unicode,
+        let [arial, times] = ["Arial", "Times-Roman"].map(|name| {
+            doc.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "TrueType", "BaseFont" => name,
+                "FirstChar" => 1, "LastChar" => letters.chars().count() as i64,
+                "Widths" => vec![Object::Integer(600); letters.chars().count()],
+                "ToUnicode" => to_unicode,
+            })
         });
-        let shown: String = codes.iter().map(|c| format!("{c:02X}")).collect();
-        let content = format!("BT /F1 20 Tf 50 100 Td <{shown}> Tj ET");
-        let contents = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+        let contents = doc.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
         let pages = doc.new_object_id();
         let page = doc.add_object(dictionary! {
             "Type" => "Page", "Parent" => pages, "Contents" => contents,
             "MediaBox" => vec![0.into(), 0.into(), 300.into(), 200.into()],
-            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => arial, "F2" => times } },
         });
         doc.objects.insert(
             pages,
@@ -1067,5 +1101,23 @@ mod tests {
         // Painted from the left, as a PDF has it: the word's last letter first.
         assert_eq!(texts(&pdf("مرحبا", &[5, 4, 3, 2, 1])), ["مرحبا"]);
         assert_eq!(texts(&pdf("olleh", &[1, 2, 3, 4, 5])), ["olleh"]);
+    }
+
+    fn spans(pdf: &[u8]) -> Vec<SpanInput> {
+        let input = read_doc_input(pdf, "a.pdf", crate::READ, SpanOptions::default()).unwrap();
+        input.pages.into_iter().next().unwrap().spans
+    }
+
+    #[test]
+    fn a_right_to_left_line_has_the_font_of_most_of_its_letters() {
+        // A digit in another font at either end of the line, painted first or last.
+        for content in [
+            "BT /F2 20 Tf 50 100 Td <06> Tj /F1 20 Tf <0504030201> Tj ET",
+            "BT /F1 20 Tf 50 100 Td <0504030201> Tj /F2 20 Tf <06> Tj ET",
+        ] {
+            let spans = spans(&page("مرحبا1", content));
+            assert_eq!(spans.len(), 1, "{content}");
+            assert_eq!(spans[0].font_name, "Arial", "{content}");
+        }
     }
 }
