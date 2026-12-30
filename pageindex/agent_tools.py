@@ -853,8 +853,9 @@ def _list_documents(client, collection_id: Optional[str], path: str = "",
         options.append("Repeat this call with the same arguments and "
                        "`offset: next_offset` to load more documents")
     if any("status" not in item for item in items):
-        options.append("Find the pages that answer a question inside a document with "
-                       "search_pages(path=…)")
+        options.append(f"Find the pages to read in a document with {_OUTLINE_OR_SEARCH}")
+        options.append("When the listing does not tell which documents to read, find them "
+                       "by what they say with search_documents()")
     summary = ("Showing "
                + (f"{len(folders)} folder(s) and " if folders else "")
                + f"{len(items)} document(s)"
@@ -968,7 +969,10 @@ def _parse_questions(questions, top_k) -> "tuple[list[str], int, Optional[_ToolR
         "INVALID_INPUT")
 
 
-_SEARCH_INSIDE = "Find the pages to read in the best documents with search_pages()"
+_OUTLINE_OR_SEARCH = (
+    "get_outline(), which shows the sections and their pages (best for a topic, a summary "
+    "or how the document is organised), or search_pages(), which finds the pages that match "
+    "a question (best for a specific figure, name or term)")
 
 
 def _search_documents(client, collection_id: Optional[str], questions: list[str],
@@ -1037,7 +1041,8 @@ def _search_documents(client, collection_id: Optional[str], questions: list[str]
 
     options = []
     if any(result["documents"] for result in results):
-        options.append(_SEARCH_INSIDE)
+        options.append("Find the pages to read in the best documents with "
+                       f"{_OUTLINE_OR_SEARCH}")
         if any("more_documents" in result for result in results):
             options.append("If those listed do not answer, read the more_documents "
                            "before searching again")
@@ -1110,7 +1115,8 @@ def _judged_documents(client, asked: list[str], top_k: Optional[int],
     options = []
     if any(result["documents"] for result in results):
         summary = f"Searched {len(ready)} document(s)."
-        options.append(_SEARCH_INSIDE)
+        options.append("Find the pages to read in the best documents with "
+                       f"{_OUTLINE_OR_SEARCH}")
         if any("more_documents" in result for result in results):
             options.append("If those listed do not answer, read the more_documents before "
                            "searching again")
@@ -1327,8 +1333,10 @@ def _get_document(client, collection_id: Optional[str], path: str,
     })
 
 
-_READ_SECTIONS = ("Read the pages of the sections that should hold the answer with "
-                  "read_pages()")
+_FROM_OUTLINE = ["Read the pages of the sections that should hold the answer with "
+                 "read_pages()",
+                 "If it does not show where the answer is, find the pages with "
+                 "search_pages()"]
 
 
 def _get_outline(client, collection_id: Optional[str], path: str, part: int = 1,
@@ -1388,7 +1396,7 @@ def _get_outline(client, collection_id: Optional[str], path: str, part: int = 1,
     if total_parts == 1:
         return _success({**data, "structure": parts[0]},
                         {"summary": "Document outline retrieved successfully.",
-                         "options": [_READ_SECTIONS]})
+                         "options": _FROM_OUTLINE})
     try:
         part = min(max(int(part), 1), total_parts)
     except (TypeError, ValueError):
@@ -1400,9 +1408,9 @@ def _get_outline(client, collection_id: Optional[str], path: str, part: int = 1,
         {"summary": f"Showing part {part} of {total_parts}.",
          "options": [f"Request next part with part: {part + 1}",
                      f"Jump to last part with part: {total_parts}",
-                     _READ_SECTIONS]} if has_more else
+                     *_FROM_OUTLINE]} if has_more else
         {"summary": "All parts retrieved for current pagination.",
-         "options": [_READ_SECTIONS]},
+         "options": _FROM_OUTLINE},
     )
 
 
@@ -1897,9 +1905,10 @@ _LOCAL_DESCRIPTIONS: dict[str, str] = {
         "words of their file names, descriptions and pages. Free. "
         f"{_KEYWORD_SEARCH.format('documents')} Each document "
         "comes with its page count, when it was added, its metadata and what it is "
-        "about: find the pages to read inside a document with "
-        "`search_pages()`. `more_documents` lists the next best: read them only when "
-        "the first did not answer. "
+        "about: find the pages to read inside a document with `get_outline()` or "
+        "`search_pages()`. "
+        "`more_documents` lists the next best: read them only when the first did not "
+        "answer. "
         "When a folder narrows the documents, pass it here as `path`; when a folder "
         "listing alone picks them, "
         "use `list_documents()`."

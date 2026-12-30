@@ -1557,7 +1557,8 @@ def test_search_documents(client, submit):
                                                       "Research/apples.pdf")["created_at"],
                                    "description": "A test document.",
                                    "metadata": {"year": 2026}}]
-    assert "search_pages()" in found["next_steps"]["options"][0]
+    said = found["next_steps"]["options"][0]
+    assert "get_outline()" in said and "search_pages()" in said
     assert _paths(pears) == ["pears.pdf", "Research/apples.pdf"]
     assert zebra == {"question": "zebra", "documents": []}
     narrowed = _run(client, "search_documents", questions=["pear"], path="Research", top_k=1)
