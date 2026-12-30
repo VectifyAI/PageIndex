@@ -126,15 +126,17 @@ def extract_toc(
     workers: Optional[int] = None,
     use_embedded_toc: bool = True,
 ) -> dict:
-    """Run the full pipeline. Returns a dict shaped like:: { "doc_name": "...", "doc_title": "...", "structure": [ {"title": "...", "start_index": 1, "end_index": 3, "nodes": [...]}, ... ], "has_abstract_or_references_section": False } ``has_abstract_or_references_section`` is True when any TOP-LEVEL outline entry is an abstract-keyword heading or carries the prominent-heading flag (a references-keyword heading, plain or numbered). The valid-outline branch reports False. ``workers`` sets the process count for the per-page parallel parser: None = auto (CPU count), 1 forces the sequential path; output is identical either way. ``use_embedded_toc`` consumes the PDF's embedded bookmarks when trustworthy: deep bookmarks become the frame with the detected sections they lack grafted back in, coarse ones become the chapter frame with detected nodes re-hung under them, garbage ones are ignored. On by default; pass False for the pure detected structure. ``toc_source`` is always present: ``"detected"``, ``"bookmarks"``, or ``"hybrid"``. With ``PAGEINDEX_FLASH_RUST=1`` the PDF is read and its headings detected by ``pageindex_lite``, the Rust port, which must be installed; the bookmarks are applied here either way. """
+    """Run the full pipeline. Returns a dict shaped like:: { "doc_name": "...", "doc_title": "...", "structure": [ {"title": "...", "start_index": 1, "end_index": 3, "nodes": [...]}, ... ], "has_abstract_or_references_section": False } ``has_abstract_or_references_section`` is True when any TOP-LEVEL outline entry is an abstract-keyword heading or carries the prominent-heading flag (a references-keyword heading, plain or numbered). The valid-outline branch reports False. ``workers`` sets the process count for the per-page parallel parser: None = auto (CPU count), 1 forces the sequential path; output is identical either way. ``use_embedded_toc`` consumes the PDF's embedded bookmarks when trustworthy: deep bookmarks become the frame with the detected sections they lack grafted back in, coarse ones become the chapter frame with detected nodes re-hung under them, garbage ones are ignored. On by default; pass False for the pure detected structure. ``toc_source`` is always present: ``"detected"``, ``"bookmarks"``, or ``"hybrid"``. With ``PAGEINDEX_FLASH_RUST=1`` the PDF is read and its headings detected by ``pageindex_lite``, the Rust port, which must be installed, on ``workers`` threads; the bookmarks are applied here either way. A detected title that stands on three pages in a row is listed where it first stands only, and one a page has twice is listed once. """
     if os.environ.get("PAGEINDEX_FLASH_RUST") == "1":
         import pageindex_lite
+        threads = 0 if workers is None else max(1, workers)
         if isinstance(doc_handle, (str, Path)):
-            result = pageindex_lite.extract_toc(Path(doc_handle).read_bytes(), Path(str(doc_handle)).name)
+            result = pageindex_lite.extract_toc(Path(doc_handle).read_bytes(), Path(str(doc_handle)).name, threads)
         else:
-            result = pageindex_lite.extract_toc(doc_handle.getvalue())
+            result = pageindex_lite.extract_toc(doc_handle.getvalue(), threads=threads)
     else:
         result = _detect(doc_handle, workers)
+    result["structure"] = _without_repeats(result["structure"])
     if use_embedded_toc:
         from .embedded_toc import apply_embedded_toc
         page_texts = result["page_texts"]
@@ -142,6 +144,30 @@ def extract_toc(
             result["structure"], doc_handle, len(page_texts), page_texts=page_texts
         )
     return result
+
+
+def _without_repeats(structure: list[dict]) -> list[dict]:
+    """The detected headings with a title that stands on three pages in a row,
+    a running title, kept where it first stands only, and a title a page has
+    twice kept once. The entry before one left out runs on to where that one
+    ended."""
+    pages: dict[str, set[int]] = {}
+    for node in structure:
+        pages.setdefault(node["title"].lower(), set()).add(node["start_index"])
+    running = {title for title, on in pages.items() if any(page + 1 in on and page + 2 in on for page in on)}
+    kept: list[dict] = []
+    seen: set = set()
+    for node in structure:
+        title = node["title"].lower()
+        mark = title if title in running else (title, node["start_index"])
+        if mark in seen:
+            kept[-1]["end_index"] = max(kept[-1]["end_index"], node["end_index"])
+            continue
+        seen.add(mark)
+        kept.append(node)
+    for index, node in enumerate(kept):
+        node["node_id"] = str(index).zfill(4)
+    return kept
 
 
 def _detect(doc_handle: Union[str, Path, BytesIO], workers: Optional[int]) -> dict:
