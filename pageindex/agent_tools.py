@@ -852,6 +852,10 @@ def _list_documents(client, collection_id: Optional[str], path: str = "",
     if has_more:
         options.append("Repeat this call with the same arguments and "
                        "`offset: next_offset` to load more documents")
+    if any("status" not in item for item in items):
+        options.append(f"Find the pages to read in a document with {_OUTLINE_OR_SEARCH}")
+        options.append("When the listing does not tell which documents to read, find them "
+                       "by what they say with search_documents()")
     summary = ("Showing "
                + (f"{len(folders)} folder(s) and " if folders else "")
                + f"{len(items)} document(s)"
@@ -965,6 +969,12 @@ def _parse_questions(questions, top_k) -> "tuple[list[str], int, Optional[_ToolR
         "INVALID_INPUT")
 
 
+_OUTLINE_OR_SEARCH = (
+    "get_outline(), which shows the sections and their pages (best for a topic, a summary "
+    "or how the document is organised), or search_pages(), which finds the pages that match "
+    "a question (best for a specific figure, name or term)")
+
+
 def _search_documents(client, collection_id: Optional[str], questions: list[str],
                       top_k: Optional[int] = None, path: str = "",
                       folder_id: str = "", recursive: bool = True,
@@ -986,14 +996,12 @@ def _search_documents(client, collection_id: Optional[str], questions: list[str]
         return _judged_documents(client, asked, None if top_k is None else wanted, ready,
                                  processing, scope)
 
-    def listed(doc_id: str, hits: list, about: bool) -> dict[str, Any]:
+    def listed(doc_id: str, about: bool) -> dict[str, Any]:
         doc = ready[doc_id]
         metadata = _flat_metadata(doc.get("metadata"))
         described = {"description": doc["description"]} if doc.get("description") else {}
         return {"name": doc["name"], "path": doc["path"], "page_count": doc["pageNum"],
-                # Not in the cloud's results, these two: where this search found the
-                # words, and when the document was added.
-                "matching_pages": [page for page, _ in hits[:_SEARCH_RESULTS]],
+                # Not in the cloud's results: when the document was added.
                 "created_at": _normalize_created_at(doc.get("createdAt")),
                 # What it is about, as in a listing.
                 **({**described, **_beginning(client, doc)} if about else {}),
@@ -1022,7 +1030,7 @@ def _search_documents(client, collection_id: Optional[str], questions: list[str]
             alike = [doc_id for doc_id in ranked if best[doc_id] >= least]
             left_out |= len(alike) < len(ranked)
             ranked = alike
-        rows = [listed(doc_id, found[doc_id], place < wanted)
+        rows = [listed(doc_id, place < wanted)
                 for place, doc_id in enumerate(ranked[:wanted + _SEARCH_RESULTS])]
         listing = wanted + (_SEARCH_RESULTS if top_k is None else 0)
         more = rows[wanted:listing]
@@ -1033,8 +1041,8 @@ def _search_documents(client, collection_id: Optional[str], questions: list[str]
 
     options = []
     if any(result["documents"] for result in results):
-        options.append("Read the matching pages of the best documents with "
-                       "read_pages(), or search inside one with search_pages()")
+        options.append("Find the pages to read in the best documents with "
+                       f"{_OUTLINE_OR_SEARCH}")
         if any("more_documents" in result for result in results):
             options.append("If those listed do not answer, read the more_documents "
                            "before searching again")
@@ -1107,6 +1115,8 @@ def _judged_documents(client, asked: list[str], top_k: Optional[int],
     options = []
     if any(result["documents"] for result in results):
         summary = f"Searched {len(ready)} document(s)."
+        options.append("Find the pages to read in the best documents with "
+                       f"{_OUTLINE_OR_SEARCH}")
         if any("more_documents" in result for result in results):
             options.append("If those listed do not answer, read the more_documents before "
                            "searching again")
@@ -1323,6 +1333,12 @@ def _get_document(client, collection_id: Optional[str], path: str,
     })
 
 
+_FROM_OUTLINE = ["Read the pages of the sections that should hold the answer with "
+                 "read_pages()",
+                 "If it does not show where the answer is, find the pages with "
+                 "search_pages()"]
+
+
 def _get_outline(client, collection_id: Optional[str], path: str, part: int = 1,
                  wait_for_completion: bool = False,
                  _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
@@ -1379,7 +1395,8 @@ def _get_outline(client, collection_id: Optional[str], path: str, part: int = 1,
     total_parts = len(parts)
     if total_parts == 1:
         return _success({**data, "structure": parts[0]},
-                        {"summary": "Document outline retrieved successfully.", "options": []})
+                        {"summary": "Document outline retrieved successfully.",
+                         "options": _FROM_OUTLINE})
     try:
         part = min(max(int(part), 1), total_parts)
     except (TypeError, ValueError):
@@ -1391,8 +1408,9 @@ def _get_outline(client, collection_id: Optional[str], path: str, part: int = 1,
         {"summary": f"Showing part {part} of {total_parts}.",
          "options": [f"Request next part with part: {part + 1}",
                      f"Jump to last part with part: {total_parts}",
-                     "Proceed to read_pages() for specific sections"]} if has_more else
-        {"summary": "All parts retrieved for current pagination.", "options": []},
+                     *_FROM_OUTLINE]} if has_more else
+        {"summary": "All parts retrieved for current pagination.",
+         "options": _FROM_OUTLINE},
     )
 
 
@@ -1485,8 +1503,8 @@ def _read_text(client, collection_id: Optional[str], path: str, pages: str,
             remaining.append(page)
 
     options = [
-        "Use get_outline() to understand document organization",
-        "Request additional pages as needed",
+        "If these pages do not hold the answer, keep looking: read the pages around them, "
+        "or find others with search_pages(), asking in other words",
     ]
     extra: dict[str, Any] = {}
     if _pictures:
@@ -1634,10 +1652,12 @@ def _read_pages(client, collection_id: Optional[str], path: str, pages: str,
     payload, is_error = read(
         client, collection_id, path, pages,
         wait_for_completion=wait_for_completion, _allowed_ids=_allowed_ids)
-    if read is _read_text and not is_error and "picture_pages" not in payload:
+    if (read is _read_text and not is_error
+            and payload.get("attached_picture_pages") != payload["returned_pages"]):
         payload["next_steps"]["options"].append(
-            'See a page\'s picture with read_pages(mode="image") when its text looks '
-            "incomplete or it has tables or charts")
+            "This text finds the pages, but it can be wrong or incomplete, most of all in "
+            "tables and charts: before you answer from a page or cite it, see its picture "
+            'with read_pages(mode="image"), for just the pages that hold the answer')
     return payload, is_error
 
 
@@ -1887,12 +1907,11 @@ _LOCAL_DESCRIPTIONS: dict[str, str] = {
         "Find which documents likely answer each question, best match first, by the "
         "words of their file names, descriptions and pages. Free. "
         f"{_KEYWORD_SEARCH.format('documents')} Each document "
-        "comes with its page count, when it was added, its metadata, what it is about "
-        "and its `matching_pages`, best first (none when only its name or description "
-        "matched): read them with "
-        "`read_pages()`, or search further inside the document with "
-        "`search_pages()`. `more_documents` lists the next best: read them only when "
-        "the first did not answer. "
+        "comes with its page count, when it was added, its metadata and what it is "
+        "about: find the pages to read inside a document with `get_outline()` or "
+        "`search_pages()`. "
+        "`more_documents` lists the next best: read them only when the first did not "
+        "answer. "
         "When a folder narrows the documents, pass it here as `path`; when a folder "
         "listing alone picks them, "
         "use `list_documents()`."

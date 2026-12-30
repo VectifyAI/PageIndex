@@ -186,6 +186,10 @@ def test_list_documents_pagination(client, store_path):
     assert second["has_more"] is False
     # No paging advice when there is nothing left to page through.
     assert "next_offset" not in json.dumps(second["next_steps"])
+    for listing in (first, second):
+        pages, documents = listing["next_steps"]["options"][-2:]
+        assert "get_outline()" in pages and "search_pages()" in pages
+        assert "search_documents()" in documents
 
 
 def test_list_documents_scopes_that_are_not_here_are_refused(client, store_path):
@@ -259,7 +263,8 @@ def test_outline_is_the_cloud_outline_text(client, store_path):
         "Doc  (p.1) — root summary\n"
         "\tIntro  (p.1) — intro summary\n"
         "\tBody  (p.2) — body summary")
-    assert payload["next_steps"]["options"] == []
+    read, search = payload["next_steps"]["options"]
+    assert "read_pages()" in read and "search_pages()" in search
 
 
 def test_a_document_without_an_outline_says_read_the_pages(client, store_path):
@@ -322,7 +327,9 @@ def test_a_long_outline_comes_in_parts(client, store_path):
         payload = json.loads(text)
         lines.extend(payload["structure"].split("\n"))
         assert payload["pagination"]["has_more"] == (part < first["total_parts"])
-        assert bool(payload["next_steps"]["options"]) == payload["pagination"]["has_more"]
+        options = payload["next_steps"]["options"]
+        assert "read_pages()" in options[-2] and "search_pages()" in options[-1]
+        assert (len(options) > 2) == payload["pagination"]["has_more"]
     assert lines == [f"Chapter {number}  (p.{number}) — {'s' * 4000}"
                      for number in range(1, 61)]
     last, _ = run(client, "get_outline", path="big.pdf", part=999)
@@ -366,6 +373,7 @@ def test_out_of_range_pages_reported_as_ranges(client, store_path):
                             pages="1,5-9")
     assert not is_error
     assert "Pages 5-9 were out of range" in partial["next_steps"]["summary"]
+    assert any("search_pages()" in option for option in partial["next_steps"]["options"])
 
     spread, is_error = run(client, "read_pages", mode="text", path="report.pdf",
                            pages="1,5,9")
