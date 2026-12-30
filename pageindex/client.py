@@ -716,7 +716,7 @@ class PageIndexClient:
     construction instead of inferring it from api_key.
 
     Local mode differences (all documented per method): indexing is
-    synchronous, only PDFs are supported, and ``beta_headers`` and the
+    synchronous, only PDF, .docx and .pptx files are supported, and ``beta_headers`` and the
     deprecated retrieval API (``submit_query``, ``get_retrieval``) are
     cloud-only.
     """
@@ -1124,7 +1124,7 @@ class PageIndexClient:
         outline: Optional[Literal["local", "cloud"]] = None,
     ) -> dict[str, Any]:
         """
-        Submit a PDF document for processing. Returns {'doc_id': ..., 'name': ...}.
+        Submit a document for processing. Returns {'doc_id': ..., 'name': ...}.
 
         Cloud: uploads the file; processing is asynchronous. Pass
         ``wait=True`` to block until the document is ready, or poll
@@ -1138,7 +1138,12 @@ class PageIndexClient:
         ``beta_headers`` is cloud-only.
 
         Args:
-            file_path (str): Path to the PDF file.
+            file_path (str): Path to the file, a PDF. Local: also a Word
+                (.docx) or PowerPoint (.pptx) file, with
+                ``pip install 'pageindex[office]'``. It is converted to a PDF
+                on this machine, and only the PDF is kept, under the file's
+                own name. One that cannot be, or whose PDF would lack over 1%
+                of its text, raises PageIndexAPIError (HTTP 400).
             mode (str, optional): Local: "flash", the default and only one,
                 which does not go with ``outline="cloud"``.
                 Cloud: None (default), the default cloud pipeline, or

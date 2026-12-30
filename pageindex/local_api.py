@@ -24,6 +24,7 @@ from typing import Any, Callable, Sequence
 
 # utils, which loads the LLM libraries, is imported where it is used: reading a
 # library (`pageindex mcp`) takes none of them.
+from . import office
 from .errors import PageIndexAPIError
 from .local_search import passages, without_common_words
 from .naming import sanitize_filename, validate_folder_name
@@ -261,8 +262,18 @@ class LocalAPI:
             raise PageIndexAPIError(
                 "Failed to submit document: collection_id cannot be combined with "
                 "folder_id.", status_code=400)
+        file_path = os.path.abspath(os.path.expanduser(str(file_path)))
+        doc_name = sanitize_filename(os.path.basename(file_path))
+        suffix = os.path.splitext(doc_name)[1].lower()
+        if suffix not in office.SUFFIXES:
+            raise PageIndexAPIError(
+                "Failed to submit document: only PDF, Word (.docx) and PowerPoint (.pptx) "
+                "files are supported in local mode." + (
+                    f" Save the {suffix} file as {suffix}x." if suffix in (".doc", ".ppt")
+                    else ""),
+                status_code=400)
         if path is not None:
-            path = _place_named(path, "Failed to submit document")
+            path = _place_named(path, suffix, "Failed to submit document")
         for name, value in (("outline_structure", outline_structure), ("tier", tier)):
             if value is not None and cloud_outline is None:
                 raise PageIndexAPIError(
@@ -286,19 +297,14 @@ class LocalAPI:
             mode = "cloud"
         if mode is None:
             mode = "flash"
-        file_path = os.path.abspath(os.path.expanduser(str(file_path)))
         if not os.path.isfile(file_path):
             raise FileNotFoundError(f"No such file: {file_path}")
-        doc_name = sanitize_filename(os.path.basename(file_path))
-        if not doc_name.lower().endswith(".pdf"):
-            raise PageIndexAPIError(
-                "Failed to submit document: only PDF files are supported in local mode.",
-                status_code=400)
 
         self._check_fields(metadata, collection_id, "Failed to submit document")
         if collection_id is None:
             path = f"{folder}/"
-        with self._added(file_path, doc_name, path, collection_id) as document:
+        with (office.as_pdf(file_path) as pdf_path,
+              self._added(pdf_path, doc_name, path, collection_id) as document):
             if document.metadata.get(_OURS) != {}:  # that very file is there already
                 from .client import _serves
                 usage, ours = _usage(), _ours(document)
@@ -313,7 +319,9 @@ class LocalAPI:
                     self._replace_outline(document, cloud_outline, usage)
                 return {"doc_id": document.id, "name": document.name, "usage": usage}
             try:
-                return self._index(document, file_path, mode, metadata, collection_id,
+                if pdf_path != file_path:
+                    office.check(file_path, "\n".join(page.text or "" for page in document))
+                return self._index(document, pdf_path, mode, metadata, collection_id,
                                    cloud_outline)
             except BaseException:
                 unfinished, _ = self._find(document.id)
@@ -656,10 +664,11 @@ class LocalAPI:
             raise PageIndexAPIError(
                 f"{prefix}: collection_id cannot be combined with folder_id.",
                 status_code=400)
-        if path is not None:
-            path = _place_named(path, prefix)
         with self._lock():
             document, held = self._require_doc(doc_id, prefix)
+            if path is not None:
+                path = _place_named(
+                    path, os.path.splitext(document.name)[1].lower() or ".pdf", prefix)
             kept = _ours(document).get("metadata")
             place, target = held, document.path
             if folder_id is not None:
@@ -1139,17 +1148,17 @@ def _collection_path(path: str, error_prefix: str) -> str:
     return "/".join(parts)
 
 
-def _place_named(path: str, error_prefix: str) -> str:
-    """The place in a collection that ``path`` names for a file: ending in a separator,
-    it is a folder, and keeps one to say so."""
+def _place_named(path: str, suffix: str, error_prefix: str) -> str:
+    """The place in a collection that ``path`` names for a file whose name ends in
+    ``suffix``: ending in a separator, it is a folder, and keeps one to say so."""
     into_folder = str(path).replace("\\", "/").rstrip().endswith("/")
     path = _collection_path(path, error_prefix)
     if into_folder:
         return path + "/"
-    if not path.lower().endswith(".pdf"):
+    if not path.lower().endswith(suffix):
         raise PageIndexAPIError(
-            f'{error_prefix}: {path!r} does not end in ".pdf", as the file does. To put '
-            f'the file in that folder, write path="{path}/".', status_code=400)
+            f'{error_prefix}: {path!r} does not end in "{suffix}", as the file does. To '
+            f'put the file in that folder, write path="{path}/".', status_code=400)
     return path
 
 
