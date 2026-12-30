@@ -267,18 +267,3 @@ def is_outline_valid(doc, item_list: list[OutlineNode]) -> bool:
             return False
         last_page = line
     return True
-
-
-def is_chapter_outline_valid(doc, item_list: list[OutlineNode]) -> bool:
-    """Secondary validity check based on chapter count and inter-chapter span."""
-    # Each chapter runs to the next one, or to the document's end.
-    pages = [node.heading.page.page_index for node in item_list if node.heading.type == 8]
-    chapters = len(pages)
-    span = sum(b - a for a, b in zip(pages, pages[1:]))
-    if pages:
-        span += len(doc.primary_slot) - pages[-1] + 1
-    return (
-        chapters >= 3
-        and span >= 0.7 * len(doc.primary_slot)
-        and span / max(1, chapters) < 100
-    )

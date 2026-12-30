@@ -293,15 +293,3 @@ pub fn is_outline_valid(doc: &DocumentState, arena: &[HeadingCandidate], nodes: 
     }
     true
 }
-
-/// `is_chapter_outline_valid`.
-pub fn is_chapter_outline_valid(doc: &DocumentState, arena: &[HeadingCandidate], nodes: &[OutlineNode]) -> bool {
-    let pages: Vec<i64> = nodes.iter().filter(|n| arena[n.heading].r#type == 8).map(|n| arena[n.heading].page_index(doc)).collect();
-    let chapters = pages.len() as i64;
-    let mut span: i64 = pages.windows(2).map(|w| w[1] - w[0]).sum();
-    let n = doc.primary_slot.len() as i64;
-    if let Some(&l) = pages.last() {
-        span += n - l + 1;
-    }
-    chapters >= 3 && span as f64 >= 0.7 * n as f64 && (span as f64 / chapters.max(1) as f64) < 100.0
-}
