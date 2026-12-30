@@ -329,9 +329,6 @@ pub fn assemble(
     let mut nodes = assemble_outline(doc, arena, openers);
     let has_abs;
     if is_outline_valid(doc, arena, &nodes) {
-        if !is_chapter_outline_valid(doc, arena, &nodes) {
-            nodes.clear();
-        }
         has_abs = false;
     } else {
         mark_outline_block_types(doc, arena, &nodes);
