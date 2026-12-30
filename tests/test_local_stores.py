@@ -1552,11 +1552,12 @@ def test_search_documents(client, submit):
     found = _run(client, "search_documents", questions=["the cost of it", "pear", "zebra"])
     costs, pears, zebra = found["results"]
     assert costs["documents"] == [{"name": "apples.pdf", "path": "Research/apples.pdf",
-                                   "page_count": 2, "matching_pages": [1],
+                                   "page_count": 2,
                                    "created_at": _run(client, "get_document", path=
                                                       "Research/apples.pdf")["created_at"],
                                    "description": "A test document.",
                                    "metadata": {"year": 2026}}]
+    assert "search_pages()" in found["next_steps"]["options"][0]
     assert _paths(pears) == ["pears.pdf", "Research/apples.pdf"]
     assert zebra == {"question": "zebra", "documents": []}
     narrowed = _run(client, "search_documents", questions=["pear"], path="Research", top_k=1)
@@ -1574,7 +1575,6 @@ def test_search_documents_by_their_names(client, submit):
     found = _run(client, "search_documents", questions=["Tencent 2024", "costs at Tencent"])
     named, both = found["results"]
     assert _paths(named) == ["Tencent_2024 report.pdf"]
-    assert named["documents"][0]["matching_pages"] == []
     assert _paths(both) == ["Tencent_2024 report.pdf", "notes.pdf"]
 
 
@@ -1596,8 +1596,7 @@ def test_search_documents_by_their_descriptions(client, submit, monkeypatch):
         json.loads(json.dumps(TREE)), "A handbook of photosynthesis."))
     submit("scan.pdf")
     found, = _run(client, "search_documents", questions=["photosynthesis"])["results"]
-    document, = found["documents"]
-    assert (document["name"], document["matching_pages"]) == ("scan.pdf", [])
+    assert _paths(found) == ["scan.pdf"]
 
 
 def test_a_pdfs_own_title_does_not_name_it(client, tmp_path):
