@@ -336,7 +336,7 @@ def test_pageindex_add(tmp_path, monkeypatch, capsys):
                      "--storage-path", store]) == 1
     out, err = capsys.readouterr()
     assert out == "report.pdf\n"
-    assert "gone.pdf" in err and "only PDF files" in err
+    assert "gone.pdf" in err and "only PDF, Word" in err
     names = [d["name"] for d in PageIndexClient(storage_path=store).list_documents()["documents"]]
     assert names == ["report.pdf"]
 

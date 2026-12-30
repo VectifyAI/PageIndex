@@ -68,9 +68,10 @@ def main(argv: "list[str] | None" = None) -> int:
     parser.add_argument("--version", action="version", version=sdk_version())
     commands = parser.add_subparsers(dest="command", required=True)
     add = commands.add_parser(
-        "add", help="index PDFs on this machine",
-        description="Indexes PDFs and prints the name each is kept under. Only "
-                    "--index-model and --outline cloud need an API key, in the "
+        "add", help="index documents on this machine",
+        description="Indexes PDFs, and Word (.docx) and PowerPoint (.pptx) files with "
+                    "pip install 'pageindex[office]', and prints the name each is kept "
+                    "under. Only --index-model and --outline cloud need an API key, in the "
                     "environment: the model provider's, and PAGEINDEX_API_KEY.")
     add.add_argument("files", nargs="+", metavar="FILE")
     add.add_argument("--storage-path", default=".pageindex", metavar="DIR",

@@ -1113,7 +1113,7 @@ def test_submit_rejections(local_client, sample_pdf, tmp_path):
     with pytest.raises(FileNotFoundError):
         local_client.submit_document(str(tmp_path / "missing.pdf"))
     (tmp_path / "notes.txt").write_text("hi")
-    with pytest.raises(PageIndexAPIError, match="only PDF") as raised:
+    with pytest.raises(PageIndexAPIError, match="only PDF, Word") as raised:
         local_client.submit_document(str(tmp_path / "notes.txt"))
     assert raised.value.status_code == 400
     with pytest.raises(PageIndexAPIError, match="has no mode"):
