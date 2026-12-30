@@ -591,6 +591,14 @@ def test_rust_switch_without_pageindex_lite_is_an_error(monkeypatch):
         extract_toc(str(PDF))
 
 
+def test_lite_takes_farser_at_the_head_of_its_develop_branch():
+    lite = Path(__file__).parent.parent / "lite"
+    assert 'Farser", branch = "develop"' in (lite / "reader" / "Cargo.toml").read_text()
+    # A lock file naming farser would hold every build to that commit.
+    for lock in ("reader", "python"):
+        assert 'name = "farser"' not in (lite / lock / "Cargo.lock").read_text()
+
+
 def test_rust_outline_is_the_python_one(tmp_path, monkeypatch):
     pytest.importorskip("pageindex_lite")
     from pageindex.flash.main import extract_toc
