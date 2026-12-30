@@ -174,17 +174,26 @@ def _paragraphs(source: str) -> list[str]:
 
 
 def _parts(file: zipfile.ZipFile) -> list[str]:
-    """The parts with the text of the pages, or of the slides that are in the deck: a
-    removed slide's part may still be in the file."""
+    """The parts with the text of the pages, or of the slides that are in the deck, and of
+    their SmartArt: a removed slide's parts may still be in the file."""
     if "ppt/presentation.xml" not in file.namelist():
-        return [name for name in file.namelist()
-                if regex.fullmatch(r"word/(document\d*|footnotes|endnotes)\.xml", name)]
-    targets = {link.get("Id"): link.get("Target", "") for link in ElementTree.fromstring(
-        file.read("ppt/_rels/presentation.xml.rels"))}
-    return [posixpath.join("/ppt", targets[value]).lstrip("/")
-            for slide in ElementTree.fromstring(file.read("ppt/presentation.xml")).iter()
-            if _tag(slide) == "sldId"
-            for key, value in slide.items() if key.endswith("}id")]
+        return [name for name in file.namelist() if regex.fullmatch(
+            r"word/(document\d*|footnotes|endnotes|diagrams/data\d*)\.xml", name)]
+    targets = {name: target for name, _, target in _links(file, "ppt/presentation.xml")}
+    slides = [targets[value]
+              for slide in ElementTree.fromstring(file.read("ppt/presentation.xml")).iter()
+              if _tag(slide) == "sldId"
+              for key, value in slide.items() if key.endswith("}id")]
+    return slides + [target for slide in slides for _, kind, target in _links(file, slide)
+                     if kind.endswith("/diagramData")]
+
+
+def _links(file: zipfile.ZipFile, part: str) -> list[tuple[str, str, str]]:
+    """The id, the type and the target part of each relationship of a part."""
+    folder, name = posixpath.split(part)
+    return [(link.get("Id", ""), link.get("Type", ""), posixpath.normpath(
+                posixpath.join("/", folder, link.get("Target", ""))).lstrip("/"))
+            for link in ElementTree.fromstring(file.read(f"{folder}/_rels/{name}.rels"))]
 
 
 def _tag(element) -> str:

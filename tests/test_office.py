@@ -173,6 +173,29 @@ def test_text_that_is_not_missing(tmp_path, paragraph, kept):
         office.check(_docx(tmp_path / "report.docx", paragraph), kept)
 
 
+def test_smartart_text_that_is_missing(tmp_path):
+    def links(kind, target):
+        return f'<Relationships><Relationship Id="rId1" Type="x/{kind}" Target="{target}"/></Relationships>'
+
+    def diagram(text):
+        return f'<d:dataModel xmlns:d="d" xmlns:a="a"><a:p><a:r><a:t>{text}</a:t></a:r></a:p></d:dataModel>'
+
+    with zipfile.ZipFile(tmp_path / "talk.pptx", "w") as file:
+        file.writestr("ppt/presentation.xml", '<p:sldId xmlns:p="p" xmlns:r="r" id="256" r:id="rId1"/>')
+        file.writestr("ppt/_rels/presentation.xml.rels", links("slide", "slides/slide1.xml"))
+        for n, text in ((1, "Quinces are picked first"), (2, "Plums of a removed slide")):
+            file.writestr(f"ppt/slides/slide{n}.xml", "<sld/>")
+            file.writestr(f"ppt/slides/_rels/slide{n}.xml.rels",
+                          links("diagramData", f"../diagrams/data{n}.xml"))
+            file.writestr(f"ppt/diagrams/data{n}.xml", diagram(text))
+    with zipfile.ZipFile(_docx(tmp_path / "report.docx"), "a") as file:
+        file.writestr("word/diagrams/data1.xml", diagram("Quinces are picked first"))
+    for name in ("talk.pptx", "report.docx"):
+        with pytest.raises(PageIndexAPIError, match="such as 'Quinces are picked first'"):
+            office.check(str(tmp_path / name), "Unsupported SmartArt")
+        office.check(str(tmp_path / name), "Quinces are picked first")
+
+
 def test_a_machine_without_east_asian_fonts(tmp_path, monkeypatch):
     fonts = tmp_path / "fonts" / "noto"
     fonts.mkdir(parents=True)
