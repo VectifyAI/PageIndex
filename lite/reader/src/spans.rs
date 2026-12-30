@@ -129,10 +129,12 @@ pub fn read_doc_input(
     let doc = load_document(pdf)?;
     let mut pages = farser::read_loaded_pages(&doc, read)?;
     // Runs as painted have right-to-left text from its last letter; the
-    // reader's merged lines have it in reading order.
+    // reader's merged lines have it in reading order. It joins runs by
+    // their advances: painted boxes would open a gap at every space.
     if !read.merge_lines && pages.iter().any(has_rtl) {
         let merged = farser::ReadOptions {
             merge_lines: true,
+            painted_width: false,
             ..read
         };
         for (page, lines) in pages
@@ -885,15 +887,16 @@ fn join<'a>(
     out
 }
 
-/// An upright item's extent along the baseline with the whitespace it
-/// starts and ends with taken off, each whitespace char at the font's space
-/// advance (`space_em`, a quarter em when the font does not say). The reader
-/// gives no per-glyph advance. (Tabs count too: some producers' ToUnicode
-/// maps the space glyph to U+0009.)
+/// An upright item's extent along the baseline without the whitespace it
+/// starts and ends with. The reader's painted width leaves it out of a run
+/// it measured; of an estimated one it is taken off here, each whitespace
+/// char at the font's space advance (`space_em`, a quarter em when the font
+/// does not say). (Tabs count too: some producers' ToUnicode maps the space
+/// glyph to U+0009.)
 fn visible_extent(item: &TextItem, text: &str, lead: usize, trail: usize, em: f64, space_em: f64) -> (f64, f64) {
     let x = item.x as f64;
     let w = item.width as f64;
-    if lead == 0 && trail == 0 {
+    if item.advance_known || (lead == 0 && trail == 0) {
         return (x, x + w);
     }
     let spaces = |s: &str| s.chars().count() as f64;
@@ -1119,5 +1122,16 @@ mod tests {
             assert_eq!(spans.len(), 1, "{content}");
             assert_eq!(spans[0].font_name, "Arial", "{content}");
         }
+    }
+
+    #[test]
+    fn a_run_has_no_room_for_the_spaces_at_its_ends() {
+        // Two letters of 12 pt between two of code 32: a space of 12 pt with
+        // 30 pt of word spacing.
+        let letters = "abcdefghijklmnopqrstuvwxyz01234 ";
+        let spans = spans(&page(letters, "BT /F1 20 Tf 30 Tw 50 100 Td <20010220> Tj ET"));
+        assert_eq!(spans[0].text, "ab");
+        let [left, right] = [spans[0].bbox[0].0, spans[0].bbox[1].0];
+        assert!((left - 92.0).abs() < 0.01 && (right - 116.0).abs() < 0.01, "{left} {right}");
     }
 }
