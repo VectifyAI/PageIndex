@@ -549,8 +549,8 @@ def test_rust_switch_hands_the_pdf_to_pageindex_lite(monkeypatch):
 
     seen = []
 
-    def extract_toc(pdf, name="document.pdf"):
-        seen.append((pdf, name))
+    def extract_toc(pdf, name="document.pdf", threads=0):
+        seen.append((pdf, name, threads))
         return {"structure": [], "page_texts": [""], "toc_source": "detected"}
 
     monkeypatch.setitem(sys.modules, "pageindex_lite", types.SimpleNamespace(extract_toc=extract_toc))
@@ -559,7 +559,25 @@ def test_rust_switch_hands_the_pdf_to_pageindex_lite(monkeypatch):
     data = PDF.read_bytes()
     assert mod.extract_toc(str(PDF))["toc_source"] == "detected"
     mod.extract_toc(io.BytesIO(data), use_embedded_toc=False)
-    assert seen == [(data, PDF.name), (data, "document.pdf")]
+    mod.extract_toc(str(PDF), workers=2)
+    mod.extract_toc(io.BytesIO(data), workers=0, use_embedded_toc=False)
+    assert seen == [(data, PDF.name, 0), (data, "document.pdf", 0), (data, PDF.name, 2), (data, "document.pdf", 1)]
+
+
+def test_a_running_title_is_listed_once_and_so_is_a_title_a_page_has_twice():
+    from pageindex.flash.main import _without_repeats
+
+    def entry(title, start, end):
+        return {"title": title, "node_id": "", "start_index": start, "end_index": end}
+
+    kept = _without_repeats([
+        entry("Acme Inc.", 1, 1), entry("Overview", 1, 2), entry("ACME INC.", 2, 2), entry("Rates", 2, 3),
+        entry("Rates", 2, 3), entry("Acme Inc.", 3, 4), entry("Risks", 4, 5), entry("Rates", 5, 6),
+        entry("Notes", 6, 6), entry("Notes", 7, 9)])
+    assert [(node["title"], node["start_index"], node["end_index"], node["node_id"]) for node in kept] == [
+        ("Acme Inc.", 1, 1, "0000"), ("Overview", 1, 2, "0001"), ("Rates", 2, 4, "0002"), ("Risks", 4, 5, "0003"),
+        ("Rates", 5, 6, "0004"), ("Notes", 6, 6, "0005"), ("Notes", 7, 9, "0006")]
+    assert _without_repeats([]) == []
 
 
 def test_rust_switch_without_pageindex_lite_is_an_error(monkeypatch):
