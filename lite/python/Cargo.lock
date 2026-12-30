@@ -284,21 +284,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
-name = "farser"
-version = "0.1.0"
-source = "git+https://github.com/VectifyAI/Farser?rev=1aaabf33729fb710c3f9ebc89a208620b4f3d53a#1aaabf33729fb710c3f9ebc89a208620b4f3d53a"
-dependencies = [
- "include_dir",
- "log",
- "lopdf",
- "rayon",
- "thiserror",
- "ttf-parser",
- "unicode-bidi",
- "unicode-normalization",
-]
-
-[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"

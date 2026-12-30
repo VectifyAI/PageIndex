@@ -12,7 +12,10 @@ name = "lite_reader"
 path = "src/lib.rs"
 
 [dependencies]
-farser = { git = "https://github.com/VectifyAI/Farser", rev = "1aaabf33729fb710c3f9ebc89a208620b4f3d53a" }
+# Farser is taken at the head of its develop branch: the Cargo.lock files of
+# this crate and of lite/python leave its entry out, so a build resolves it
+# afresh and keeps every other crate as locked. Do not commit one naming it.
+farser = { git = "https://github.com/VectifyAI/Farser", branch = "develop" }
 regex = "1.10"
 once_cell = "1.19"
 ttf-parser = "0.25"
