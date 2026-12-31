@@ -73,7 +73,7 @@ ROUTING_COST = 1         # R(v), in pages
 EXPAND_CONCURRENCY = 32  # measured plateau: the ready frontier is 21-28 wide on few-hundred-page PDFs
 EXPAND_PRIORITY = float("inf")  # ahead of every summary: none starts under a node expand may still change
 PAGE_CHARS = 6000        # per-page text handed to the model
-TITLE_MAX_CHARS = 200    # a union title longer than this falls back to a page label
+TITLE_MAX_CHARS = 200    # a union title keeps the titles that fit in this many characters
 EMPTY_RETRIES = 0
 ENTRY_TOKENS = 45        # a node's structure entry less its summary: title, id, pages
 
@@ -532,16 +532,23 @@ def page_label(node):
 def union_title(titles, node):
     """The titles of merged same-page siblings, joined.
 
-    Falls back to a page label when the join is empty or too long to serve as a
-    title - PRML, for instance, extracts whole exercise bodies as headings, and
-    two of those joined run past a thousand characters. Titles reach the model
-    (the parent summary prompt lists them, and they survive `format_structure`),
-    so this is the field that has to stay readable; `key_items` keeps the
-    untruncated original.
+    Titles reach the model (the parent summary prompt lists them, and they survive
+    `format_structure`), so this is the field that has to stay readable; `key_items`
+    keeps the untruncated originals. A join that would run past TITLE_MAX_CHARS -
+    PRML, for instance, extracts whole exercise bodies as headings - keeps the titles
+    that fit, and a first title too long by itself is cut. Only a node with no title
+    at all is named by its pages.
     """
-    joined = "; ".join(title for title in titles if title)
-    if not joined or len(joined) > TITLE_MAX_CHARS:
+    titles = [title for title in titles if title]
+    if not titles:
         return page_label(node)
+    joined = titles[0]
+    if len(joined) > TITLE_MAX_CHARS:
+        return joined[:TITLE_MAX_CHARS - 1].rstrip() + "…"
+    for title in titles[1:]:
+        if len(joined) + len("; ") + len(title) > TITLE_MAX_CHARS:
+            break
+        joined += "; " + title
     return joined
 
 
