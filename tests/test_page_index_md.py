@@ -19,6 +19,30 @@ class ExtractNodesFromMarkdownTest(unittest.TestCase):
         )
 
 
+class MarkdownThinningTest(unittest.TestCase):
+    def test_thinning_can_reuse_counted_nodes(self):
+        from unittest.mock import patch
+
+        from pageindex.page_index_md import (
+            extract_node_text_content,
+            tree_thinning_for_index,
+            update_node_list_with_text_token_count,
+        )
+
+        nodes, lines = extract_nodes_from_markdown("# Parent\n## Child\nBody")
+        source = extract_node_text_content(nodes, lines)
+        with patch("pageindex.page_index_md.count_tokens",
+                   side_effect=lambda text, model: len(text.split())):
+            counted = update_node_list_with_text_token_count(source)
+            first = tree_thinning_for_index(counted, min_node_token=20)
+            second = tree_thinning_for_index(counted, min_node_token=20)
+
+        self.assertEqual(first[0]["text"], "# Parent\n\n## Child\nBody")
+        self.assertEqual(second, first)
+        self.assertEqual(counted[0]["text"], "# Parent")
+        self.assertNotIn("text_token_count", source[0])
+
+
 class MarkdownCliTest(unittest.TestCase):
     def test_md_cli_runs_without_llm_or_key(self):
         """--md_path with no flags makes zero LLM calls: config.yaml's PDF
