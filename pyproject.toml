@@ -44,7 +44,7 @@ python-dotenv = ">=1.0.0"
 pyyaml = ">=6.0"
 Pillow = ">=9.0"
 # Keeps local documents. Has no wheel for other machines, where only the cloud side works.
-pagedb = { version = ">=0.1.0a8", markers = "platform_machine in 'x86_64 AMD64 aarch64 arm64 ARM64'" }
+pagedb = { version = ">=0.1.0a9", markers = "platform_machine in 'x86_64 AMD64 aarch64 arm64 ARM64'" }
 # as_claude_mcp()'s cloud relay needs in-process servers served over mcp's
 # own transport (0.2.140); 0.2.160 stops closing stdin on them too early;
 # 0.2.166 bundles a CLI that passes 4,096 chars of server instructions, not 2,048.
