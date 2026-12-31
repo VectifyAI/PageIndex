@@ -128,6 +128,16 @@ pub fn read_doc_input(
 ) -> Result<DocInput, crate::Error> {
     let doc = load_document(pdf)?;
     let mut pages = farser::read_loaded_pages(&doc, read)?;
+    // Only a painted box leaves out the spaces at its ends: any other is
+    // marked as an estimate, and `visible_extent` takes them off.
+    let unpainted = |page: &mut PageItems| {
+        for item in &mut page.items {
+            item.advance_known = false;
+        }
+    };
+    if !read.painted_width {
+        pages.iter_mut().for_each(unpainted);
+    }
     // Runs as painted have right-to-left text from its last letter; the
     // reader's merged lines have it in reading order. It joins runs by
     // their advances: painted boxes would open a gap at every space.
@@ -143,6 +153,7 @@ pub fn read_doc_input(
         {
             if has_rtl(page) {
                 *page = with_main_fonts(lines, page);
+                unpainted(page);
             }
         }
     }
@@ -162,7 +173,9 @@ fn with_main_fonts(mut lines: PageItems, runs: &PageItems) -> PageItems {
                 continue;
             }
             let chars = run.text.chars().filter(|c| !c.is_whitespace()).count();
-            match fonts.iter_mut().find(|(first, _)| first.font_tag == run.font_tag) {
+            // a form's fonts have tags of their own: the tag alone is no font
+            let same = |first: &TextItem| first.font_tag == run.font_tag && first.font == run.font;
+            match fonts.iter_mut().find(|(first, _)| same(first)) {
                 Some(font) => font.1 += chars,
                 None => fonts.push((run, chars)),
             }
@@ -889,10 +902,10 @@ fn join<'a>(
 
 /// An upright item's extent along the baseline without the whitespace it
 /// starts and ends with. The reader's painted width leaves it out of a run
-/// it measured; of an estimated one it is taken off here, each whitespace
-/// char at the font's space advance (`space_em`, a quarter em when the font
-/// does not say). (Tabs count too: some producers' ToUnicode maps the space
-/// glyph to U+0009.)
+/// it measured; of an estimated one, and of one [`read_doc_input`] marks as
+/// such, it is taken off here, each whitespace char at the font's space
+/// advance (`space_em`, a quarter em when the font does not say). (Tabs
+/// count too: some producers' ToUnicode maps the space glyph to U+0009.)
 fn visible_extent(item: &TextItem, text: &str, lead: usize, trail: usize, em: f64, space_em: f64) -> (f64, f64) {
     let x = item.x as f64;
     let w = item.width as f64;
@@ -1049,7 +1062,9 @@ mod tests {
     }
 
     /// One page with `content`. Its fonts F1 (Arial) and F2 (Times-Roman)
-    /// have code n as `letters[n - 1]`, every glyph 0.6 em wide.
+    /// have code n as `letters[n - 1]`, every glyph 0.6 em wide. Its form
+    /// Fm1 shows code 6 after five glyphs of the page's line, in a font the
+    /// form calls F1 too: Times-Roman.
     fn page(letters: &str, content: &str) -> Vec<u8> {
         let mut doc = Document::with_version("1.5");
         let map: String = letters
@@ -1073,11 +1088,22 @@ mod tests {
             })
         });
         let contents = doc.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
+        let form = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 300.into(), 200.into()],
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => times } },
+            },
+            b"BT /F1 20 Tf 110 100 Td <06> Tj ET".to_vec(),
+        ));
         let pages = doc.new_object_id();
         let page = doc.add_object(dictionary! {
             "Type" => "Page", "Parent" => pages, "Contents" => contents,
             "MediaBox" => vec![0.into(), 0.into(), 300.into(), 200.into()],
-            "Resources" => dictionary! { "Font" => dictionary! { "F1" => arial, "F2" => times } },
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => arial, "F2" => times },
+                "XObject" => dictionary! { "Fm1" => form },
+            },
         });
         doc.objects.insert(
             pages,
@@ -1113,10 +1139,12 @@ mod tests {
 
     #[test]
     fn a_right_to_left_line_has_the_font_of_most_of_its_letters() {
-        // A digit in another font at either end of the line, painted first or last.
+        // A digit in another font at either end of the line, painted first or
+        // last, or in a form that calls its own font by the page font's tag.
         for content in [
             "BT /F2 20 Tf 50 100 Td <06> Tj /F1 20 Tf <0504030201> Tj ET",
             "BT /F1 20 Tf 50 100 Td <0504030201> Tj /F2 20 Tf <06> Tj ET",
+            "/Fm1 Do BT /F1 20 Tf 50 100 Td <0504030201> Tj ET",
         ] {
             let spans = spans(&page("مرحبا1", content));
             assert_eq!(spans.len(), 1, "{content}");
@@ -1133,5 +1161,13 @@ mod tests {
         assert_eq!(spans[0].text, "ab");
         let [left, right] = [spans[0].bbox[0].0, spans[0].bbox[1].0];
         assert!((left - 92.0).abs() < 0.01 && (right - 116.0).abs() < 0.01, "{left} {right}");
+
+        // A right-to-left page's lines are merged advances: the spaces at
+        // their ends come off at the font's space advance.
+        let letters = "مرحباabcdefghijklmnopqrstuvwxyz ";
+        let line = self::spans(&page(letters, "BT /F1 20 Tf 50 100 Td <20050403020120> Tj ET"));
+        assert_eq!(line[0].text, "مرحبا");
+        let [left, right] = [line[0].bbox[0].0, line[0].bbox[1].0];
+        assert!((left - 62.0).abs() < 0.01 && (right - 122.0).abs() < 0.01, "{left} {right}");
     }
 }
