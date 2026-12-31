@@ -42,7 +42,7 @@ _EAST_ASIAN = regex.compile("[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 
 # Run in a process of its own, which can crash or hang alone.
 _CHILD = ("import sys; source, target, *sys.path = sys.argv[1:]; "
-          "from pageindex.office import _convert; _convert(source, target)")
+          "from pageindex.office import convert; convert(source, target)")
 
 
 @contextmanager
@@ -77,7 +77,10 @@ def _run(source: str, target: str) -> None:
         raise _refused(source, said[-1] if said else f"exit code {done.returncode}")
 
 
-def _convert(source: str, target: str) -> None:
+def convert(source: str, target: str) -> None:
+    """Writes the PDF of a Word or PowerPoint file to ``target``, in this process, which a
+    converter can crash or hang. For a frozen program, where ``as_pdf`` has no Python to
+    start: run it in a process of its own. ``check`` tells what text the PDF lacks."""
     if source.lower().endswith(".docx"):
         from rdocx import Document
         pdf = Document(source).to_pdf(system_fonts=True)

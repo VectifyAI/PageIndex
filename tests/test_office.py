@@ -5,6 +5,7 @@ import re
 import warnings
 import zipfile
 
+import pypdfium2
 import pytest
 
 from pageindex import PageIndexAPIError, PageIndexClient, office
@@ -142,6 +143,15 @@ def test_a_converter_that_fails(tmp_path, monkeypatch, child, reason):
     with pytest.raises(PageIndexAPIError, match=reason):
         with office.as_pdf(str(tmp_path / "report.docx")):
             pass
+
+
+@pytest.mark.parametrize("make, name", [(_word, "report.docx"), (_deck, "talk.PPTX")])
+def test_converting_in_this_process(tmp_path, monkeypatch, make, name):
+    file = make(tmp_path / name, "The harvest costs of apples")
+    monkeypatch.setattr(office.subprocess, "run", None)
+    office.convert(file, str(tmp_path / "out.pdf"))
+    pdf = pypdfium2.PdfDocument(tmp_path / "out.pdf")
+    assert "The harvest costs of apples" in pdf[0].get_textpage().get_text_range()
 
 
 # ── what the PDF lacks ──
