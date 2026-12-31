@@ -108,7 +108,7 @@ def update_node_list_with_text_token_count(node_list, model=None):
         return children_indices
     
     # Make a copy to avoid modifying the original
-    result_list = node_list.copy()
+    result_list = [node.copy() for node in node_list]
     
     # Process nodes from end to beginning to ensure children are processed before parents
     for i in range(len(result_list) - 1, -1, -1):
@@ -148,7 +148,7 @@ def tree_thinning_for_index(node_list, min_node_token=None, model=None):
         
         return children_indices
     
-    result_list = node_list.copy()
+    result_list = [node.copy() for node in node_list]
     nodes_to_remove = set()
     
     for i in range(len(result_list) - 1, -1, -1):
