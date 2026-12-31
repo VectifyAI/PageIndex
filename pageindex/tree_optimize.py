@@ -576,7 +576,9 @@ def merge_same_page(structure, log):
             keeper, dropped = group[0], group[1:]
             titles = []
             for node in group:                 # document order, key_items carried forward
-                titles.append(node["title"])
+                # A node merged before has a title made of its key_items: those alone go on.
+                if not node.get("_same_page"):
+                    titles.append(node["title"])
                 titles.extend(node.get("key_items") or [])
             log.append({"op": "merge_same_page", "node_id": keeper.get("node_id"),
                         "pages": list(span), "dropped": len(dropped),
@@ -622,7 +624,9 @@ def merge(structure, routing, log, frozen, progress=False):
             # order, carrying forward anything an earlier merge already folded in
             titles = []
             for child, parent in flatten(node["nodes"]):
-                if not is_intro(parent or node, child):  # its parent's heading again
+                # Not an intro, its parent's heading again, nor a same-page merge's title,
+                # which is made of the key_items that follow it.
+                if not is_intro(parent or node, child) and not child.get("_same_page"):
                     titles.append(child["title"])
                 titles.extend(child.get("key_items") or [])
             log.append({"op": "merge", "node_id": node.get("node_id"),

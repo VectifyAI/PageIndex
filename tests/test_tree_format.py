@@ -682,3 +682,23 @@ def test_a_same_page_merge_keeps_a_title_when_the_join_is_too_long():
     assert len(cut) == tree_optimize.TITLE_MAX_CHARS and cut.endswith("\u2026")
     # No title at all: the page.
     assert merged("", "") == "p.6"
+
+
+def test_a_node_merged_twice_keeps_the_titles_it_was_made_of():
+    nodes = [{"title": title, "start_index": 6, "end_index": 6} for title in ("A", "B")]
+    tree_optimize.merge_same_page(nodes, [])
+    nodes.append({"title": "C", "start_index": 6, "end_index": 6})
+    tree_optimize.merge_same_page(nodes, [])
+    assert nodes[0]["key_items"] == ["A", "B", "C"]
+    assert nodes[0]["title"] == "A; B; C"
+
+
+def test_a_folded_subtree_keeps_the_titles_its_same_page_merge_was_made_of():
+    children = [{"title": title, "start_index": 5, "end_index": 5} for title in ("A", "B")]
+    tree_optimize.merge_same_page(children, [])
+    tree = [{"title": "Committee", "node_id": "0001", "start_index": 5, "end_index": 5,
+             "nodes": children}]
+    tree_optimize.merge(tree, tree_optimize.ROUTING_COST, [], set())
+    assert "nodes" not in tree[0]
+    assert tree[0]["title"] == "Committee"
+    assert tree[0]["key_items"] == ["A", "B"]
