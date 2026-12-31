@@ -664,3 +664,21 @@ def test_a_parents_text_shares_its_first_childs_page_unless_an_intro_holds_it():
     utils.add_node_text(structure, [("Opening words", 0), ("Alpha body", 0), ("Beta body", 0)])
     assert [n["text"] for n in utils._subtree(structure)] == [
         "", "Opening words", "Alpha body", "Alpha body", "Beta body"]
+
+
+def test_a_same_page_merge_keeps_a_title_when_the_join_is_too_long():
+    long = "Condensed Consolidated Balance Sheets " * 3
+    def merged(*titles):
+        nodes = [{"title": title, "start_index": 6, "end_index": 6} for title in titles]
+        tree_optimize.merge_same_page(nodes, [])
+        assert len(nodes) == 1 and nodes[0]["key_items"] == list(titles)
+        return nodes[0]["title"]
+
+    assert merged("Part I", "Statements") == "Part I; Statements"
+    # The titles that fit, in order, rather than the page.
+    assert merged(long.strip(), "ASSETS", "Total assets", long) == f"{long.strip()}; ASSETS; Total assets"
+    # One title too long by itself is cut.
+    cut = merged(long * 3, "ASSETS")
+    assert len(cut) == tree_optimize.TITLE_MAX_CHARS and cut.endswith("\u2026")
+    # No title at all: the page.
+    assert merged("", "") == "p.6"
