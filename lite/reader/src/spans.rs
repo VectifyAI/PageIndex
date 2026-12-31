@@ -128,15 +128,13 @@ pub fn read_doc_input(
 ) -> Result<DocInput, crate::Error> {
     let doc = load_document(pdf)?;
     let mut pages = farser::read_loaded_pages(&doc, read)?;
+    let fonts = DocFonts::from_doc(&doc);
     // Only a painted box leaves out the spaces at its ends: any other is
     // marked as an estimate, and `visible_extent` takes them off.
-    let unpainted = |page: &mut PageItems| {
-        for item in &mut page.items {
+    if !read.painted_width {
+        for item in pages.iter_mut().flat_map(|page| &mut page.items) {
             item.advance_known = false;
         }
-    };
-    if !read.painted_width {
-        pages.iter_mut().for_each(unpainted);
     }
     // Runs as painted have right-to-left text from its last letter; the
     // reader's merged lines have it in reading order. It joins runs by
@@ -152,36 +150,61 @@ pub fn read_doc_input(
             .zip(farser::read_loaded_pages(&doc, merged)?)
         {
             if has_rtl(page) {
-                *page = with_main_fonts(lines, page);
-                unpainted(page);
+                *page = as_painted(lines, page, fonts.base.get(&page.page));
             }
         }
     }
-    let fonts = DocFonts::from_doc(&doc);
     Ok(doc_input(name, &pages, &fonts, options))
 }
 
-/// A merged line carries the font of its first run: give each of `lines`
-/// the font most of its characters are painted in, from the page's `runs`.
-fn with_main_fonts(mut lines: PageItems, runs: &PageItems) -> PageItems {
-    for line in &mut lines.items {
-        let mut fonts: Vec<(&TextItem, usize)> = Vec::new();
-        for run in &runs.items {
-            let on_line = (run.y - line.y).abs() < 0.5 * line.height.abs()
-                && (line.x..=line.x + line.width).contains(&(run.x + 0.5 * run.width));
-            if !on_line {
-                continue;
-            }
+/// A merged line is measured by the pen and carries the font of its first
+/// run. Give each upright one of `lines` the edges of the page's `runs` on
+/// it, and the font most of its characters are painted in.
+fn as_painted(
+    mut lines: PageItems,
+    runs: &PageItems,
+    base: Option<&HashMap<String, Vec<String>>>,
+) -> PageItems {
+    let upright = |item: &TextItem| rotation_class(item.rotation) == 0 && !is_vertical_run(item);
+    let mut on_line: Vec<Vec<&TextItem>> = vec![Vec::new(); lines.items.len()];
+    for run in runs.items.iter().filter(|run| upright(run)) {
+        // A run is on one line: the nearest one it starts in, and of two on
+        // one baseline the one that starts last.
+        let rise = |line: &TextItem| (run.y - line.y).abs();
+        let nearest = lines
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                rise(line) < 0.5 * line.height.abs()
+                    && (line.x - 0.01..=line.x + line.width + 0.01).contains(&run.x)
+                    && upright(line)
+            })
+            .min_by(|(_, a), (_, b)| rise(a).total_cmp(&rise(b)).then(b.x.total_cmp(&a.x)));
+        if let Some((index, _)) = nearest {
+            on_line[index].push(run);
+        }
+    }
+    for (line, runs) in lines.items.iter_mut().zip(on_line) {
+        line.advance_known = !runs.is_empty() && runs.iter().all(|run| run.advance_known);
+        if line.advance_known {
+            let left = runs.iter().map(|run| run.x).fold(f32::INFINITY, f32::min);
+            let right = runs.iter().map(|run| run.x + run.width).fold(left, f32::max);
+            (line.x, line.width) = (left, right - left);
+        }
+        // One face can have several tags and subsets on a page, and a form
+        // can give the page's tag to another face: count by the face's name.
+        let mut faces: Vec<(String, &TextItem, usize)> = Vec::new();
+        for run in runs {
+            let name = normalize_font_name(base_name(run, base));
             let chars = run.text.chars().filter(|c| !c.is_whitespace()).count();
-            // a form's fonts have tags of their own: the tag alone is no font
-            let same = |first: &TextItem| first.font_tag == run.font_tag && first.font == run.font;
-            match fonts.iter_mut().find(|(first, _)| same(first)) {
-                Some(font) => font.1 += chars,
-                None => fonts.push((run, chars)),
+            match faces.iter_mut().find(|(face, ..)| *face == name) {
+                Some(face) => face.2 += chars,
+                None => faces.push((name, run, chars)),
             }
         }
-        // on a tie the font seen first: max_by_key keeps the last
-        if let Some((run, _)) = fonts.into_iter().rev().max_by_key(|font| font.1) {
+        // on a tie the face seen first: max_by_key keeps the last
+        if let Some((_, run, _)) = faces.into_iter().rev().max_by_key(|face| face.2) {
             line.font.clone_from(&run.font);
             line.font_tag.clone_from(&run.font_tag);
             line.is_bold = run.is_bold;
@@ -616,6 +639,14 @@ fn pick_base_name<'a>(names: &'a [String], item: &TextItem) -> Option<&'a str> {
     best.map(|s| s.as_str())
 }
 
+/// The item's font by its base name, where the reader names it by its tag.
+fn base_name<'a>(item: &'a TextItem, base: Option<&'a HashMap<String, Vec<String>>>) -> &'a str {
+    base.filter(|_| item.font == item.font_tag)
+        .and_then(|b| b.get(&item.font_tag))
+        .and_then(|names| pick_base_name(names, item))
+        .unwrap_or(&item.font)
+}
+
 /// `float(f"{x:.6g}")`
 fn six_digits(x: f64) -> f64 {
     format!("{x:.5e}").parse().unwrap_or(x)
@@ -778,12 +809,8 @@ fn join<'a>(
             .and_then(|t| t.get(&item.font_tag));
         let font: &str = if t3.is_some() {
             ""
-        } else if item.font == item.font_tag {
-            base.and_then(|b| b.get(&item.font_tag))
-                .and_then(|names| pick_base_name(names, item))
-                .unwrap_or(item.font.as_str())
         } else {
-            &item.font
+            base_name(item, base)
         };
         let em = match t3 {
             Some(h) => six_digits(h * item.height.abs() as f64),
@@ -1061,10 +1088,10 @@ mod tests {
         page(letters, &format!("BT /F1 20 Tf 50 100 Td <{shown}> Tj ET"))
     }
 
-    /// One page with `content`. Its fonts F1 (Arial) and F2 (Times-Roman)
-    /// have code n as `letters[n - 1]`, every glyph 0.6 em wide. Its form
-    /// Fm1 shows code 6 after five glyphs of the page's line, in a font the
-    /// form calls F1 too: Times-Roman.
+    /// One page with `content`. Its fonts F1 (Arial), F2 (Times-Roman) and
+    /// F3 (a subset of Arial) have code n as `letters[n - 1]`, every glyph
+    /// 0.6 em wide. Its form Fm1 shows code 6 after five glyphs of the page's
+    /// line, in a font the form calls F1 too: Times-Roman.
     fn page(letters: &str, content: &str) -> Vec<u8> {
         let mut doc = Document::with_version("1.5");
         let map: String = letters
@@ -1079,7 +1106,7 @@ mod tests {
             letters.chars().count()
         );
         let to_unicode = doc.add_object(Stream::new(dictionary! {}, cmap.into_bytes()));
-        let [arial, times] = ["Arial", "Times-Roman"].map(|name| {
+        let [arial, times, subset] = ["Arial", "Times-Roman", "ABCDEF+Arial"].map(|name| {
             doc.add_object(dictionary! {
                 "Type" => "Font", "Subtype" => "TrueType", "BaseFont" => name,
                 "FirstChar" => 1, "LastChar" => letters.chars().count() as i64,
@@ -1101,7 +1128,7 @@ mod tests {
             "Type" => "Page", "Parent" => pages, "Contents" => contents,
             "MediaBox" => vec![0.into(), 0.into(), 300.into(), 200.into()],
             "Resources" => dictionary! {
-                "Font" => dictionary! { "F1" => arial, "F2" => times },
+                "Font" => dictionary! { "F1" => arial, "F2" => times, "F3" => subset },
                 "XObject" => dictionary! { "Fm1" => form },
             },
         });
@@ -1150,6 +1177,41 @@ mod tests {
             assert_eq!(spans.len(), 1, "{content}");
             assert_eq!(spans[0].font_name, "Arial", "{content}");
         }
+        // Three digits in Times, four letters in two subsets of one face.
+        let subsets = "BT /F2 20 Tf 50 100 Td <060606> Tj /F1 20 Tf <0403> Tj /F3 20 Tf <0201> Tj ET";
+        let spans = spans(&page("مرحبا1", subsets));
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].font_name, "Arial");
+    }
+
+    #[test]
+    fn a_right_to_left_pages_line_has_the_font_of_its_own_letters() {
+        // Beside an Arabic word: a big number over a small caption, text
+        // over other text half a point lower, and a turned label crossed by
+        // a number.
+        for (content, fonts) in [
+            (
+                "BT /F2 40 Tf 50 100 Td <0606> Tj ET BT /F1 8 Tf 50 86 Td <0102030405> Tj ET",
+                [("11", "Times"), ("مرحبا", "Arial")],
+            ),
+            (
+                "BT /F2 20 Tf 3 Tr 50 100.5 Td <060606> Tj ET BT /F1 20 Tf 0 Tr 50 100 Td <0505> Tj ET",
+                [("111", "Times"), ("اا", "Arial")],
+            ),
+            (
+                "BT /F1 10 Tf 0 1 -1 0 75 100 Tm <050505> Tj ET BT /F2 10 Tf 50 95 Td <060606060606> Tj ET",
+                [("ااا", "Arial"), ("111111", "Times")],
+            ),
+        ] {
+            let word = "BT /F1 20 Tf 200 150 Td <0504030201> Tj ET ";
+            let spans = spans(&page("مرحبا1", &format!("{word}{content}")));
+            for (text, font) in fonts {
+                assert!(
+                    spans.iter().any(|s| s.text == text && s.font_name == font),
+                    "{text} in {font}: {content}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1162,12 +1224,22 @@ mod tests {
         let [left, right] = [spans[0].bbox[0].0, spans[0].bbox[1].0];
         assert!((left - 92.0).abs() < 0.01 && (right - 116.0).abs() < 0.01, "{left} {right}");
 
-        // A right-to-left page's lines are merged advances: the spaces at
-        // their ends come off at the font's space advance.
+        // A right-to-left page's lines are merged by their advances, and end
+        // at their painted glyphs all the same: the spaces stay out, and the
+        // offset after the last string moves nothing.
         let letters = "مرحباabcdefghijklmnopqrstuvwxyz ";
-        let line = self::spans(&page(letters, "BT /F1 20 Tf 50 100 Td <20050403020120> Tj ET"));
-        assert_eq!(line[0].text, "مرحبا");
-        let [left, right] = [line[0].bbox[0].0, line[0].bbox[1].0];
-        assert!((left - 62.0).abs() < 0.01 && (right - 122.0).abs() < 0.01, "{left} {right}");
+        for shown in ["<20050403020120> Tj", "[<200504030201> 1500] TJ", "[<200504030201> -400] TJ"] {
+            let line = self::spans(&page(letters, &format!("BT /F1 20 Tf 50 100 Td {shown} ET")));
+            assert_eq!(line[0].text, "مرحبا");
+            let [left, right] = [line[0].bbox[0].0, line[0].bbox[1].0];
+            assert!((left - 62.0).abs() < 0.01 && (right - 122.0).abs() < 0.01, "{shown}: {left} {right}");
+        }
+    }
+
+    #[test]
+    fn a_word_after_an_actual_text_that_ends_in_a_space_stands_apart() {
+        let letters = "abcdefghijklmnopqrstuvwxyz01234 ";
+        let content = "BT /F1 20 Tf 50 100 Td /Span <</ActualText (ab )>> BDC <010220> Tj EMC <0304> Tj ET";
+        assert_eq!(texts(&page(letters, content)), ["ab cd"]);
     }
 }
