@@ -1085,14 +1085,14 @@ def test_the_tools_pick_documents_by_metadata(client, submit):
     assert schema["document_count"] == 4 and "topic" not in schema["fields"]
     assert schema["fields"]["tags"] == {
         "type": "array", "items": {"type": "string"}, "document_count": 1,
-        "values": [{"value": "x", "document_count": 1}, {"value": "y", "document_count": 1}]}
+        "values": {"x": 1, "y": 1}}
     assert schema["fields"]["year"] == {"type": "number", "document_count": 2,
                                         "min": 2019, "max": 2024}
-    assert schema["fields"]["company"]["values"][0] == {"value": "3M", "document_count": 2}
-    assert schema["fields"]["note"] == {"type": "string", "document_count": 1, "values": [],
+    assert schema["fields"]["company"]["values"] == {"3M": 2, "Apple": 1}
+    assert schema["fields"]["note"] == {"type": "string", "document_count": 1,
                                         "examples": ["n" * 100 + "…"]}
-    assert _run(client, "get_metadata_schema", papers)["fields"]["topic"]["values"] == [
-        {"value": "rice", "document_count": 1}]
+    assert _run(client, "get_metadata_schema", papers)["fields"]["topic"]["values"] == {
+        "rice": 1}
 
     def listed(**arguments):
         return _paths(_run(client, "list_documents", **arguments))
@@ -1690,12 +1690,38 @@ def test_a_list_that_is_cut_says_how_many_are_left_out(client, submit):
 
     schema = _run(client, "get_metadata_schema")
     assert "not_listed_count" not in schema["fields"]["company"]
-    for number in range(12, 23):
-        submit(f"{number}.pdf", metadata={"company": f"Company {number}"})
+    for number in range(12, 41):
+        submit(f"{number}.pdf", metadata={"company": f"Company {number % 23}"})
     schema = _run(client, "get_metadata_schema")
     assert len(schema["fields"]["company"]["values"]) == 20
     assert schema["fields"]["company"]["not_listed_count"] == 3
     assert "`not_listed_count` counts" in str(schema["next_steps"])
+
+
+def test_the_schema_tells_what_helps_to_filter(client, submit):
+    for number in range(21):
+        submit(f"{number}.pdf", metadata={
+            "title": f"Report {number:02}", "filed": f"2026-01-{number + 1:02}",
+            "period": f"2025 Q{number % 4 + 1}", "essay": f"{number:02}" + "n" * 200,
+            "day": "2026-01-01" if number else "soon"})
+    schema = _run(client, "get_metadata_schema")
+    known = {"type": "string", "document_count": 21}
+    assert schema["fields"] == {
+        "title": {**known, "mostly_unique": True, "examples": ["Report 00"]},
+        "filed": {**known, "min": "2026-01-01", "max": "2026-01-21"},
+        "period": {**known, "values": {
+            "2025 Q1": 6, "2025 Q2": 5, "2025 Q3": 5, "2025 Q4": 5}},
+        "essay": {**known, "mostly_unique": True, "examples": ["00" + "n" * 98 + "…"]},
+        "day": {**known, "values": {"2026-01-01": 20, "soon": 1}}}
+    assert "`mostly_unique`" in str(schema["next_steps"])
+    assert _paths(_run(client, "list_documents", filter={
+        "filed": {"$gte": "2026-01-20"}})) == ["20.pdf", "19.pdf"]
+    # Every value is listed while the list holds them all.
+    client.delete_document(client.list_documents(filter={"title": "Report 20"})[
+        "documents"][0]["id"])
+    schema = _run(client, "get_metadata_schema")
+    assert len(schema["fields"]["title"]["values"]) == 20
+    assert "`mostly_unique`" not in str(schema["next_steps"])
 
 
 @pytest.mark.parametrize("questions, pages, named", [

@@ -84,6 +84,10 @@ _MAX_STRUCTURE_FOLDERS = 500
 _LEAST_SHARE = 0.5
 _VALUE_CHARACTERS = 100  # a longer metadata value is a text, not one to filter by
 _LONG_EXAMPLES = 3  # of such texts, how they begin
+#: A field with more values than are listed, this share of them one document's own, tells
+#: the documents apart (a title, a URL): a list of some of its values is no help to filter by.
+_UNIQUE_SHARE = 0.8
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _CONTEXT_ROWS = 200
 
 # What only the local tools have, apart from the copy of the cloud's. The filter is JSON
@@ -117,8 +121,9 @@ _LOCAL_TOOLS: dict[str, dict[str, Any]] = {
     "get_metadata_schema": {
         "description": (
             "The metadata fields of your documents, each with its type, how many "
-            "documents have it, and its range or commonest values, or, of long ones, "
-            "`examples` of how they begin. Free. Use it when "
+            "documents have it, and its range or its commonest `values`, each with how "
+            "many documents have it, or `examples`, of long values how they begin. Free. "
+            "Use it when "
             "the question picks documents by such a field (a company, a year, a type "
             "of report), then pass a `filter` to `list_documents()` or "
             "`search_documents()`."),
@@ -910,27 +915,47 @@ def _get_folder_structure(client, collection_id: Optional[str], path: str = "",
                            "options": options})
 
 
+def _short_field(field: dict[str, Any]) -> dict[str, Any]:
+    """A metadata field with what helps to filter by it: all its string values, of dates
+    their range, and of a field that tells the documents apart one example."""
+    every = field.pop("values", None)
+    if not every:
+        return field
+    if len(every) > _LONG_EXAMPLES and all(
+            _DATE_RE.fullmatch(row["value"]) for row in every):
+        dates = [row["value"] for row in every]
+        return {**field, "min": min(dates), "max": max(dates)}
+
+    def beginning(value: str) -> str:
+        return (value if len(value) <= _VALUE_CHARACTERS
+                else value[:_VALUE_CHARACTERS] + "…")
+    own = sum(row["document_count"] == 1 for row in every)
+    if len(every) > _SCHEMA_VALUES and own >= _UNIQUE_SHARE * len(every):
+        return {**field, "mostly_unique": True, "examples": [beginning(every[0]["value"])]}
+    listed = every[:_SCHEMA_VALUES]
+    if len(every) > len(listed):
+        field["not_listed_count"] = len(every) - len(listed)
+    values = {row["value"]: row["document_count"] for row in listed
+              if len(row["value"]) <= _VALUE_CHARACTERS}
+    if values:
+        field["values"] = values
+    if len(values) < len(listed):
+        field["examples"] = [beginning(row["value"]) for row in listed
+                             if row["value"] not in values][:_LONG_EXAMPLES]
+    return field
+
+
 def _get_metadata_schema(client, collection_id: Optional[str],
                          _allowed_ids: Optional[frozenset] = None) -> tuple[dict, bool]:
     from .local_api import _fields
     documents = _scope_documents(
         _all_documents(client, **_scope(collection_id)), _allowed_ids)
-    fields = _fields(documents, None, "document_count")
+    fields = {key: _short_field(field) for key, field in
+              _fields(documents, None, "document_count").items()}
     said = client._api.field_descriptions(collection_id)
     for key, field in fields.items():
         if key in said:
             field["description"] = said[key]
-        if "values" in field:
-            every = field["values"]
-            values = every[:_SCHEMA_VALUES]
-            if len(every) > len(values):
-                field["not_listed_count"] = len(every) - len(values)
-            field["values"] = [row for row in values
-                               if len(row["value"]) <= _VALUE_CHARACTERS]
-            if len(field["values"]) < len(values):
-                field["examples"] = [
-                    row["value"][:_VALUE_CHARACTERS] + "…" for row in values
-                    if len(row["value"]) > _VALUE_CHARACTERS][:_LONG_EXAMPLES]
     options = ["Pick documents by these with the `filter` of list_documents() or "
                "search_documents()"] if fields else [
                "Find documents by their words with search_documents(), or by their "
@@ -938,6 +963,9 @@ def _get_metadata_schema(client, collection_id: Optional[str],
     if any("not_listed_count" in field for field in fields.values()):
         options.append("`not_listed_count` counts a field's other values: a `filter` finds the "
                        "documents of those too")
+    if any("mostly_unique" in field for field in fields.values()):
+        options.append("In a `mostly_unique` field nearly every document has a value of its "
+                       "own: find a document by what it says with search_documents() instead")
     return _success({
         "document_count": len(documents), "fields": fields,
     }, {"summary": f"{len(fields)} metadata field(s) in {len(documents)} document(s)",
