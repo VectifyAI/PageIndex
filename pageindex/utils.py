@@ -1246,10 +1246,14 @@ def leaf_own_text(structure, leaf, pdf_pages):
     from the next heading on. Both leaves split that page at the same line,
     so every line still reaches one of them; a heading that cannot be placed
     leaves the page whole on both sides."""
-    start, end = leaf.get('start_index'), leaf.get('end_index')
-    text = get_text_of_pdf_pages(pdf_pages, start, end)
     nodes = list(_subtree(structure))
     i = next((i for i, n in enumerate(nodes) if n is leaf), None)
+    return _leaf_text_at(leaf, pdf_pages, nodes, i)
+
+
+def _leaf_text_at(leaf, pdf_pages, nodes, i):
+    start, end = leaf.get('start_index'), leaf.get('end_index')
+    text = get_text_of_pdf_pages(pdf_pages, start, end)
     if not isinstance(start, int) or not isinstance(end, int) or i is None:
         return text
     # the heading the leaf opens with: the topmost node it is the first leaf of
@@ -1626,6 +1630,7 @@ class SummaryScheduler:
         self.structure = structure
         self._pdf_pages = pdf_pages
         self._split_shared_pages = split_shared_pages
+        self._leaf_order = None
         from .integrations.claude_agent_sdk import is_claude_code
         self._ladder = None
         if not reasoning_effort:
@@ -1717,6 +1722,9 @@ class SummaryScheduler:
             return reply
 
     def _leaf_text(self, node):
+        if self._leaf_order is not None:
+            nodes, positions = self._leaf_order
+            return _leaf_text_at(node, self._pdf_pages, nodes, positions.get(id(node)))
         if self._split_shared_pages:
             return leaf_own_text(self.structure, node, self._pdf_pages)
         return get_text_of_pdf_pages(self._pdf_pages, node['start_index'], node['end_index'])
@@ -1810,7 +1818,16 @@ class SummaryScheduler:
         # mark_final is a promise: the node stays in the tree and keeps its
         # children. Verify it before awaiting anything - a broken promise
         # leaves tasks whose marks can never arrive, a hang with no diagnosis.
-        live = {id(node) for node in _subtree(self.structure)}
+        if self._split_shared_pages:
+            # During expansion a new neighbour can still appear. Only reuse
+            # the traversal once finish() has the final document order.
+            nodes = list(_subtree(self.structure))
+            positions = {}
+            for i, node in enumerate(nodes):
+                positions.setdefault(id(node), i)
+            live = positions.keys()
+        else:
+            live = {id(node) for node in _subtree(self.structure)}
         for node, children in self._finals:
             if id(node) not in live or tuple(id(c) for c in node.get('nodes') or []) != children:
                 name = node.get('title') or node.get('node_id') or '?'
@@ -1821,6 +1838,8 @@ class SummaryScheduler:
         if undecided:
             raise RuntimeError(f"{undecided} node(s) were never marked final; "
                                "their summaries would wait forever")
+        if self._split_shared_pages:
+            self._leaf_order = nodes, positions
         results = await asyncio.gather(*(self._task(root, 1) for root in self.structure),
                                        return_exceptions=True)
         for r in results:

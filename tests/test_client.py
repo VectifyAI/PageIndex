@@ -1536,6 +1536,48 @@ def test_leaf_keeps_a_shared_page_whole_when_the_heading_cannot_be_placed(page2,
     assert pageindex.utils.leaf_own_text([a, b], b, pdf_pages) == page2
 
 
+def test_shared_page_summaries_do_not_walk_the_tree_for_each_leaf(monkeypatch):
+    sections = [f"Chapter {i}\nbody {i}" for i in range(12)]
+    tree = [{"title": f"Chapter {i}", "start_index": 1, "end_index": 1}
+            for i in range(len(sections))]
+    subtree = pageindex.utils._subtree
+    walks = 0
+
+    def count_walks(nodes):
+        nonlocal walks
+        if nodes is tree:
+            walks += 1
+        return subtree(nodes)
+
+    monkeypatch.setattr(pageindex.utils, "_subtree", count_walks)
+    monkeypatch.setattr(pageindex.utils, "count_tokens", lambda text, model=None: 1)
+    asyncio.run(pageindex.utils.summarize_tree(
+        tree, [("\n".join(sections), 0)], split_shared_pages=True, small_node_tokens=10))
+
+    assert [node["summary"] for node in tree] == sections
+    # One walk to mark the nodes, one to verify the final tree.
+    assert walks <= 2
+
+
+def test_shared_page_summaries_pick_up_a_neighbour_added_during_expansion(monkeypatch):
+    monkeypatch.setattr(pageindex.utils, "count_tokens", lambda text, model=None: 1)
+    tree = [{"title": t, "start_index": 1, "end_index": 1} for t in ("Alpha", "Beta")]
+    pages = [("Alpha\na\nBeta\nb\nGamma\nc\n", 0)]
+
+    async def scenario():
+        scheduler = pageindex.utils.SummaryScheduler(
+            tree, pages, small_node_tokens=10, split_shared_pages=True)
+        scheduler.mark_final(tree[:1])
+        await asyncio.sleep(0)
+        assert tree[0]["summary"] == "Alpha\na"
+        tree.append({"title": "Gamma", "start_index": 1, "end_index": 1})
+        scheduler.mark_final(tree)
+        await scheduler.finish()
+
+    asyncio.run(scenario())
+    assert [node["summary"] for node in tree] == ["Alpha\na", "Beta\nb", "Gamma\nc"]
+
+
 def test_first_child_opens_at_its_parents_heading():
     """A parent's opening lines on its first child's page have no reader but
     that child, so the child starts at the parent's heading."""
