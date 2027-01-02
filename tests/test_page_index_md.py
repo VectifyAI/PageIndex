@@ -18,6 +18,53 @@ class ExtractNodesFromMarkdownTest(unittest.TestCase):
             ],
         )
 
+    def test_ignores_headings_inside_tilde_fenced_code_blocks(self):
+        md = "~~~python\n# comment inside tilde block\n**not a heading**\n~~~\n# Real Heading\n"
+        nodes, _ = extract_nodes_from_markdown(md)
+        self.assertEqual(
+            nodes,
+            [{"node_title": "Real Heading", "line_num": 5, "level": 1}],
+        )
+
+    def test_handles_nested_backtick_fences_by_matching_fence_length(self):
+        md = (
+            "````markdown\n"
+            "```python\n"
+            "# nested comment\n"
+            "```\n"
+            "````\n"
+            "# After Nested\n"
+        )
+        nodes, _ = extract_nodes_from_markdown(md)
+        self.assertEqual(
+            nodes,
+            [{"node_title": "After Nested", "line_num": 6, "level": 1}],
+        )
+
+    def test_inline_triple_backtick_code_span_does_not_open_fence(self):
+        md = "```inline```\n# After Inline\n"
+        nodes, _ = extract_nodes_from_markdown(md)
+        self.assertEqual(
+            nodes,
+            [{"node_title": "After Inline", "line_num": 2, "level": 1}],
+        )
+
+    def test_closing_fence_requires_matching_char_length_and_no_info_string(self):
+        md = (
+            "```markdown\n"
+            "~~~\n"
+            "``` still inside\n"
+            "# still inside\n"
+            "```\n"
+            "# Outside\n"
+        )
+        nodes, _ = extract_nodes_from_markdown(md)
+        self.assertEqual(
+            nodes,
+            [{"node_title": "Outside", "line_num": 6, "level": 1}],
+        )
+
+
 
 class MarkdownCliTest(unittest.TestCase):
     def test_md_cli_runs_without_llm_or_key(self):

@@ -32,26 +32,39 @@ async def generate_summaries_for_structure_md(structure, summary_token_threshold
 def extract_nodes_from_markdown(markdown_content):
     header_pattern = r'^(#{1,6})\s+(.+)$'
     bold_heading_pattern = r'^\*\*(.+?)\*\*\s*$'
-    code_block_pattern = r'^```'
+    fence_open_pattern = r'^(`{3,}|~{3,})(.*)$'
     node_list = []
     
     lines = markdown_content.split('\n')
-    in_code_block = False
+    fence_char = None
+    fence_len = 0
     
     for line_num, line in enumerate(lines, 1):
         stripped_line = line.strip()
         
-        # Check for code block delimiters (triple backticks)
-        if re.match(code_block_pattern, stripped_line):
-            in_code_block = not in_code_block
+        # Track CommonMark fenced code blocks (backticks and tildes)
+        if fence_char is not None:
+            if re.match(rf'^{re.escape(fence_char)}{{{fence_len},}}\s*$', stripped_line):
+                fence_char = None
+                fence_len = 0
             continue
+
+        fence_match = re.match(fence_open_pattern, stripped_line)
+        if fence_match:
+            marker, info = fence_match.group(1), fence_match.group(2)
+            # In CommonMark, a backtick fence's info string cannot contain backticks
+            # (otherwise it is an inline code span such as ```inline```).
+            if marker[0] != '`' or '`' not in info:
+                fence_char = marker[0]
+                fence_len = len(marker)
+                continue
         
         # Skip empty lines
         if not stripped_line:
             continue
         
         # Only look for headers when not inside a code block
-        if not in_code_block:
+        if fence_char is None:
             match = re.match(header_pattern, stripped_line)
             if match:
                 title = match.group(2).strip()
