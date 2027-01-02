@@ -32,31 +32,69 @@ async def generate_summaries_for_structure_md(structure, summary_token_threshold
 def extract_nodes_from_markdown(markdown_content):
     header_pattern = r'^(#{1,6})\s+(.+)$'
     bold_heading_pattern = r'^\*\*(.+?)\*\*\s*$'
-    code_block_pattern = r'^```'
+    fence_open_pattern = r'^(`{3,}|~{3,})(.*)$'
     node_list = []
     
     lines = markdown_content.split('\n')
-    in_code_block = False
+    fence_char = None
+    fence_len = 0
+    # An indented code block (four or more columns) cannot interrupt a paragraph,
+    # so it only starts after a blank line, a heading or another block boundary.
+    in_indented_code = False
+    can_start_indented_code = True
     
     for line_num, line in enumerate(lines, 1):
         stripped_line = line.strip()
+        # CommonMark allows at most three spaces of indentation before a fence delimiter;
+        # a line indented by four or more spaces (or a tab) is an indented code block instead.
+        leading = line[:len(line) - len(line.lstrip(' 	'))]
+        indent = 0
+        for ch in leading:
+            indent = indent + (4 - indent % 4) if ch == '	' else indent + 1
         
-        # Check for code block delimiters (triple backticks)
-        if re.match(code_block_pattern, stripped_line):
-            in_code_block = not in_code_block
+        # Track CommonMark fenced code blocks (backticks and tildes)
+        if fence_char is not None:
+            if indent <= 3 and re.match(rf'^{re.escape(fence_char)}{{{fence_len},}}\s*$', stripped_line):
+                fence_char = None
+                fence_len = 0
+                can_start_indented_code = True
             continue
+
+        fence_match = re.match(fence_open_pattern, stripped_line)
+        if fence_match and indent <= 3:
+            marker, info = fence_match.group(1), fence_match.group(2)
+            # In CommonMark, a backtick fence's info string cannot contain backticks
+            # (otherwise it is an inline code span such as ```inline```).
+            if marker[0] != '`' or '`' not in info:
+                fence_char = marker[0]
+                fence_len = len(marker)
+                can_start_indented_code = False
+                continue
         
         # Skip empty lines
         if not stripped_line:
+            can_start_indented_code = True
             continue
+
+        if indent >= 4 and (in_indented_code or can_start_indented_code):
+            # Lines inside an indented code block are literal code, not headings.
+            in_indented_code = True
+            continue
+        in_indented_code = False
+        # Thematic breaks and setext heading underlines are block boundaries too.
+        if indent <= 3 and re.match(r'^(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,}|={2,})\s*$', line.lstrip(' ')):
+            can_start_indented_code = True
+        else:
+            can_start_indented_code = False
         
         # Only look for headers when not inside a code block
-        if not in_code_block:
+        if fence_char is None:
             match = re.match(header_pattern, stripped_line)
             if match:
                 title = match.group(2).strip()
                 level = len(match.group(1))
                 node_list.append({'node_title': title, 'line_num': line_num, 'level': level})
+                can_start_indented_code = True
                 continue
 
             bold_match = re.match(bold_heading_pattern, stripped_line)
