@@ -1142,21 +1142,20 @@ class CloudAPI:
                 status_code=response.status_code)
         return response.json()
 
-    def score(self, kind: str, body: bytes) -> Dict[str, Any]:
-        """The score of each page or document in ``body``, for each question in it.
-        ``kind``: "page" or "document"."""
+    def score_pages(self, body: bytes) -> Dict[str, Any]:
+        """The score of each page in ``body``, for each question in it."""
         # A client checks its api_key when it is made, but the environment's only here:
         # one that never searches must work with any.
         key = clean_key(self.api_key, "PAGEINDEX_API_KEY")
         response = self._http.post(
-            f"{self.BASE_URL}/{kind}-search/",
+            f"{self.BASE_URL}/page-search/",
             headers={"api_key": key, "Content-Type": "application/json"},
             data=body,
             timeout=UPLOAD_TIMEOUT
         )
         if response.status_code != 200:
             raise PageIndexAPIError(
-                f"Failed to search {kind}s: {response.text}",
+                f"Failed to search pages: {response.text}",
                 status_code=response.status_code)
         return response.json()
 

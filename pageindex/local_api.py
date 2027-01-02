@@ -6,6 +6,7 @@ waiting to be processed, or have an outline still being built."""
 from __future__ import annotations
 
 import base64
+import io
 import json
 import multiprocessing
 import operator
@@ -35,11 +36,11 @@ _PAGE_SIDE = 1320
 # The most get_page_image() and zoom_in() draw a page, or a part of one, at.
 _LARGE = {"dpi": 600, "max_side": 1568}
 
-# What Relevance Search judges: a page's text up to here, and a document by its
-# first pages'.
+# What Relevance Search judges: a page's text up to here.
 _JUDGED_PAGE_CHARACTERS = 20_000
-_JUDGED_DOCUMENT_CHARACTERS = 8_000
-_JUDGED_DOCUMENT_PAGES = 50
+# The size a picture is judged at: larger ones take longer to send, and find no more. The
+# judge sees it in tiles, and takes none with a side under the shortest.
+_JUDGED_SIDE, _JUDGED_SHORTEST, _JUDGED_TILE = 1008, 280, 28
 
 # The key in a PageDB document's metadata for what this SDK keeps of its own. It
 # is there and empty while the document is being submitted.
@@ -49,6 +50,24 @@ _OUTLINE_STAGE = "outline"
 # The PageDB collection, by ID and name, of the documents submitted without one: PageDB
 # has every document in a collection. The client has None for its ID.
 _DEFAULT = "default"
+
+
+def _judged_picture(data: bytes) -> bytes:
+    """A page's picture as Relevance Search is sent it: a smaller JPEG, unless that would
+    take more bytes."""
+    from PIL import Image
+    with Image.open(io.BytesIO(data)) as picture:
+        long, short = max(picture.size), min(picture.size)
+        scale = max(_JUDGED_SIDE / long, _JUDGED_SHORTEST / short)
+        if scale < 1:
+            size = [max(round(side * scale / _JUDGED_TILE) * _JUDGED_TILE, _JUDGED_SHORTEST)
+                    for side in picture.size]
+        else:
+            size = list(picture.size)
+        smaller = picture.convert("RGB").resize(size, Image.LANCZOS)
+    out = io.BytesIO()
+    smaller.save(out, "JPEG", quality=75)
+    return min(out.getvalue(), data, key=len)
 
 
 def installed() -> bool:
@@ -114,7 +133,9 @@ class LocalAPI:
     """Backs PageIndexClient's local mode. One instance per client. The documents are in
     the PageDB database in the folder ``library``, by default the one that
     ``storage_path`` has. ``search_api``, a CloudAPI, is for Relevance Search; without one
-    it is Keyword Search."""
+    it is Keyword Search. With one, each search in a document is the one the model asks
+    for, unless ``search``, by
+    default "auto", is "relevance". Documents are found by Keyword Search."""
 
     def __init__(self, storage_path: str, summary_model: str | None = None,
                  index_backend: dict | None = None,
@@ -123,9 +144,10 @@ class LocalAPI:
                  use_embedded_toc: bool = True,
                  optimize: str = "full",
                  summary_reasoning_effort: str | None = None,
-                 library: Path | None = None, search_api=None):
+                 library: Path | None = None, search_api=None,
+                 search: str | None = None):
         self._library = library or library_at(storage_path)
-        self._search_api = search_api
+        self._search_api, self._search = search_api, search
         self._summary_model = summary_model
         self._index_backend = index_backend
         self._summary_max_words = summary_max_words
@@ -608,9 +630,12 @@ class LocalAPI:
                 if doc_ids else {} for question in questions]
 
     @property
-    def relevance_search(self) -> bool:
-        """Whether a search is Relevance Search, which sends the API what it searches."""
-        return self._search_api is not None
+    def searches(self) -> tuple[str, ...]:
+        """What a search in a document can be: "keyword", or "relevance", which sends the
+        API what it searches. Of two, the model picks, and the first is the default."""
+        if self._search_api is None:
+            return ("keyword",)
+        return ("relevance",) if self._search == "relevance" else ("keyword", "relevance")
 
     def judge_pages(self, doc_id: str, questions: list[str],
                     first: int, last: int) -> tuple[dict[int, list[float]], list[int]]:
@@ -618,30 +643,13 @@ class LocalAPI:
         question, and the pages that could not be judged."""
         from .local_relevance_search import scores
         document, _ = self._require_doc(doc_id, "Failed to search pages")
-        return scores(self._search_api, "page", "page", questions, (
+        return scores(self._search_api, questions, (
             {"page": page.number, "text": (page.text or "")[:_JUDGED_PAGE_CHARACTERS],
              **self._picture(page)} for page in document.get_page(range(first, last + 1))))
 
-    def judge_documents(self, documents: list[dict], questions: list[str],
-                        ) -> tuple[dict[str, list[float]], list[str]]:
-        """How likely each of these listed documents is to have what answers each
-        question, by its name, metadata and first pages, and those that could not be
-        judged."""
-        from .local_relevance_search import scores
-
-        def sent(document: dict) -> dict[str, Any]:
-            pages = self._require_doc(document["id"], "Failed to search documents")[0].get_page(
-                range(1, min(document["pageNum"], _JUDGED_DOCUMENT_PAGES) + 1))
-            texts = ((page.text or "").strip() for page in pages)
-            return {"id": document["id"], "name": document["name"],
-                    "metadata": document.get("metadata"),
-                    "text": "\n\n".join(filter(None, texts))[:_JUDGED_DOCUMENT_CHARACTERS],
-                    **self._picture(pages[0])}
-        return scores(self._search_api, "document", "id", questions, map(sent, documents))
-
     def _picture(self, page) -> dict[str, str]:
         """The page's picture to send, when it is one."""
-        return ({"image": base64.b64encode(page.image.data).decode()}
+        return ({"image": base64.b64encode(_judged_picture(page.image.data)).decode()}
                 if page.read_as == "image" else {})
 
     def beginning(self, doc_id: str) -> str:

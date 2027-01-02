@@ -18,23 +18,25 @@ class _Reader(PageIndexLocalClient):
 
     _keyword_search = "--search keyword"
 
-    def __init__(self, library, api_key: "str | None" = None):
+    def __init__(self, library, api_key: "str | None" = None, search: "str | None" = None):
         from .local_api import LocalAPI, search_api
         self._api = LocalAPI("", library=library,
-                             search_api=search_api(api_key, self.BASE_URL))
+                             search_api=search_api(api_key, self.BASE_URL), search=search)
 
 
-def definitions(client=None, include_management: bool = False) -> "list[dict[str, Any]]":
+def definitions(client=None, include_management: bool = False,
+                searches: "tuple[str, ...] | None" = None) -> "list[dict[str, Any]]":
     """The tools as `tools/list` gives them, for a program that lists them itself:
-    the desktop app does, without starting a server. They are described for the search
-    ``client`` has; without one, for Keyword Search."""
+    the desktop app does, without starting a server. They are described for the
+    ``searches`` given, such as ("keyword", "relevance"), else those ``client`` has;
+    without either, for Keyword Search."""
     from .integrations.claude_agent_sdk import MAX_RESULT_CHARS
     annotations: "dict[str, Any]" = {}
     return [{"name": name, "description": description, "inputSchema": schema,
              "annotations": annotations[name],
              "_meta": {"anthropic/maxResultSizeChars": MAX_RESULT_CHARS}}
             for name, description, schema, _ in _tool_specs(
-                client, include_management, annotations=annotations)]
+                client, include_management, annotations=annotations, searches=searches)]
 
 
 _CITED_ANSWER = {
@@ -61,7 +63,8 @@ def _prompt(name: str, arguments: "dict[str, str] | None") -> "dict[str, Any]":
 
 
 def server(library, include_management: bool = False, api_key: "str | None" = None,
-           collection: "str | None" = None, collection_id: "str | None" = None):
+           collection: "str | None" = None, collection_id: "str | None" = None,
+           search: "str | None" = None):
     """The tools of the collection of this name or ID, by default the default one, as
     a server of the installed mcp, 1.x or 2.x: the two take their handlers
     differently."""
@@ -69,7 +72,7 @@ def server(library, include_management: bool = False, api_key: "str | None" = No
     from mcp import types
     from mcp.server.lowlevel import Server
 
-    reader = _Reader(library, api_key)
+    reader = _Reader(library, api_key, search)
     if collection is not None:
         collection_id = reader.get_collection_id(collection)
     elif collection_id is not None:
@@ -138,13 +141,14 @@ def server(library, include_management: bool = False, api_key: "str | None" = No
 
 
 def serve(library, include_management: bool = False, api_key: "str | None" = None,
-          collection: "str | None" = None, collection_id: "str | None" = None) -> None:
+          collection: "str | None" = None, collection_id: "str | None" = None,
+          search: "str | None" = None) -> None:
     """Serves the library in this folder on stdin and stdout until stdin closes."""
     import anyio
     from mcp.server.stdio import stdio_server
 
     async def run():
-        made = server(library, include_management, api_key, collection, collection_id)
+        made = server(library, include_management, api_key, collection, collection_id, search)
         async with stdio_server() as (read, write):
             await made.run(read, write, made.create_initialization_options())
     anyio.run(run)
