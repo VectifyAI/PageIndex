@@ -10,7 +10,7 @@ import pytest
 from conftest import build_pdf
 from pageindex import PageIndexAPIError, PageIndexClient, cli
 from pageindex.agent_tools import AGENT_INSTRUCTIONS, call_tool, tool_names
-from pageindex.library_mcp import _Reader, server
+from pageindex.library_mcp import _Reader, definitions, server
 from pageindex.local_api import LocalAPI, library_in
 
 TREE = [{"title": "Fruit", "node_id": "0000", "start_index": 1, "end_index": 2,
@@ -177,17 +177,25 @@ def test_relevance_search_needs_a_key(tmp_path, capsys):
         capsys.readouterr().err)
 
 
+def test_a_search_that_can_reach_the_api_says_so():
+    for searches, reaches in ((None, False), (("keyword", "relevance"), True),
+                              (("relevance",), True)):
+        hints = {tool["name"]: tool["annotations"]["openWorldHint"]
+                 for tool in definitions(searches=searches)}
+        assert hints.pop("search_pages") is reaches and not any(hints.values())
+
+
 def test_which_search_the_command_gets(monkeypatch):
     keys = []
     monkeypatch.setattr("pageindex.local_api.is_library", lambda library: True)
-    monkeypatch.setattr("pageindex.library_mcp.serve", lambda library, _manage, key, *_collection: keys.append(key))
+    monkeypatch.setattr("pageindex.library_mcp.serve", lambda library, _manage, key, *more: keys.append((key, more[-1])))
     assert cli.main(["mcp"]) == cli.main(["mcp", "--search", "keyword"]) == 0
-    assert keys == [None, None]
+    assert keys == [(None, "auto"), (None, "keyword")]
     # Without its newline: requests refuses a header with one, and its error quotes it.
     monkeypatch.setenv("PAGEINDEX_API_KEY", " search-key\n")
-    for options in ([], ["--search", "relevance"], ["--search", "keyword"]):
+    for options in ([], ["--search", "auto"], ["--search", "relevance"], ["--search", "keyword"]):
         assert cli.main(["mcp", *options]) == 0
-    assert keys[2:] == ["search-key", "search-key", None]
+    assert keys[2:] == [("search-key", "auto"), ("search-key", "auto"), ("search-key", "relevance"), (None, "keyword")]
 
 
 def test_a_refused_relevance_search_names_the_command_s_way_out(monkeypatch, tmp_path):
@@ -195,8 +203,9 @@ def test_a_refused_relevance_search_names_the_command_s_way_out(monkeypatch, tmp
     client = PageIndexClient(storage_path=str(tmp_path / "store"))
     (tmp_path / "report.pdf").write_bytes(build_pdf([LINES, "A chart of pears"]))
     client.submit_document(str(tmp_path / "report.pdf"))
-    reader = _Reader(client._api._library, "not a key")
-    answer = json.loads(call_tool(reader, None, "search_documents", {"questions": ["pears"]})[0])
+    reader = _Reader(client._api._library, "not a key", "relevance")
+    answer = json.loads(call_tool(
+        reader, None, "search_pages", {"path": "report.pdf", "questions": ["pears"]})[0])
     assert "PAGEINDEX_API_KEY is not a PageIndex API key" in answer["error"]
     assert "set --search keyword." in answer["next_steps"]["options"][1]
 

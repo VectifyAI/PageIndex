@@ -391,11 +391,13 @@ def test_which_search_a_local_library_gets(monkeypatch):
     for new in (PageIndexClient, PageIndexLocalClient):
         monkeypatch.setenv("PAGEINDEX_API_KEY", "")
         assert _search_key(new()) is _search_key(new(search="keyword")) is None
+        assert _search_key(new(search="auto")) is None
         with pytest.raises(PageIndexAPIError, match=(
                 '^search="relevance" needs a PageIndex API key: pass api_key=..., or set')):
             new(search="relevance")
         monkeypatch.setenv("PAGEINDEX_API_KEY", " pi-env\n")
         assert _search_key(new()) == _search_key(new(search="relevance")) == "pi-env"
+        assert _search_key(new(search="auto")) == "pi-env"
         given = {"api_key": "pi-given", "storage": "local"}
         assert _search_key(new(**given)) == "pi-given"
         assert _search_key(new(search="keyword")) is None
@@ -438,7 +440,7 @@ def test_chat_changes_the_search_for_one_call(lane, how, monkeypatch):
                               search="keyword")
     for asked in (client, keyword):
         before = _search_key(asked)
-        for search, key in (("keyword", None), ("relevance", "k"), (None, before)):
+        for search, key in (("keyword", None), ("relevance", "k"), ("auto", "k"), (None, before)):
             asked.chat("q", search=search, **how)
             assert _search_key(seen[-1]) == key and _search_key(asked) == before
             assert seen[-1]._api._library == asked._api._library

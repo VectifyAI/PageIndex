@@ -310,8 +310,9 @@ def _says_local(pin, storage, mode, index, storage_path) -> bool:
 
 
 def _check_search(search, cloud: bool) -> None:
-    if search not in (None, "keyword", "relevance"):
-        raise PageIndexAPIError(f'search must be "keyword" or "relevance", got "{search}".')
+    if search not in (None, "auto", "keyword", "relevance"):
+        raise PageIndexAPIError(
+            f'search must be "auto", "keyword" or "relevance", got "{search}".')
     if cloud and search == "keyword":
         raise PageIndexAPIError(
             "Keyword Search is for a local library. Cloud documents are searched with "
@@ -491,8 +492,8 @@ class PageIndexClient:
     side picks one spelling per client. ``storage="cloud"`` reads the key
     from the ``PAGEINDEX_API_KEY`` environment variable. That variable
     never moves documents to the cloud: a bare ``PageIndexClient()`` keeps
-    them on this machine, and searches them with Relevance Search (see
-    ``search``).
+    them on this machine, and lets the agent search in them with
+    Relevance Search (see ``search``).
 
     Args:
         api_key (str, optional): PageIndex cloud API key
@@ -683,19 +684,19 @@ class PageIndexClient:
             combines with any ``chat=`` and never selects own-model chat.
             ``chat(instructions=...)`` adds to it per call. Indexing
             has no prompt to extend.
-        search (str, optional): What the agent searches a local library
-            with. ``"keyword"`` is Keyword Search: it matches words, on
+        search (str, optional): What the agent finds the pages of a local
+            document with. ``"keyword"`` is Keyword Search: it matches words, on
             this machine, for free. ``"relevance"`` is Relevance Search: the
-            PageIndex API scores how likely each page or document is to
-            answer, scans and charts included. It needs a key, from
+            PageIndex API scores how likely each page is to answer, scans and
+            charts included. It needs a key, from
             ``api_key`` or the ``PAGEINDEX_API_KEY`` environment variable
-            (or ``.env``). Defaults to ``"relevance"`` with a key, else
-            ``"keyword"``. Relevance Search sends the API the text of the pages
-            it looks at, and pictures of those that are scans or charts;
-            search_documents also sends the name and metadata of each
-            document. None of it is stored there. It costs what a cloud
-            search does: by the page in search_pages, by the document in
-            search_documents. ``chat(search=...)`` changes it for one call.
+            (or ``.env``). ``"auto"``, the default, lets the agent pick one of the
+            two for each search when there is a key, Keyword Search unless words
+            would not find it; without a key it is ``"keyword"``. Relevance Search sends the API the text of the pages
+            it looks at, and pictures of those that are scans or charts. None of
+            it is stored there. It costs what a cloud search does, by the page.
+            ``chat(search=...)`` changes it for one call. The documents themselves
+            are always found with Keyword Search, on this machine, for free.
             Cloud documents are always searched with Relevance Search.
         outline (str, optional): Where the outlines of a local library's
             documents are made. ``"local"``, the default with or without a
@@ -979,7 +980,7 @@ class PageIndexClient:
                 optimize=index_conf.get(
                     "optimize", "full" if self.summary_model else "off"),
                 summary_reasoning_effort=index_conf.get("summary_reasoning_effort"),
-                search_api=self._relevance_search(search),
+                search_api=self._relevance_search(search), search=search,
             )
             if outline == "cloud":
                 self._outliner()  # without a key, an error here rather than at a submit
@@ -998,7 +999,8 @@ class PageIndexClient:
         return model is not None
 
     def _relevance_search(self, search: Optional[str]):
-        """The API a local library is searched with, or None for Keyword Search."""
+        """The API for Relevance Search in a local document, or None for Keyword Search
+        alone."""
         if search == "keyword":
             return None
         key = self._library_key('search="relevance"' if search == "relevance" else None)
@@ -1050,6 +1052,7 @@ class PageIndexClient:
             return self
         client, api = copy.copy(self), cast(Any, copy.copy(self._api))
         client._api, api._search_api = api, self._relevance_search(search)
+        api._search = search
         return client
 
     def _require_own_chat(self, lane: str) -> None:
@@ -2087,8 +2090,8 @@ class PageIndexClient:
                 toward its documents, those in its sub-folders too: a folder
                 of the library, in place of ``folder_id``, or of the
                 collection ``collection_id`` names.
-            search: ``"keyword"`` or ``"relevance"`` — what this call searches
-                with, in place of the client's ``search``.
+            search: ``"auto"``, ``"keyword"`` or ``"relevance"`` — what this call
+                searches with, in place of the client's ``search``.
             stream: Answer lane: return a ``ChatStream`` — iterate it for
                 the answer as text chunks as they are produced
                 (``show_process`` is on by default, so the run's process

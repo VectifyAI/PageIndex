@@ -59,7 +59,8 @@ def _mcp(arguments) -> int:
                 f"No documents at {arguments.storage_path}. Submit one first, as with "
                 "`pageindex add`, or pass --storage-path with the full path of the "
                 "client's storage_path.")
-    serve(library, arguments.manage, api_key, arguments.collection, arguments.collection_id)
+    serve(library, arguments.manage, api_key, arguments.collection, arguments.collection_id,
+          arguments.search)
     return 0
 
 
@@ -103,13 +104,13 @@ def main(argv: "list[str] | None" = None) -> int:
                             "submitted without one; of another program's library, name one)")
     which.add_argument("--collection-id", metavar="ID",
                        help="the same by its ID, which stays when it is renamed")
-    mcp.add_argument("--search", choices=("keyword", "relevance"),
-                     help="keyword: Keyword Search, on this machine and free. relevance: "
-                          "Relevance Search, with the PageIndex API: each search sends it "
-                          "the pages it looks at, or each document's name, metadata and "
-                          "first pages, and is priced as a cloud search (default: "
-                          "relevance when PAGEINDEX_API_KEY is set, in the environment or "
-                          ".env, else keyword)")
+    mcp.add_argument("--search", choices=("auto", "keyword", "relevance"), default="auto",
+                     help="how pages are found in a document. keyword: Keyword Search, on "
+                          "this machine and free. relevance: Relevance Search, with the "
+                          "PageIndex API: each search sends it the pages it looks at, and "
+                          "is priced as a cloud search. auto: the model picks one for each "
+                          "search when PAGEINDEX_API_KEY is set, in the environment or "
+                          ".env, else keyword (default: %(default)s)")
     mcp.add_argument("--manage", action="store_true",
                      help="also let the MCP client delete documents")
     mcp.set_defaults(run=_mcp)
