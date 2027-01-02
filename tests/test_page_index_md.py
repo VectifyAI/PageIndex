@@ -104,6 +104,11 @@ class ExtractNodesFromMarkdownTest(unittest.TestCase):
         nodes, _ = extract_nodes_from_markdown(md)
         self.assertEqual(nodes, [{"node_title": "lazy continuation", "line_num": 2, "level": 1}])
 
+    def test_indented_code_after_other_block_boundaries_is_skipped(self):
+        for md in ("---\n    # sample\n# Real\n", "***\n    # sample\n# Real\n", "Title\n===\n    # sample\n# Real\n"):
+            nodes, _ = extract_nodes_from_markdown(md)
+            self.assertEqual([n["node_title"] for n in nodes], ["Real"], md)
+
     def test_fence_indented_by_up_to_three_spaces_still_opens(self):
         md = "   ~~~\n# inside\n   ~~~\n# After\n"
         nodes, _ = extract_nodes_from_markdown(md)

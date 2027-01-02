@@ -57,6 +57,7 @@ def extract_nodes_from_markdown(markdown_content):
             if indent <= 3 and re.match(rf'^{re.escape(fence_char)}{{{fence_len},}}\s*$', stripped_line):
                 fence_char = None
                 fence_len = 0
+                can_start_indented_code = True
             continue
 
         fence_match = re.match(fence_open_pattern, stripped_line)
@@ -67,6 +68,7 @@ def extract_nodes_from_markdown(markdown_content):
             if marker[0] != '`' or '`' not in info:
                 fence_char = marker[0]
                 fence_len = len(marker)
+                can_start_indented_code = False
                 continue
         
         # Skip empty lines
@@ -79,7 +81,11 @@ def extract_nodes_from_markdown(markdown_content):
             in_indented_code = True
             continue
         in_indented_code = False
-        can_start_indented_code = False
+        # Thematic breaks and setext heading underlines are block boundaries too.
+        if indent <= 3 and re.match(r'^(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,}|={2,})\s*$', line.lstrip(' ')):
+            can_start_indented_code = True
+        else:
+            can_start_indented_code = False
         
         # Only look for headers when not inside a code block
         if fence_char is None:
