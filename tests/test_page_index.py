@@ -1,3 +1,5 @@
+import asyncio
+import secrets
 import unittest
 from unittest.mock import Mock, patch
 
@@ -5,7 +7,30 @@ from pageindex.page_index_classic import (
     _secure_doc_text,
     process_no_toc,
     process_toc_no_page_numbers,
+    verify_toc,
 )
+
+
+class VerifyTocSamplingTest(unittest.TestCase):
+    def test_sampled_checks_use_system_random_and_preserve_indices(self):
+        toc = [
+            {"title": "First", "physical_index": 1},
+            {"title": "Second", "physical_index": 2},
+            {"title": "Third", "physical_index": 3},
+        ]
+        checked = []
+
+        async def check(item, page_list, start_index, model):
+            checked.append(item["list_index"])
+            return {"answer": "yes"}
+
+        with patch.object(secrets.SystemRandom, "sample", return_value=[2, 0]) as sample, \
+             patch("pageindex.page_index_classic.check_title_appearance", side_effect=check):
+            accuracy, incorrect = asyncio.run(verify_toc([1, 2, 3], toc, N=2))
+
+        sample.assert_called_once_with(range(3), 2)
+        self.assertEqual(checked, [2, 0])
+        self.assertEqual((accuracy, incorrect), (1.0, []))
 
 
 class ProcessTocNoPageNumbersTest(unittest.TestCase):

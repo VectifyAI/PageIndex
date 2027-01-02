@@ -2,7 +2,7 @@ import os
 import json
 import copy
 import math
-import random
+import secrets
 import re
 from .utils import *
 from .utils import _is_unrecoverable
@@ -1088,7 +1088,8 @@ async def verify_toc(page_list, list_result, start_index=1, N=None, model=None):
     else:
         N = min(N, len(list_result))
         print(f'check {N} items')
-        sample_indices = random.sample(range(0, len(list_result)), N)
+        # Prevent predictable checks when sampled accuracy guides TOC processing.
+        sample_indices = secrets.SystemRandom().sample(range(0, len(list_result)), N)
 
     # Prepare items with their list indices
     indexed_sample_list = []
