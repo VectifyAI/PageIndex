@@ -38,6 +38,10 @@ def extract_nodes_from_markdown(markdown_content):
     lines = markdown_content.split('\n')
     fence_char = None
     fence_len = 0
+    # An indented code block (four or more columns) cannot interrupt a paragraph,
+    # so it only starts after a blank line, a heading or another block boundary.
+    in_indented_code = False
+    can_start_indented_code = True
     
     for line_num, line in enumerate(lines, 1):
         stripped_line = line.strip()
@@ -67,7 +71,15 @@ def extract_nodes_from_markdown(markdown_content):
         
         # Skip empty lines
         if not stripped_line:
+            can_start_indented_code = True
             continue
+
+        if indent >= 4 and (in_indented_code or can_start_indented_code):
+            # Lines inside an indented code block are literal code, not headings.
+            in_indented_code = True
+            continue
+        in_indented_code = False
+        can_start_indented_code = False
         
         # Only look for headers when not inside a code block
         if fence_char is None:
@@ -76,6 +88,7 @@ def extract_nodes_from_markdown(markdown_content):
                 title = match.group(2).strip()
                 level = len(match.group(1))
                 node_list.append({'node_title': title, 'line_num': line_num, 'level': level})
+                can_start_indented_code = True
                 continue
 
             bold_match = re.match(bold_heading_pattern, stripped_line)

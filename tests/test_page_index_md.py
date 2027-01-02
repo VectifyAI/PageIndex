@@ -84,6 +84,26 @@ class ExtractNodesFromMarkdownTest(unittest.TestCase):
             [{"node_title": "After Tab Indented Marker", "line_num": 5, "level": 1}],
         )
 
+    def test_headings_inside_indented_code_blocks_are_skipped(self):
+        md = "Intro\n\n    \x60\x60\x60\n    # sample\n    \x60\x60\x60\n\n# Real\n"
+        nodes, _ = extract_nodes_from_markdown(md)
+        self.assertEqual(nodes, [{"node_title": "Real", "line_num": 7, "level": 1}])
+
+        md = "# Top\n    # sample\n\n    **bold code**\n\n# Real\n"
+        nodes, _ = extract_nodes_from_markdown(md)
+        self.assertEqual(
+            nodes,
+            [
+                {"node_title": "Top", "line_num": 1, "level": 1},
+                {"node_title": "Real", "line_num": 6, "level": 1},
+            ],
+        )
+
+        # An indented line that continues a paragraph is not an indented code block.
+        md = "Intro\n    # lazy continuation\n"
+        nodes, _ = extract_nodes_from_markdown(md)
+        self.assertEqual(nodes, [{"node_title": "lazy continuation", "line_num": 2, "level": 1}])
+
     def test_fence_indented_by_up_to_three_spaces_still_opens(self):
         md = "   ~~~\n# inside\n   ~~~\n# After\n"
         nodes, _ = extract_nodes_from_markdown(md)
