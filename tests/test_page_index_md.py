@@ -64,6 +64,34 @@ class ExtractNodesFromMarkdownTest(unittest.TestCase):
             [{"node_title": "Outside", "line_num": 6, "level": 1}],
         )
 
+    def test_indented_code_block_fence_markers_do_not_open_a_fence(self):
+        # Four-space-indented fence markers are indented code, not fence delimiters,
+        # so a later heading must still be found even when the indented block has no closing marker.
+        md = "Intro\n\n    ~~~\n    code\n\n# Real heading\n\n~~~\ninside\n~~~\n\n# Last\n"
+        nodes, _ = extract_nodes_from_markdown(md)
+        self.assertEqual(
+            nodes,
+            [
+                {"node_title": "Real heading", "line_num": 6, "level": 1},
+                {"node_title": "Last", "line_num": 12, "level": 1},
+            ],
+        )
+
+        md = "Intro\n\n\t```\n\n# After Tab Indented Marker\n"
+        nodes, _ = extract_nodes_from_markdown(md)
+        self.assertEqual(
+            nodes,
+            [{"node_title": "After Tab Indented Marker", "line_num": 5, "level": 1}],
+        )
+
+    def test_fence_indented_by_up_to_three_spaces_still_opens(self):
+        md = "   ~~~\n# inside\n   ~~~\n# After\n"
+        nodes, _ = extract_nodes_from_markdown(md)
+        self.assertEqual(
+            nodes,
+            [{"node_title": "After", "line_num": 4, "level": 1}],
+        )
+
 
 
 class MarkdownCliTest(unittest.TestCase):

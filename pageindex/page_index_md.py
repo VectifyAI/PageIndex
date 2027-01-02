@@ -41,16 +41,22 @@ def extract_nodes_from_markdown(markdown_content):
     
     for line_num, line in enumerate(lines, 1):
         stripped_line = line.strip()
+        # CommonMark allows at most three spaces of indentation before a fence delimiter;
+        # a line indented by four or more spaces (or a tab) is an indented code block instead.
+        leading = line[:len(line) - len(line.lstrip(' 	'))]
+        indent = 0
+        for ch in leading:
+            indent = indent + (4 - indent % 4) if ch == '	' else indent + 1
         
         # Track CommonMark fenced code blocks (backticks and tildes)
         if fence_char is not None:
-            if re.match(rf'^{re.escape(fence_char)}{{{fence_len},}}\s*$', stripped_line):
+            if indent <= 3 and re.match(rf'^{re.escape(fence_char)}{{{fence_len},}}\s*$', stripped_line):
                 fence_char = None
                 fence_len = 0
             continue
 
         fence_match = re.match(fence_open_pattern, stripped_line)
-        if fence_match:
+        if fence_match and indent <= 3:
             marker, info = fence_match.group(1), fence_match.group(2)
             # In CommonMark, a backtick fence's info string cannot contain backticks
             # (otherwise it is an inline code span such as ```inline```).
